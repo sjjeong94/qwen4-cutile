@@ -1,0 +1,645 @@
+"""Inference engine: continuous batching with chunked prefill on a dedicated GPU thread."""
+
+import logging
+import os
+import queue
+import random
+import threading
+import time
+import traceback
+from collections import Counter, deque
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from tokenizers import Tokenizer
+
+from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
+from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
+from qwen4_cutile.engine.prefix_cache import BlockPool, PrefixCache
+from qwen4_cutile.engine.request import Output, Request, Status
+from qwen4_cutile.kernels import gemm, sampling
+from qwen4_cutile.kernels.common import pad16
+from qwen4_cutile.model.batch import ForwardBatch, SeqInput
+from qwen4_cutile.model.registry import load_config, model_classes, tokenizer_dir
+from qwen4_cutile.runtime import device as dev
+from qwen4_cutile.runtime.tensor import DeviceTensor as DT
+
+log = logging.getLogger("qwen4_cutile.engine")
+
+
+def _padded(values, dtype, length=None):
+    """Upload a 1-D array zero-padded to `length` (default: next multiple of 16)."""
+    a = np.zeros(length or pad16(len(values)), dtype)
+    a[: len(values)] = values
+    return DT.from_numpy(a, sync=False)
+
+
+@dataclass
+class EngineConfig:
+    model_dir: str
+    max_num_seqs: int = 16                 # concurrent sequences (GDN state slots)
+    max_num_batched_tokens: int = 2048     # token budget per step (prefill chunk size)
+    decode_prefill_tokens: int = 0         # prefill tokens per step while some request decodes (0: no cap):
+                                           # bounds the decode stall a long prefill causes
+    max_model_len: int = 32768
+    block_size: int = 64
+    num_kv_blocks: int | None = None       # None: size from free GPU memory
+    gpu_memory_utilization: float = 0.90
+    eos_token_ids: tuple[int, ...] | None = None
+    prefix_cache_slots: int = 8            # DeltaNet state snapshots for prefix caching (0: off)
+    speculative: bool = True               # MTP speculative decoding (if the checkpoint has MTP)
+    spec_max_batch: int = 16               # speculate only while at most this many requests run (no gain above 16)
+    num_spec_tokens: int = 2               # drafts per step (MTP applied recursively), 1 or 2
+    spec2_max_batch: int = 8               # 2 drafts only while at most this many requests run (2 x 8 = the 16 backup rows)
+    weight_dtype: str = "w8a8"             # linear layers: w8a8 (int8 weights and activations), int8 (weight-only) or bf16
+    kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16 or fp8 (e4m3, twice the tokens)
+    gdn_state_dtype: str = "bf16"          # DeltaNet recurrent state storage: bf16 (half memory) or f32
+    draft_head: str = "auto"               # LM head for MTP draft logits: "int4" (a 4-bit copy, half the bytes
+                                           # of int8), "int8" (a copy, for bf16 weights), "model" (its own) or
+                                           # "auto" (int4 if the copy costs <= 10% of the KV cache memory)
+
+
+class Engine:
+    def __init__(self, config: EngineConfig):
+        self.config = config
+        self.model_dir = Path(config.model_dir)
+        self.model_cfg = load_config(self.model_dir)
+        self.model_cls, self.cache_cls = model_classes(self.model_cfg)
+        self.tokenizer = Tokenizer.from_file(str(tokenizer_dir(self.model_dir) / "tokenizer.json"))
+        # Qwen4's thinking and tool-call markers are special tokens: keep them in the text for the API
+        # parser (end-of-sequence tokens never reach the text)
+        self.skip_special_tokens = False
+        if config.eos_token_ids is None:
+            eos = set(getattr(self.model_cfg, "eos_token_ids", None) or (self.model_cfg.eos_token_id,))
+            im_end = self.tokenizer.token_to_id("<|im_end|>")
+            if im_end is not None:
+                eos.add(im_end)
+            config.eos_token_ids = tuple(sorted(eos))
+        self._inbox: queue.Queue = queue.Queue()
+        self._wake = threading.Event()
+        self._ready = threading.Event()
+        self._stop = False
+        self._thread: threading.Thread | None = None
+        self._init_error: BaseException | None = None
+        self.stats = {"steps": 0, "prompt_tokens": 0, "generated_tokens": 0, "prefix_cache_hits": 0,
+                      "prefix_cache_hit_tokens": 0, "spec_steps": 0, "spec_drafted": 0, "spec_accepted": 0,
+                      "spec_accepted_first": 0}
+
+    # ------------------------------------------------------------ public API (any thread)
+
+    def start(self, wait=True):
+        self._thread = threading.Thread(target=self._run, name="qwen4-engine", daemon=True)
+        self._thread.start()
+        if wait:
+            self._ready.wait()
+            if self._init_error:
+                raise RuntimeError("engine failed to start") from self._init_error
+
+    def shutdown(self):
+        self._stop = True
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout=10)
+
+    def add_request(self, req: Request):
+        self._inbox.put(("add", req))
+        self._wake.set()
+
+    def abort(self, req: Request):
+        req.aborted = True
+        self._wake.set()
+
+    # ------------------------------------------------------------ engine thread
+
+    def _run(self):
+        try:
+            self._init_gpu()
+        except BaseException as e:  # noqa: BLE001
+            self._init_error = e
+            log.exception("engine init failed")
+            self._ready.set()
+            return
+        self._ready.set()
+        while not self._stop:
+            self._drain_inbox()
+            if not self.running and not self.waiting:
+                self._wake.wait(timeout=0.5)
+                self._wake.clear()
+                continue
+            try:
+                self.step()
+            except Exception as e:  # noqa: BLE001
+                log.exception("engine step failed")
+                for req in list(self.running) + list(self.waiting):
+                    self._finish(req, "error", error=f"{type(e).__name__}: {e}")
+                traceback.print_exc()
+
+    def _init_gpu(self):
+        c = self.config
+        dev.init()
+        t = time.perf_counter()
+        extra = {}
+        if getattr(self.model_cls, "takes_reserve", False):
+            extra["reserve_bytes"] = self._plan_offload_model()
+        self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
+                                    weight_dtype=c.weight_dtype, **extra)
+        c.speculative = c.speculative and self.model.has_mtp
+        mc = self.model_cfg
+        slot_bytes = self.cache_cls.bytes_per_slot(mc, c.gdn_state_dtype)
+        block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=c.speculative, kv_dtype=c.kv_cache_dtype)
+        dev.trim()   # load-time temporaries, see dev.trim
+        self.draft_head = self._make_draft_head(slot_bytes) if c.speculative else None
+        if c.num_kv_blocks is None:
+            c.num_kv_blocks = max(16, int(self._kv_budget(slot_bytes) // block_bytes))
+        max_blocks_needed = c.max_num_seqs * -(-c.max_model_len // c.block_size)
+        c.num_kv_blocks = min(c.num_kv_blocks, max_blocks_needed)
+        self.cache = self.cache_cls(mc, c.max_num_seqs, c.num_kv_blocks, c.block_size, mtp=c.speculative,
+                                ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype)
+        log.info("model loaded in %.1fs; %d slots (%.2f GB), %d KV blocks x %d = %d tokens (%.2f GB)",
+                 time.perf_counter() - t, c.max_num_seqs, c.max_num_seqs * slot_bytes / 1e9,
+                 c.num_kv_blocks, c.block_size, c.num_kv_blocks * c.block_size,
+                 c.num_kv_blocks * block_bytes / 1e9)
+        # A request longer than the pool could never be scheduled: cap the context length so the API
+        # rejects it up front (400 context_length_exceeded) and /v1/models reports the real limit.
+        self.requested_max_model_len = c.max_model_len
+        fitted = fit_max_model_len(c.max_model_len, c.num_kv_blocks, c.block_size)
+        if fitted < c.max_model_len:
+            log.warning("KV cache holds only %d tokens, less than --max-model-len %d: capping the context "
+                        "length at %d. To make room, try: %s", fitted, c.max_model_len, fitted,
+                        ", ".join(kv_room_hints(c)))
+            c.max_model_len = fitted
+        self.free_slots = deque(range(c.max_num_seqs))
+        self.pool = BlockPool(c.num_kv_blocks)
+        self.prefix = (PrefixCache(mc, self.cache, self.pool, c.prefix_cache_slots, c.block_size)
+                       if c.prefix_cache_slots > 0 else None)
+        self.waiting: deque[Request] = deque()
+        self.running: list[Request] = []
+        self._warmup()
+
+    def _plan_offload_model(self) -> int:
+        """For a model that keeps weights in host memory and caches what it can on the GPU (Qwen4):
+        fix the KV cache and state slots up front, and return the GPU memory the model must leave
+        free for them and the activations; it fills the rest with its weight cache."""
+        c, mc = self.config, self.model_cfg
+        c.max_model_len = min(c.max_model_len, self.model_cls.context_limit(mc))
+        cap = getattr(self.model_cls, "spec_max_batch", None)   # where speculation stops paying off
+        if cap is not None:
+            c.spec_max_batch, c.spec2_max_batch = min(c.spec_max_batch, cap), min(c.spec2_max_batch, cap)
+        c.prefix_cache_slots = 0 if not getattr(self.model_cls, "prefix_cache", True) else c.prefix_cache_slots
+        slot_bytes = self.cache_cls.bytes_per_slot(mc, c.gdn_state_dtype)
+        block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=c.speculative, kv_dtype=c.kv_cache_dtype)
+        if c.num_kv_blocks is None:
+            # a shared pool (requests are preempted when it runs out): one request of the full context,
+            # or 2048 tokens for every slot, whichever is more; the rest of the GPU caches experts
+            c.num_kv_blocks = -(-max(c.max_model_len, c.max_num_seqs * 2048) // c.block_size)
+        workspace = 0.75 * 2**30 + c.max_num_batched_tokens * 200_000
+        margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
+        if c.draft_head == "auto":   # the memory of an int4 head copy serves better as weight cache
+            c.draft_head = "model"   # (Qwen4, 8 requests: 194 vs 183 tok/s; one request: 78 vs 80)
+        spec = 0
+        if c.speculative:   # verify backups, and an int4 draft head made after the model (_make_draft_head)
+            spec = self._max_backups() * slot_bytes
+            if c.draft_head == "int4":
+                spec += mc.vocab_size * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * mc.vocab_size * 4
+        return int(margin + workspace + (c.max_num_seqs + c.prefix_cache_slots) * slot_bytes
+                   + c.num_kv_blocks * block_bytes + spec)
+
+    def _kv_budget(self, slot_bytes: int) -> float:
+        """Bytes of free GPU memory the KV cache may take."""
+        c = self.config
+        free, total = self._mem_info()
+        workspace = 1.5 * 2**30 + c.max_num_batched_tokens * 200_000  # activations + logits
+        return (free - (1 - c.gpu_memory_utilization) * total - workspace
+                - (c.max_num_seqs + c.prefix_cache_slots + c.speculative * self._max_backups()) * slot_bytes)
+
+    # "auto" makes the int4 draft head copy only if it takes at most this share of the KV cache memory
+    # (4B: ~5%, ~1.3x faster MTP; 9B: ~33% of its much smaller cache, so it keeps the model's head)
+    AUTO_DRAFT_HEAD_KV_SHARE = 0.10
+
+    def _make_draft_head(self, slot_bytes: int):
+        """LM head for MTP draft logits, or None for the model's own. Drafts are verified, so the head
+        need not be exact: a 4-bit copy reads half the bytes of the int8 head (~0.85 vs ~1.65 ms on
+        the 248K-token vocabulary) at about the same acceptance."""
+        c, head = self.config, self.model.w.lm_head
+        mode = c.draft_head
+        if mode == "auto":
+            N, K = head.shape
+            copy_bytes = N * K // 2 + (K // gemm.G4) * N * 4
+            budget = self._kv_budget(slot_bytes) if c.num_kv_blocks is None else float("inf")
+            mode = "int4" if copy_bytes <= self.AUTO_DRAFT_HEAD_KV_SHARE * budget else "model"
+            log.info("draft head: %s (an int4 copy takes %.2f GB, %.0f%% of the KV cache memory)", mode,
+                     copy_bytes / 1e9, 100 * copy_bytes / max(budget, 1))
+        if mode == "int4":
+            q = gemm.Q4Weight.quantize(head)
+            dev.sync()
+            dev.trim()   # the transient bf16 copy of an int8 head
+            return q
+        if mode == "int8" and c.weight_dtype == "bf16":   # an int8 model's head is int8 already
+            return gemm.QWeight.quantize(head)
+        return None
+
+    @staticmethod
+    def _mem_info():
+        from cuda.bindings import driver
+        err, free, total = driver.cuMemGetInfo()
+        return free, total
+
+    def _warmup(self):
+        """Compile every kernel variant once (prefill, decode, sampling with filters)."""
+        t = time.perf_counter()
+        slot, blocks = self.free_slots[0], list(self.pool.free)[:4]
+        self.cache.reset_slot(slot)
+        lg = self.model.forward(ForwardBatch([SeqInput(list(range(100, 170)), 0, slot, blocks)],
+                                             self.config.block_size), self.cache)
+        self.model.forward(ForwardBatch([SeqInput([5], 70, slot, blocks)], self.config.block_size), self.cache)
+        P = lg.shape[0]
+        out = DT.empty((P,), "i32")
+        for temp, top_p, top_k in [(0.0, 1.0, 0), (0.7, 0.9, 20)]:
+            sampling.sample(lg, _padded([temp], np.float32, P), _padded([top_p], np.float32, P),
+                            _padded([top_k], np.int32, P), _padded([1], np.int32, P), out, n_rows=1)
+        sampling.apply_penalties(lg, _padded([1], np.int32), _padded([1], np.int32), _padded([0], np.int32),
+                                 _padded([0.1], np.float32, P), _padded([0.1], np.float32, P))
+        sampling.logprobs(lg, out, 1, DT.empty((P,), "f32"), DT.empty((P, sampling.TOP_COLS), "i32"),
+                          DT.empty((P, sampling.TOP_COLS), "f32"), n_rows=1)
+        if self.config.speculative:
+            bs = self.config.block_size
+            for toks in ([5, 6], [5, 6, 7])[: self.config.num_spec_tokens]:
+                res = self.model.step(ForwardBatch([SeqInput(toks, 71, slot, blocks, decode=True,
+                                                             logit_rows=len(toks))], bs), self.cache)
+                self.model.rollback(self.cache, res, [(slot, len(toks) - 2)])
+            for toks, start, decode in [(list(range(101, 171)), 0, None), ([6], 71, None), ([6, 7], 71, True)]:
+                n = len(toks)
+                self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
+                                    self.cache, res.hidden, _padded(list(range(n)), np.int32), self.draft_head)
+        dev.sync()
+        self.cache.reset_slot(slot)
+        log.info("warmup %.1fs", time.perf_counter() - t)
+
+    def _max_backups(self) -> int:
+        """GDN backup rows a verify step can need (one per draft); reserved in the memory plan."""
+        c = self.config
+        return max(c.spec_max_batch, c.num_spec_tokens * min(c.spec2_max_batch, c.spec_max_batch))
+
+    def _drain_inbox(self):
+        while True:
+            try:
+                kind, req = self._inbox.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "add":
+                req.detok = IncrementalDetokenizer(self.tokenizer, req.params.stop, self.skip_special_tokens)
+                self.waiting.append(req)
+        for req in [r for r in self.waiting if r.aborted]:
+            self.waiting.remove(req)
+            self._finish(req, "abort")
+        for req in [r for r in self.running if r.aborted]:
+            self._finish(req, "abort")
+
+    # ------------------------------------------------------------ scheduling
+
+    def _blocks_needed(self, req: Request, upto: int) -> int:
+        return max(0, -(-upto // self.config.block_size) - len(req.blocks))
+
+    def _grow(self, req: Request, upto: int, reserve: int = 0) -> bool:
+        """Give req blocks up to position `upto`, keeping `reserve` blocks free (evicts cache entries)."""
+        need = self._blocks_needed(req, upto)
+        while len(self.pool) < need + reserve and self.prefix is not None and self.prefix.evict_one():
+            pass
+        if need + reserve > len(self.pool):
+            return False
+        req.blocks.extend(self.pool.alloc(need))
+        return True
+
+    def _release(self, req: Request):
+        if req.slot >= 0:
+            self.free_slots.append(req.slot)
+            req.slot = -1
+        self.pool.decref(req.blocks)
+        req.blocks = []
+        req.num_cached = 0
+        req.snap_point = None
+        req.drafts = []
+
+    def _preempt(self, victim: Request):
+        """Drop a running request's state; it will be re-prefilled (prompt + output so far)."""
+        log.warning("preempting request %d (%d tokens)", victim.id, victim.num_tokens)
+        self.running.remove(victim)
+        self._release(victim)
+        victim.status = Status.WAITING
+        self.waiting.appendleft(victim)
+
+    def _schedule(self) -> list[tuple[Request, int]]:
+        c = self.config
+        budget = c.max_num_batched_tokens
+        plan: list[tuple[Request, int]] = []
+        spec_on = c.speculative and len(self.running) <= c.spec_max_batch
+        max_drafts = c.num_spec_tokens if len(self.running) <= c.spec2_max_batch else 1   # bounds backup rows
+        decoding = any(r.num_tokens - r.num_cached == 1 for r in self.running)
+        prefill_budget = c.decode_prefill_tokens if decoding and c.decode_prefill_tokens > 0 else budget
+        # 1) running sequences, oldest first: decode (1 token) or continue prefill
+        for req in sorted(self.running, key=lambda r: r.arrival):
+            if req not in self.running or budget <= 0:
+                continue
+            remaining = req.num_tokens - req.num_cached
+            # drafts that fit the budget and leave room for the token sampled after them
+            req.verify = (min(len(req.drafts), max_drafts, budget - 1, c.max_model_len - req.num_tokens - 1,
+                              req.params.max_tokens - len(req.output_ids) - 1)
+                          if spec_on and remaining == 1 else 0)
+            req.verify = max(req.verify, 0)
+            if req.verify:
+                n = 1 + req.verify
+            else:
+                if remaining == 1:
+                    n = 1
+                elif prefill_budget <= 0:
+                    continue
+                else:
+                    n = min(remaining, budget, prefill_budget)
+            while not self._grow(req, req.num_cached + n):
+                victims = [r for r in self.running if r is not req and r not in [p for p, _ in plan]]
+                if not victims:
+                    break
+                self._preempt(max(victims, key=lambda r: r.arrival))
+            else:
+                plan.append((req, n))
+                budget -= n
+                if remaining > 1:
+                    prefill_budget -= n
+                continue
+            self._preempt(req)  # could not even fit itself
+        # 2) admit waiting requests while slots, blocks and budget allow
+        bs = self.config.block_size
+        while self.waiting and self.free_slots and min(budget, prefill_budget) > 0:
+            req = self.waiting[0]
+            slot = self.free_slots[0]
+            hit = self.prefix.lookup(req.key_ids) if self.prefix is not None else None
+            if hit is not None:  # share the cached prefix's KV blocks (state is copied once admitted)
+                req.blocks = self.prefix.pin(hit)
+                req.num_cached = req.cached_tokens = hit.pos
+            if self.prefix is not None:
+                p = (len(req.prompt_ids) - 1) // bs * bs
+                req.snap_point = p if p > req.num_cached else None
+            n = min(req.num_tokens - req.num_cached, budget, prefill_budget)
+            reserve = len(self.running)  # keep a block per running seq for decode growth
+            if not self._grow(req, req.num_cached + n, reserve):
+                self._release(req)       # unpin; the slot was never taken
+                req.cached_tokens = 0
+                break
+            self.waiting.popleft()
+            req.verify = 0
+            req.slot = self.free_slots.popleft()
+            if hit is None:
+                self.cache.reset_slot(req.slot)
+            else:
+                self.prefix.load(hit, req.slot, req.key_ids)
+            req.status = Status.RUNNING
+            self.running.append(req)
+            plan.append((req, n))
+            budget -= n
+            prefill_budget -= n
+        return plan
+
+    # ------------------------------------------------------------ step
+
+    @staticmethod
+    def _seq(r: Request, tokens: list[int], start: int, **kw) -> SeqInput:
+        """SeqInput for tokens at cache positions [start, start + len(tokens))."""
+        return SeqInput(tokens, start, r.slot, r.blocks, **kw)
+
+    def step(self):
+        plan = self._schedule()
+        if not plan:
+            if self.waiting and not self.running:
+                req = self.waiting.popleft()
+                kv_tokens = self.config.num_kv_blocks * self.config.block_size
+                self._finish(req, "error", error=f"request does not fit in the KV cache ({req.num_tokens} "
+                                                 f"tokens; the cache holds {kv_tokens})")
+            return
+        seqs, rows = [], []   # rows: (logit row, request, context extra)
+        bak_row, nb = {}, 0   # verifying request -> its first GDN backup row (ForwardBatch numbering)
+        snaps = []            # (request, snapshot row, position) written by this step
+        for r, n in plan:
+            if r.verify:
+                d = r.drafts[: r.verify]
+                seqs.append(self._seq(r, [r.all_ids[-1], *d], r.num_cached, decode=True, logit_rows=len(d) + 1))
+                rows += [(len(rows) + j, r, d[:j]) for j in range(len(d) + 1)]
+                bak_row[id(r)], nb = nb, nb + len(d)
+            else:
+                done = r.num_cached + n == r.num_tokens
+                snap = None
+                if r.snap_point is not None and r.num_cached < r.snap_point <= r.num_cached + n:
+                    row = self.prefix.reserve(r.key_ids, r.snap_point)
+                    if row is not None:
+                        snaps.append((r, row, r.snap_point))
+                    # without a row the state is still rounded there, so outputs do not depend on it
+                    snap = (-1 if row is None else row, r.snap_point - r.num_cached)
+                    r.snap_point = None
+                seqs.append(self._seq(r, r.all_ids[r.num_cached : r.num_cached + n], r.num_cached,
+                                      logit_rows=int(done), snapshot=snap))
+                if done:
+                    rows.append((len(rows), r, []))
+        batch = ForwardBatch(seqs, self.config.block_size)
+        res = self.model.step(batch, self.cache,
+                              snapshots=self.prefix.snapshots if snaps else None)
+        for r, row, pos in snaps:
+            self.prefix.commit(r.key_ids, pos, row, r.blocks)
+
+        starts = {id(r): r.num_cached for r, _ in plan}
+        for r, n in plan:
+            if r.verify:
+                continue
+            r.num_cached += n
+            if r.num_cached <= len(r.prompt_ids):
+                self.stats["prompt_tokens"] += n
+        if self.prefix is not None:
+            self.stats["prefix_cache_hits"] = self.prefix.hits
+            self.stats["prefix_cache_hit_tokens"] = self.prefix.hit_tokens
+        if rows:
+            tokens, lps = self._sample(res.logits, rows)
+            out = {}
+            for (_, r, extra), tok, lp in zip(rows, tokens, lps):
+                out.setdefault(id(r), []).append((int(tok), lp))
+            rollback = []
+            for r, _ in plan:
+                got = out.get(id(r))
+                if got is None:
+                    continue
+                if not r.verify:
+                    self._append_token(r, *got[0])
+                    continue
+                d = r.drafts[: r.verify]
+                a = 0                        # accepted drafts: the leading ones the model agrees with
+                while a < len(d) and got[a][0] == d[a]:
+                    a += 1
+                self.stats["spec_steps"] += 1
+                self.stats["spec_drafted"] += len(d)
+                self.stats["spec_accepted"] += a
+                self.stats["spec_accepted_first"] += a > 0
+                r.num_cached += a + 1        # [last, d[0] .. d[a-1]] are committed
+                for tok, lp in got[: a + 1]:
+                    if r.status != Status.RUNNING:
+                        break
+                    self._append_token(r, tok, lp)
+                if a < len(d) and r.status == Status.RUNNING:   # undo the rejected drafts' state
+                    rollback.append((r.slot, bak_row[id(r)] + a))
+            if rollback:
+                self.model.rollback(self.cache, res, rollback)
+        if self.config.speculative:
+            if len(self.running) <= self.config.spec_max_batch:
+                self._draft(plan, res, starts)
+            else:   # busy: skip MTP entirely (its KV gets holes there, which only lowers acceptance later)
+                for r, _ in plan:
+                    r.drafts = []
+        self.stats["steps"] += 1
+
+    def _draft(self, plan, res, starts):
+        """Run the MTP layer over every position committed this step (keeps its KV complete) and
+        take a draft for each request that decodes next. With num_spec_tokens = 2 (and few requests
+        running) a second MTP pass drafts one more token: its input hidden state is the MTP output
+        of the row that drafted the first one, standing in for the main model's at that position."""
+        c = self.config
+        seqs, rows, need, last = [], [], [], []
+        row0 = mrow = 0
+        for r, n in plan:
+            first = row0
+            row0 += n
+            r.drafts = []
+            if r.status != Status.RUNNING:
+                continue
+            start = starts[id(r)]
+            m = r.num_cached - start                     # positions committed this step
+            if m <= 0:
+                continue
+            ids = r.all_ids
+            want = r.num_cached == r.num_tokens - 1
+            # row p pairs the hidden state at p with the token at p + 1
+            seqs.append(self._seq(r, ids[start + 1 : start + m + 1], start, decode=bool(r.verify) or None,
+                                  logit_rows=int(want)))
+            rows += range(first, first + m)
+            mrow += m
+            if want:
+                need.append(r)
+                last.append(mrow - 1)                    # this request's last row in the MTP batch
+        if not seqs:
+            return
+        mb = ForwardBatch(seqs, c.block_size)
+        mres = self.model.mtp_step(mb, self.cache, res.hidden, _padded(rows, np.int32, mb.padded_tokens),
+                                   self.draft_head)
+        if not need:
+            return
+        for r, d in zip(need, self._greedy(mres.logits, len(need))):
+            r.drafts = [d]
+        if c.num_spec_tokens < 2 or len(self.running) > c.spec2_max_batch:
+            return
+        # second draft: a row at the last token's position (its MTP KV is written there, so the block
+        # must exist; the next verify needs it anyway) pairs that stand-in hidden with the first draft
+        need2 = [(r, row) for r, row in zip(need, last) if self._grow(r, r.num_cached + 1)]
+        if not need2:
+            return
+        seqs2 = [self._seq(r, r.drafts, r.num_cached, decode=True, logit_rows=1)
+                 for r, _ in need2]
+        mb2 = ForwardBatch(seqs2, c.block_size)
+        logits2 = self.model.mtp_step(mb2, self.cache, mres.hidden,
+                                      _padded([row for _, row in need2], np.int32, mb2.padded_tokens),
+                                      self.draft_head).logits
+        for (r, _), d in zip(need2, self._greedy(logits2, len(need2))):
+            r.drafts.append(d)
+
+    @staticmethod
+    def _greedy(logits: DT, n: int) -> list[int]:
+        P = logits.shape[0]
+        out = DT.empty((P,), "i32")
+        sampling.sample(logits, _padded([], np.float32, P), _padded([1.0] * P, np.float32, P),
+                        _padded([], np.int32, P), _padded([], np.int32, P), out, n_rows=n)
+        return [int(d) for d in out.numpy()[:n]]
+
+    def _sample(self, logits: DT, rows: list[tuple[int, Request, list[int]]]):
+        """Sample logit row j for rows[j] = (j, request, extra), where extra are tokens that precede
+        this row but are not yet in output_ids (a draft being verified). Returns (tokens, logprob
+        entries or None per row)."""
+        n = len(rows)
+        P = logits.shape[0]  # padded row count; per-row arrays match it
+        reqs = [r for _, r, _ in rows]
+        hist = [r.output_ids + extra for _, r, extra in rows]
+        p = [r.params for r in reqs]
+        # sparse presence/frequency penalties over generated tokens
+        pen = [(j, r) for j, r in enumerate(reqs)
+               if (r.params.presence_penalty or r.params.frequency_penalty) and hist[j]]
+        want_lp = [r.params.logprobs is not None for r in reqs]
+        raw = logits
+        if pen:
+            if any(want_lp):  # logprobs are reported from the raw logits: penalize a copy
+                logits = DT.empty(raw.shape, "f32").copy_(raw)
+            ids, counts, prow = [], [], []
+            for j, r in pen:
+                for tok, cnt in Counter(hist[j]).items():
+                    ids.append(tok); counts.append(cnt); prow.append(j)
+            sampling.apply_penalties(logits, _padded(ids, np.int32), _padded(counts, np.int32),
+                                     _padded(prow, np.int32), _padded([q.presence_penalty for q in p], np.float32, P),
+                                     _padded([q.frequency_penalty for q in p], np.float32, P))
+        seeds = []
+        for r, h in zip(reqs, hist):
+            if r.params.seed is not None:   # depends only on the token index: same with or without drafts
+                seeds.append((r.params.seed * 1_000_003 + len(h) * 7919) & 0x7FFFFFFF)
+            else:
+                seeds.append(random.getrandbits(31))
+        out = DT.empty((P,), "i32")
+        sampling.sample(logits, _padded([q.temperature for q in p], np.float32, P),
+                        _padded([q.top_p for q in p], np.float32, P), _padded([q.top_k for q in p], np.int32, P),
+                        _padded(seeds, np.int32, P), out, n_rows=n)
+        if not any(want_lp):
+            return out.numpy()[:n], [None] * n
+        k = max(r.params.logprobs for r, w in zip(reqs, want_lp) if w)
+        lp, ti, tl = DT.empty((P,), "f32"), DT.empty((P, sampling.TOP_COLS), "i32"), DT.empty((P, sampling.TOP_COLS), "f32")
+        sampling.logprobs(raw, out, k, lp, ti, tl, n_rows=n)
+        toks, lp, ti, tl = out.numpy()[:n], lp.numpy(), ti.numpy(), tl.numpy()
+        entries = []
+        for j, r in enumerate(reqs):
+            if not want_lp[j]:
+                entries.append(None)
+                continue
+            kk = r.params.logprobs
+            entries.append((int(toks[j]), float(lp[j]), [(int(ti[j, c]), float(tl[j, c])) for c in range(kk)]))
+        return toks, entries
+
+    def _append_token(self, req: Request, tok: int, lp=None):
+        params = req.params
+        req.output_ids.append(tok)
+        self.stats["generated_tokens"] += 1
+        is_eos = (tok in self.config.eos_token_ids and not params.ignore_eos) or tok in params.stop_token_ids
+        if is_eos:
+            self._finish(req, "stop", new_ids=[tok])
+            return
+        text = req.detok.add([tok])
+        lps = [lp] if lp is not None else None
+        if req.detok.stopped:
+            self._finish(req, "stop", new_ids=[tok], text=text, logprobs=lps)
+        elif len(req.output_ids) >= params.max_tokens or req.num_tokens >= self.config.max_model_len:
+            self._finish(req, "length", new_ids=[tok], text=text, logprobs=lps)
+        else:
+            self._emit(req, Output(text=text, token_ids=[tok], logprobs=lps))
+
+    def _finish(self, req: Request, reason: str, new_ids=(), text: str = "", error: str | None = None,
+                logprobs=None):
+        if req.status == Status.FINISHED:
+            return
+        if reason in ("stop", "length") and req.detok is not None:
+            text += req.detok.flush()
+        if req in self.running:
+            self.running.remove(req)
+        if req in self.waiting:
+            self.waiting.remove(req)
+        self._release(req)
+        req.status = Status.FINISHED
+        self._emit(req, Output(text=text, token_ids=list(new_ids), finished=True,
+                               finish_reason=reason, error=error, logprobs=logprobs))
+
+    def _emit(self, req: Request, out: Output):
+        out.prompt_tokens = len(req.prompt_ids)
+        out.completion_tokens = len(req.output_ids)
+        out.cached_tokens = req.cached_tokens
+        try:
+            req.callback(out)
+        except Exception:  # noqa: BLE001
+            log.exception("request callback failed")

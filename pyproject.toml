@@ -1,0 +1,24 @@
+[project]
+name = "qwen4-cutile"
+version = "0.1.0"
+description = "OpenAI-compatible Qwen4-35B-A3B server on a single 16 GB GPU, every op a cuTile kernel"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "cuda-core[cu13]>=1.3.1",
+    "cuda-tile[tileiras]>=1.8.1",
+    "huggingface-hub>=2.7.0",
+    "jinja2>=3.1.6",
+    "numpy>=2.5.5",
+    "safetensors>=0.8.0",
+    "tokenizers>=0.23.3",
+]
+
+[project.scripts]
+qwen4-cutile = "qwen4_cutile:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"

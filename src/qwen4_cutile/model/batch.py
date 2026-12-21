@@ -1,0 +1,132 @@
+"""Batch description shared by the engine and the model: which tokens of which sequences one
+forward step processes (any mix of prefill chunks, decodes and speculative verifies)."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from qwen4_cutile.kernels import attention, gdn
+from qwen4_cutile.kernels.common import pad16
+from qwen4_cutile.runtime.tensor import DeviceTensor as DT
+
+PREFILL_BQ = attention.PREFILL_BQ
+
+
+@dataclass
+class SeqInput:
+    """One sequence's slice of a forward step."""
+    tokens: list[int]          # new tokens to process this step
+    start_pos: int             # absolute position of tokens[0] (= tokens already cached)
+    slot: int                  # GDN state slot
+    block_table: list[int]     # KV blocks covering positions [0, start_pos + len(tokens))
+    decode: bool | None = None  # decode path (one attention entry per token, recurrent GDN); default n == 1
+    logit_rows: int = 1        # logits for this many trailing tokens
+    snapshot: tuple[int, int] | None = None  # prefill only: (prefix snapshot row or -1, token offset 0 < o <= n)
+
+
+class ForwardBatch:
+    """Host-built metadata for one step, uploaded to the GPU.
+
+    Every array whose length depends on the batch is padded to a multiple of 16
+    (cuTile compiles one variant per shape class), so one compiled kernel serves
+    every batch. Padded token rows are computed but never used; kernels that
+    write state are launched with the real counts.
+
+    A decode-path sequence with n > 1 tokens (a speculative verify) gets n - 1 GDN
+    backup rows, consecutive from its seq_info backup column: row j holds the state
+    after its first j + 1 tokens, so any rejected suffix can be rolled back (see
+    kernels/gdn.py). Rows are numbered in sequence order.
+
+    A prefill sequence with a snapshot writes its GDN state after `offset` tokens to that row of the
+    prefix cache's snapshot tensors (Qwen4Model.step's `snapshots`). Row -1 only rounds the state
+    there, as if the prefill had stopped at the offset.
+    """
+
+    def __init__(self, seqs: list[SeqInput], block_size: int):
+        tokens, positions, slots, tok_info, seq_info, tok_seq = [], [], [], [], [], []
+        gdn_prefill, gdn_decode = [], []
+        tiles, decode, logit_rows, logit_meta = [], [], [], []
+        self.num_backups = 0
+        self.host_backups = {}      # slot -> its first backup row (verifying sequences)
+        self.has_snapshot = self.snap_round = False
+        max_blocks = pad16(max(len(s.block_table) for s in seqs))
+        B = len(seqs)
+        bt = np.zeros((pad16(B), max_blocks), np.int32)
+        row = 0
+        for b, s in enumerate(seqs):
+            n = len(s.tokens)
+            assert n > 0
+            bt[b, : len(s.block_table)] = s.block_table
+            for j, tok in enumerate(s.tokens):
+                p = s.start_pos + j
+                tokens.append(tok)
+                positions.append((p,) * 3)   # (t, h, w) multimodal rotary positions; text only: all p
+                slots.append(s.block_table[p // block_size] * block_size + p % block_size)
+                tok_info.append((j, s.slot))
+                tok_seq.append((b, p))
+            is_decode = n == 1 if s.decode is None else s.decode
+            bak = -1
+            if is_decode and n > 1:
+                bak, self.num_backups = self.num_backups, self.num_backups + n - 1
+                self.host_backups[s.slot] = bak
+            sn, off = s.snapshot or (-1, 0)
+            if s.snapshot is not None:
+                assert not is_decode and 0 < off <= n
+                self.snap_round = True
+                self.has_snapshot |= sn >= 0
+            seq_info.append((s.slot, row, n, bak, sn, off))
+            if is_decode:
+                gdn_decode.append((s.slot, row, n, bak))
+                for j in range(n):
+                    decode.append((row + j, s.start_pos + j + 1, b))
+            else:
+                gdn_prefill.append((s.slot, row, n, *(s.snapshot or ())))
+                for o in range(0, n, PREFILL_BQ):
+                    tiles.append((b, row + o, min(PREFILL_BQ, n - o), s.start_pos + o))
+            logit_rows += range(row + n - s.logit_rows, row + n)
+            logit_meta += [(s.start_pos + n - s.logit_rows + j, b) for j in range(s.logit_rows)]
+            row += n
+        self.num_tokens, self.num_seqs = row, B
+        self.block_size = block_size
+        self.host_tokens = np.asarray(tokens, np.int64)   # host copy (Qwen4 embeds on the host)
+        self.host_seqs = [(s.slot, len(s.tokens)) for s in seqs]   # (state slot, tokens) in row order
+        self.logit_meta = logit_meta   # (position, sequence) of each logit row
+        self.num_prefill_tiles, self.num_decode = len(tiles), len(decode)
+        max_dec_blocks = max((-(-kv // block_size) for _, kv, _ in decode), default=1)
+        self.max_decode_blocks = max_dec_blocks
+        self.padded_tokens, self.padded_seqs = pad16(row), pad16(B)
+
+        def up(rows, width=None):
+            n = pad16(len(rows))
+            a = np.zeros((n,) if width is None else (n, width), np.int32)
+            if rows:
+                a[: len(rows)] = rows
+            # H2D from pageable memory is staged before the call returns, so no sync needed
+            return DT.from_numpy(a, sync=False)
+
+        self.tokens = up(tokens)
+        self.positions = up(positions, 3)
+        self.slot_mapping = up(slots)
+        self.tok_info = up(tok_info, 2)
+        self.tok_seq = up(tok_seq, 2)    # (block table row, position) per token (Qwen4's indexer)
+        self.max_pos = max(p for _, p in tok_seq)
+        self.seq_info = up(seq_info, 6)
+        gdn_prefill, chunks = gdn.chunk_table(gdn_prefill)
+        self.gdn_prefill = up(gdn_prefill, 7) if gdn_prefill else None
+        self.gdn_chunks = up(chunks, 2) if chunks else None
+        self.num_gdn_chunks = len(chunks)
+        self.gdn_decode = up(gdn_decode, 4) if gdn_decode else None
+        self.num_gdn_prefill, self.num_gdn_decode = len(gdn_prefill), len(gdn_decode)
+        self.prefill_tiles = up(tiles, 4) if tiles else None
+        self.decode_info = up(decode, 3) if decode else None
+        self.logit_rows = up(logit_rows) if logit_rows else None
+        self.num_logit_rows = len(logit_rows)
+        self.block_tables = DT.from_numpy(bt, sync=False)
+
+
+@dataclass
+class StepResult:
+    logits: DT | None            # [pad16(num_logit_rows), vocab] f32, rows in ForwardBatch order
+    hidden: DT                   # [padded_tokens, hidden] bf16: final-normed hidden state of every token (MTP input)
+    conv_backup: dict | None     # GDN layer -> [rows, K-1, C] states after each verify token but the last
+    ssm_backup: dict | None      # GDN layer -> [Bp, Hv, Dk, Dv]

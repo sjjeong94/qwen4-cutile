@@ -1,0 +1,77 @@
+import itertools
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable
+
+_ids = itertools.count()
+
+
+@dataclass
+class SamplingParams:
+    max_tokens: int = 1024
+    temperature: float = 1.0
+    top_p: float = 1.0
+    top_k: int = 0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    seed: int | None = None
+    stop: list[str] = field(default_factory=list)
+    stop_token_ids: list[int] = field(default_factory=list)
+    ignore_eos: bool = False
+    logprobs: int | None = None      # None: off; k >= 0: logprob of each token plus top-k alternatives
+
+
+class Status(Enum):
+    WAITING = 0
+    RUNNING = 1
+    FINISHED = 2
+
+
+@dataclass
+class Output:
+    """Incremental result pushed to the request's callback after every step."""
+    text: str                    # newly finalized text (stop strings already removed)
+    token_ids: list[int]         # newly generated token ids
+    finished: bool = False
+    finish_reason: str | None = None   # "stop" | "length" | "abort" | "error"
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    error: str | None = None
+    # one entry per new token when logprobs were requested: (token_id, logprob, [(id, logprob), ...])
+    logprobs: list[tuple[int, float, list[tuple[int, float]]]] | None = None
+
+
+@dataclass
+class Request:
+    prompt_ids: list[int]
+    params: SamplingParams
+    callback: Callable[[Output], None]
+    id: int = field(default_factory=lambda: next(_ids))
+    arrival: float = field(default_factory=time.monotonic)
+
+    status: Status = Status.WAITING
+    output_ids: list[int] = field(default_factory=list)
+    slot: int = -1
+    blocks: list[int] = field(default_factory=list)
+    num_cached: int = 0          # tokens whose KV / state is in the cache
+    aborted: bool = False
+    detok: object = None
+    snap_point: int | None = None   # prefix cache: snapshot the state once num_cached reaches this
+    cached_tokens: int = 0          # prompt tokens served from the prefix cache
+    drafts: list = field(default_factory=list)   # MTP drafts for the tokens after the last one
+    verify: int = 0                 # drafts verified this step: tokens [last, *drafts[:verify]]
+
+    @property
+    def all_ids(self) -> list[int]:
+        return self.prompt_ids + self.output_ids
+
+    @property
+    def key_ids(self) -> list[int]:
+        """Token ids for prefix-cache hashing."""
+        return self.all_ids
+
+    @property
+    def num_tokens(self) -> int:
+        return len(self.prompt_ids) + len(self.output_ids)

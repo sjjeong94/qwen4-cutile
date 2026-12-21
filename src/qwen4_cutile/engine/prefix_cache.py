@@ -1,0 +1,151 @@
+"""Prefix caching for a hybrid (full attention + Gated DeltaNet) model.
+
+KV blocks of full-attention layers can be shared block by block, but a DeltaNet
+layer's recurrent state summarizes the whole prefix, so it cannot be split into
+blocks. An entry therefore pairs:
+
+  * the KV blocks covering positions [0, p), shared by reference count, and
+  * a snapshot of every DeltaNet layer's conv + recurrent state at position p.
+
+p is always a multiple of the block size, so a request that reuses an entry
+writes its own tokens into fresh blocks and never touches shared ones. The
+engine takes one snapshot per request, at its prompt length rounded down to a
+block boundary. A later request whose prompt extends that prompt reuses it,
+which covers multi-turn chat and repeated prompts.
+
+The snapshot is written by the prefill step itself, in the middle of its chunk
+(see kernels/gdn.py): `reserve` hands out a snapshot row before the step and
+`commit` registers the entry after it.
+
+Qwen4 has two more pieces of per-sequence state: the PLE conv state (snapshotted
+like a DeltaNet conv state) and the n-gram context on the host (its last tokens,
+which the cache rebuilds from the prompt: `load_host_state`).
+"""
+
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+
+from qwen4_cutile.model.config import Qwen4Config
+from qwen4_cutile.runtime.tensor import DeviceTensor as DT
+
+
+class BlockPool:
+    """KV block allocator with reference counts (blocks shared between requests and the cache)."""
+
+    def __init__(self, num_blocks: int):
+        self.ref = [0] * num_blocks
+        self.free = deque(range(num_blocks))
+
+    def __len__(self):
+        return len(self.free)
+
+    def alloc(self, n: int) -> list[int]:
+        assert n <= len(self.free)
+        out = [self.free.popleft() for _ in range(n)]
+        for b in out:
+            self.ref[b] = 1
+        return out
+
+    def incref(self, blocks):
+        for b in blocks:
+            self.ref[b] += 1
+
+    def decref(self, blocks):
+        for b in blocks:
+            self.ref[b] -= 1
+            assert self.ref[b] >= 0
+            if self.ref[b] == 0:
+                self.free.append(b)
+
+
+@dataclass
+class Entry:
+    pos: int            # tokens covered (multiple of block size)
+    blocks: list[int]   # KV blocks for [0, pos)
+    snap: int           # snapshot slot holding the DeltaNet state at pos
+
+
+class PrefixCache:
+    def __init__(self, cfg: Qwen4Config, cache, pool: BlockPool, num_snapshots: int, block_size: int):
+        self.cache, self.pool, self.bs = cache, pool, block_size
+        self.capacity = num_snapshots
+        self.conv, self.ssm, self.ple = {}, {}, {}
+        for i in cfg.linear_layers:
+            self.conv[i] = DT.empty((num_snapshots,) + cache.conv[i].shape[1:], cache.conv[i].dtype)
+            self.ssm[i] = DT.empty((num_snapshots,) + cache.ssm[i].shape[1:], cache.ssm[i].dtype)
+        for i, t in getattr(cache, "ple_conv", {}).items():   # Qwen4
+            self.ple[i] = DT.empty((num_snapshots,) + t.shape[1:], t.dtype)
+        self.snapshots = (self.conv, self.ssm, self.ple)   # what a model step writes the rows of
+        self.entries: OrderedDict[int, Entry] = OrderedDict()   # key -> entry, LRU order
+        self.free_snaps = deque(range(num_snapshots))
+        self.hits = 0
+        self.hit_tokens = 0
+
+    def _keys(self, ids: list[int], max_blocks: int) -> list[int]:
+        """keys[k] identifies ids[: (k + 1) * bs] (hash chain over full blocks)."""
+        keys, h = [], 0
+        for k in range(max_blocks):
+            h = hash((h, tuple(ids[k * self.bs : (k + 1) * self.bs])))
+            keys.append(h)
+        return keys
+
+    def lookup(self, ids: list[int]) -> Entry | None:
+        """Longest cached prefix that leaves at least one token to compute."""
+        nb = (len(ids) - 1) // self.bs
+        keys = self._keys(ids, nb)
+        for k in range(nb - 1, -1, -1):
+            e = self.entries.get(keys[k])
+            if e is not None:
+                self.entries.move_to_end(keys[k])
+                return e
+        return None
+
+    def pin(self, entry: Entry) -> list[int]:
+        """Reference the entry's blocks for a request (they survive even if the entry is evicted)."""
+        self.pool.incref(entry.blocks)
+        return list(entry.blocks)
+
+    def load(self, entry: Entry, slot: int, ids: list[int] | None = None):
+        """Copy the entry's DeltaNet state into `slot` (ids: the request's key ids, for state the
+        cache keeps on the host). Safe right after an eviction of the entry: the snapshot is only
+        overwritten by a later insert, which is ordered after this copy."""
+        for i in self.conv:
+            self.cache.conv[i][slot].copy_(self.conv[i][entry.snap])
+            self.cache.ssm[i][slot].copy_(self.ssm[i][entry.snap])
+        for i in self.ple:
+            self.cache.ple_conv[i][slot].copy_(self.ple[i][entry.snap])
+        if hasattr(self.cache, "load_host_state"):
+            self.cache.load_host_state(slot, ids[: entry.pos])
+        self.hits += 1
+        self.hit_tokens += entry.pos
+
+    def reserve(self, ids: list[int], pos: int) -> int | None:
+        """A snapshot row for the entry ids[:pos], to be written by the next step; None if the entry
+        exists already or every row is taken. Evicting here is safe for the same reason as in load."""
+        assert pos % self.bs == 0 and pos > 0
+        key = self._keys(ids, pos // self.bs)[-1]
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return None
+        if not self.free_snaps and not self.evict_one():
+            return None
+        return self.free_snaps.popleft()
+
+    def commit(self, ids: list[int], pos: int, snap: int, blocks: list[int]):
+        """Register the reserved row `snap`, now holding the state at `pos`, as the entry for ids[:pos]."""
+        key = self._keys(ids, pos // self.bs)[-1]
+        if key in self.entries:   # another request in the same step made it first
+            self.free_snaps.append(snap)
+            return
+        shared = blocks[: pos // self.bs]
+        self.pool.incref(shared)
+        self.entries[key] = Entry(pos, shared, snap)
+
+    def evict_one(self) -> bool:
+        """Drop the least recently used entry (frees its snapshot and its block references)."""
+        if not self.entries:
+            return False
+        _, e = self.entries.popitem(last=False)
+        self.pool.decref(e.blocks)
+        self.free_snaps.append(e.snap)
+        return True

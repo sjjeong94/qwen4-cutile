@@ -1,0 +1,1108 @@
+"""Qwen4-35B-A3B text model on GPU: every op a cuTile kernel, experts cached.
+
+ForwardBatch in, StepResult out (model/batch.py), as the engine schedules it.
+
+Where the weights live (113.6 GB of bf16 does not fit a 16 GB GPU):
+  * GPU: every dense weight (int8 by default) and an LRU cache of int4 routed experts that fills
+    the memory left after the KV cache reserve (ExpertStore).
+  * Pinned host memory: all 10240 routed experts as int4 (17.1 GB; quantized once into a cache on
+    disk, see build_expert_cache), copied to a GPU slot when a
+    token routes to an expert that is not cached. The host must see the routing for that, so each
+    MoE layer syncs once.
+  * Host memmap of the checkpoint: the token embedding (one row per token) and the 41 GB hashed
+    n-gram table of the PLE layer (16 rows of 128 per token), both looked up on the host.
+
+Model layout (HF Qwen4MoeTextModel; model/qwen4_reference.py is the readable version):
+  * The residual is 4 streams of 2048 (kept in f32). Before every block a GatedResidual reads
+    one 2048 mix of the streams; the block's output goes back into every stream with a weight.
+  * Layer 1 first adds the PLE term (gated n-gram embedding + dilated causal conv).
+  * 30 Gated DeltaNet layers (output gate sigmoid), 10 sparse-attention layers, MoE everywhere
+    (256 experts, top 8, plus a sigmoid-gated shared expert).
+
+Sparse attention (QSA): every attention layer's indexer keeps one key per group of 4 positions; a query
+past indexer_budget + 3 tokens attends to the best indexer_budget / 4 complete groups and its own
+group (kernels/indexer.py). Below that every key is selected, so the indexer only stores its keys.
+
+Prefix caching (engine/prefix_cache.py): snapshots hold the GDN conv and recurrent state and the PLE
+conv state; the n-gram context is rebuilt from the prompt (Qwen4Cache.load_host_state).
+
+Not yet: vision and W8A8 activations (w8a8 runs as int8).
+"""
+
+import copy
+import ctypes
+import json
+from concurrent.futures import ThreadPoolExecutor
+import logging
+import os
+import time
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+from cuda.core import Buffer, LegacyPinnedMemoryResource
+
+from qwen4_cutile.kernels import attention, elementwise, gdn, indexer, norm
+from qwen4_cutile.kernels import qwen4 as Q
+from qwen4_cutile.kernels.common import pad16
+from qwen4_cutile.kernels.gemm import G4, Q4Weight, QWeight, matmul, matmul_silu_mul
+from qwen4_cutile.model.config import Qwen4Config
+from qwen4_cutile.model.batch import PREFILL_BQ, ForwardBatch, StepResult
+from qwen4_cutile.runtime import device as dev
+from qwen4_cutile.runtime.safetensors_io import SafetensorsDir, bf16_to_f32, f32_to_bf16
+from qwen4_cutile.runtime.tensor import Arena, _contig_strides
+from qwen4_cutile.runtime.tensor import DeviceTensor as DT
+
+log = logging.getLogger("qwen4_cutile.qwen4")
+PREFIX = "model.language_model."
+DC = 272   # rows of a hyper-connection "down" GEMM: 256 mix + 4 inject logits, padded to 16
+
+
+def pinned(shape, dtype, dt_dtype=None):
+    """Page-locked host array (H2D copies at full PCIe speed, asynchronously): (buffer, numpy view,
+    DeviceTensor view of the same memory, which kernels can read over PCIe, or None)."""
+    n = int(np.prod(shape)) * np.dtype(dtype).itemsize
+    buf = LegacyPinnedMemoryResource().allocate(n)
+    arr = np.ctypeslib.as_array((ctypes.c_uint8 * n).from_address(int(buf.handle))).view(dtype).reshape(shape)
+    view = None
+    if dt_dtype is not None:
+        view = DT(buf, int(buf.handle), tuple(shape), _contig_strides(tuple(shape)), dt_dtype)
+    return buf, arr, view
+
+
+# --------------------------------------------------------------------- experts
+
+KEYS = {"gu_p": np.uint8, "gu_s": np.float32, "dn_p": np.uint8, "dn_s": np.float32}
+CACHE_VERSION = 1
+
+
+def expert_shapes(cfg: Qwen4Config) -> dict:
+    I, H = cfg.moe_intermediate_size, cfg.hidden_size
+    return {"gu_p": (2 * I, H // 2), "gu_s": (H // G4, 2 * I), "dn_p": (H, I // 2), "dn_s": (I // G4, H)}
+
+
+def expert_cache_dir(model_dir) -> Path:
+    """Where the int4 experts are kept between runs (17 GB): SERVE_QWEN4_EXPERT_CACHE, or
+    ~/.cache/serve/<model dir name>-experts-int4."""
+    d = os.environ.get("SERVE_QWEN4_EXPERT_CACHE")
+    return Path(d) if d else Path.home() / ".cache" / "serve" / f"{Path(model_dir).resolve().name}-experts-int4"
+
+
+def _cache_meta(cfg: Qwen4Config, model_dir) -> dict:
+    shards = sorted(Path(model_dir).glob("*.safetensors"))
+    return {"version": CACHE_VERSION, "mse_steps": Q.MSE_STEPS, "group": G4,
+            "shapes": {k: [cfg.num_hidden_layers, cfg.num_experts, *v] for k, v in expert_shapes(cfg).items()},
+            "source": [[f.name, f.stat().st_size, int(f.stat().st_mtime)] for f in shards]}
+
+
+def build_expert_cache(cfg: Qwen4Config, model_dir, st: SafetensorsDir | None = None, mtp: bool = False) -> Path:
+    """Quantize every routed expert to int4 (kernels/qwen4.py quantize_w4_mse) into the cache dir
+    unless it is there already: one file per array, [layers, experts, ...] each, and meta.json
+    (written last, so an interrupted build is redone). Uses no pinned memory. mtp: the MTP layer's
+    experts instead (mtp_*.bin, mtp_meta.json; one layer)."""
+    d = expert_cache_dir(model_dir)
+    meta = _cache_meta(cfg, model_dir)
+    if mtp:
+        prefixes, name = ["mtp.layers.0.mlp.experts."], "mtp_{}"
+        meta["shapes"] = {k: [1, *v[1:]] for k, v in meta["shapes"].items()}
+    else:
+        prefixes, name = [f"{PREFIX}layers.{i}.mlp.experts." for i in range(cfg.num_hidden_layers)], "{}"
+    mf = d / (name.format("meta") + ".json")
+    if mf.exists() and json.loads(mf.read_text()) == meta:
+        return d
+    d.mkdir(parents=True, exist_ok=True)
+    mf.unlink(missing_ok=True)
+    st = st or SafetensorsDir(model_dir)
+    E = cfg.num_experts
+    files = {k: open(d / (name.format(k) + ".bin"), "wb") for k in KEYS}
+    t = time.perf_counter()
+    try:
+        for i, p in enumerate(prefixes):
+            for wname, kp, ks in (("gate_up_proj", "gu_p", "gu_s"), ("down_proj", "dn_p", "dn_s")):
+                w = st.get(p + wname)                             # [E, N, K] bf16 bits (memmap)
+                N, K = w.shape[1:]
+                q = Q.quantize_w4_mse(DT.from_numpy(np.ascontiguousarray(w.reshape(E * N, K)), "bf16"))
+                q.p.numpy().tofile(files[kp])                     # [E*N, K/2] = [E, N, K/2]
+                sc = q.scale.numpy()                              # [K/G, E*N]
+                np.ascontiguousarray(sc.reshape(K // G4, E, N).transpose(1, 0, 2)).tofile(files[ks])
+                del q, w
+            if i % 10 == 9:
+                log.info("experts: %d/%d layers quantized to int4 (%.0f s)", i + 1, len(prefixes),
+                         time.perf_counter() - t)
+    finally:
+        for f in files.values():
+            f.close()
+    for k in KEYS:
+        want = int(np.prod(meta["shapes"][k])) * np.dtype(KEYS[k]).itemsize
+        assert (d / (name.format(k) + ".bin")).stat().st_size == want, k
+    mf.write_text(json.dumps(meta))
+    log.info("int4 %sexperts cached in %s", "MTP " if mtp else "", d)
+    return d
+
+
+def open_expert_cache(cfg: Qwen4Config, model_dir) -> dict:
+    """Read-only memmaps of a built cache (build_expert_cache), {key: [layers, experts, ...]}."""
+    d = expert_cache_dir(model_dir)
+    meta = json.loads((d / "meta.json").read_text())
+    return {k: np.memmap(d / f"{k}.bin", KEYS[k], "r", shape=tuple(meta["shapes"][k])) for k in KEYS}
+
+
+def _read_into(path: Path, dst: np.ndarray, chunk: int = 256 << 20):
+    """File -> dst (pinned), dropping the file's pages from the page cache as it goes."""
+    mv = memoryview(dst.reshape(-1).view(np.uint8))
+    with open(path, "rb", buffering=0) as f:
+        fd, off = f.fileno(), 0
+        while off < len(mv):
+            n = f.readinto(mv[off : off + chunk])
+            assert n, path
+            os.posix_fadvise(fd, off, n, os.POSIX_FADV_DONTNEED)
+            off += n
+
+
+def dequantize_expert(arrays: dict, i: int, e: int):
+    """(gate_up [2I, H], down [H, I]) float32 of layer i's expert e, as the GPU computes with them."""
+    def deq(p, sc):
+        b = np.asarray(p).astype(np.int16)
+        n, k2 = b.shape
+        lo = ((b & 15) - 8).reshape(n, k2 // G4, G4)
+        hi = ((b >> 4) - 8).reshape(n, k2 // G4, G4)
+        s = np.asarray(sc).T.reshape(n, -1, 1)                 # [N, K/G, 1]
+        w = np.stack([lo * s[:, 0::2], hi * s[:, 1::2]], axis=2)   # [N, K/2G, 2, G]
+        return bf16_to_f32(f32_to_bf16(w.reshape(n, -1).astype(np.float32)))
+    a = arrays
+    return deq(a["gu_p"][i, e], a["gu_s"][i, e]), deq(a["dn_p"][i, e], a["dn_s"][i, e])
+
+
+class ExpertStore:
+    """Routed experts: int4 (gemm.Q4Weight layout per expert) in pinned host memory, and a GPU cache
+    of `num_slots` experts with LRU replacement. Loaded from the int4 cache (build_expert_cache).
+
+    Per expert: gate_up packed [2I, K/2] u8 + scales [K/G, 2I] f32, down packed [H, I/2] u8 + scales
+    [I/G, H] f32 (1.67 MB). The GPU pools stack slots along the first axis (kernels/qwen4.py).
+
+    The expert GEMMs look each expert's slot up in a device table (slot_dev [L, E], -1: not cached)
+    and read an uncached expert straight from host memory over PCIe. So a step can run without the
+    host knowing the routing (decode), and the cache is kept up to date between steps: maintain()
+    reads the previous step's routing, and copies the experts it missed into LRU slots on a copy
+    stream. A slot is taken from the table before its copy starts (after the kernels that may still
+    read it), and the new expert is entered only once its copy is done. ensure() is the synchronous
+    path (prefill): it copies a layer's missing experts in on the compute stream before the GEMMs."""
+
+    MAX_ADMIT = 128   # experts copied in per step at most (a burst would hold the copy engine)
+
+    def __init__(self, cfg: Qwen4Config, model_dir, st: SafetensorsDir | None = None, mtp: bool = False):
+        """mtp: the MTP layer's experts too, as layer num_hidden_layers (they share the GPU cache, so
+        they leave it while MTP is not used)."""
+        L = cfg.num_hidden_layers
+        self.L, self.E, self.K = L + mtp, cfg.num_experts, cfg.num_experts_per_tok
+        self.shapes = expert_shapes(cfg)
+        d = build_expert_cache(cfg, model_dir, st)
+        if mtp:
+            build_expert_cache(cfg, model_dir, st, mtp=True)
+        t = time.perf_counter()
+        self.host, self.host_dt, self._bufs = {}, {}, []
+        for k, (a, b) in self.shapes.items():
+            buf, arr, view = pinned((self.L, self.E, a, b), KEYS[k], "u8" if k.endswith("_p") else "f32")
+            self._bufs.append(buf)
+            _read_into(d / f"{k}.bin", arr[:L])
+            if mtp:
+                _read_into(d / f"mtp_{k}.bin", arr[L:])
+            self.host[k] = arr
+            self.host_dt[k] = view.view(self.L * self.E * a, b)
+        log.info("int4 experts read into pinned memory in %.1f s", time.perf_counter() - t)
+        self.bytes_per_expert = sum(int(np.prod(s)) * np.dtype(KEYS[k]).itemsize for k, s in self.shapes.items())
+        self.num_slots = 0
+        self.hits = self.misses = 0
+
+    def dequantize(self, i: int, e: int):
+        return dequantize_expert(self.host, i, e)
+
+    def close(self):
+        """Free the pinned host copy now (the arrays in self.host must not be used after this)."""
+        dev.sync()
+        if self.num_slots:
+            self.copy_stream.sync()
+        self.host, self.host_dt = {}, {}
+        for b in self._bufs:
+            b.close()
+        self._bufs = []
+
+    def allocate(self, num_slots: int, max_tokens: int = 16):
+        """GPU pools for num_slots experts, filled evenly across layers (the LRU takes over from there).
+        max_tokens: the most tokens of a step that runs without syncing (routing buffer rows)."""
+        S = self.num_slots = num_slots
+        self.pool = {}
+        for k, (a, b) in self.shapes.items():
+            self.pool[k] = DT.empty((S * a, b), "u8" if k.endswith("_p") else "f32")
+        self.slot_of = np.full((self.L, self.E), -1, np.int32)
+        self.slot_dev = DT.empty((self.L, self.E), "i32")
+        self.lru: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self.free = list(range(S - 1, -1, -1))
+        per = S // self.L
+        for e in range(min(per, self.E)):
+            for i in range(self.L):
+                s = self.free.pop()
+                self._copy(i, e, s, dev.stream())
+                self._enter(i, e, s)
+        self._upload()
+        self.copy_stream = dev.device().create_stream()
+        self.pending = []            # (copy-done event, [(layer, expert, slot)])
+        self.inflight = set()
+        self.max_tokens = max_tokens
+        # zeros: a layer's row is read every step, also before it is first written (the MTP layer's
+        # is written after the step's read-back, so maintain() sees the MTP's routing one step late)
+        self.routes_dev = DT.zeros((self.L, max_tokens * self.K), "i32")
+        self._routes_buf, self.routes_host, _ = pinned((self.L, max_tokens * self.K), np.int32)
+        self.routes_event, self.routes_n = None, 0
+        dev.sync()
+
+    # ---- helpers
+    def layer(self, i: int):
+        """(slot table row, gate_up pool, down pool, gate_up host, down host) for the GEMMs of layer i."""
+        E, sh, h = self.E, self.shapes, self.host_dt
+        rows = lambda k: h[k][i * E * sh[k][0] : (i + 1) * E * sh[k][0]]
+        return (self.slot_dev[i], (self.pool["gu_p"], self.pool["gu_s"]), (self.pool["dn_p"], self.pool["dn_s"]),
+                (rows("gu_p"), rows("gu_s")), (rows("dn_p"), rows("dn_s")))
+
+    def _copy(self, i, e, s, stream):
+        for k in self.shapes:
+            src = self.host[k][i, e]
+            Buffer.from_handle(self.pool[k].ptr + s * src.nbytes, src.nbytes).copy_from(
+                Buffer.from_handle(src.ctypes.data, src.nbytes), stream=stream)
+
+    def _enter(self, i, e, s):
+        self.slot_of[i, e] = s
+        self.lru[(i, e)] = s
+
+    def _take_slot(self, keep=()):
+        """A free slot, or the least recently used one (not in `keep`), taken out of the table."""
+        if self.free:
+            return self.free.pop()
+        victim = next((key for key in self.lru if key not in keep), None) or next(iter(self.lru))
+        self.slot_of[victim] = -1
+        return self.lru.pop(victim)
+
+    def _upload(self):
+        self.slot_dev.copy_from_host(self.slot_of, sync=False)   # staged: the host copy may change after
+
+    def _apply_done(self, wait=False) -> bool:
+        changed, left = False, []
+        for ev, items in self.pending:
+            if wait or ev.is_done:
+                if wait:
+                    ev.sync()
+                for i, e, s in items:
+                    self._enter(i, e, s)
+                    self.inflight.discard((i, e))
+                changed = True
+            else:
+                left.append((ev, items))
+        self.pending = left
+        return changed
+
+    # ---- synchronous path (prefill)
+    def ensure(self, i: int, experts: np.ndarray):
+        """Copy layer i's `experts` (unique ids) that are not cached into slots, on the compute stream,
+        and update the device table, so the GEMMs that follow find all of them on the GPU."""
+        changed = self._apply_done(wait=bool(self.pending))
+        need = {(i, int(e)) for e in experts}
+        for key in need:
+            if self.slot_of[key] >= 0:
+                self.lru.move_to_end(key)
+                self.hits += 1
+        for key in need:
+            if self.slot_of[key] < 0:
+                self.misses += 1
+                s = self._take_slot(keep=need)
+                self._copy(*key, s, dev.stream())
+                self._enter(*key, s)
+                changed = True
+        if changed:
+            self._upload()
+
+    # ---- asynchronous path (decode)
+    def finish_step(self, n_tokens: int):
+        """After a step whose MoE layers wrote their routing to routes_dev: read it back (async)."""
+        Buffer.from_handle(self.routes_dev.ptr, self.routes_dev.nbytes).copy_to(
+            Buffer.from_handle(self.routes_host.ctypes.data, self.routes_host.nbytes), stream=dev.stream())
+        self.routes_event = dev.stream().record()
+        self.routes_n = n_tokens
+
+    def maintain(self):
+        """Before a step: enter finished copies, then count the last decode step's hits and misses
+        and start copying the missed experts in."""
+        changed = self._apply_done()
+        if self.routes_event is not None:
+            self.routes_event.sync()   # done already: the engine read that step's logits
+            self.routes_event = None
+            r = self.routes_host[:, : self.routes_n * self.K]
+            used = {(i, int(e)) for i in range(self.L) for e in np.unique(r[i])}
+            admit = []
+            for key in used:
+                if self.slot_of[key] >= 0:
+                    self.lru.move_to_end(key)
+                    self.hits += 1
+                else:
+                    self.misses += 1
+                    if key not in self.inflight and len(admit) < self.MAX_ADMIT:
+                        admit.append(key)
+            if admit:
+                items = [(i, e, self._take_slot(keep=used)) for i, e in admit]
+                self._upload()                 # the victims leave the table first ...
+                taken = dev.stream().record()  # ... after every kernel that may still read them
+                self.copy_stream.wait(taken)
+                for i, e, s in items:
+                    self._copy(i, e, s, self.copy_stream)
+                    self.inflight.add((i, e))
+                self.pending.append((self.copy_stream.record(), items))
+                changed = False
+        if changed:
+            self._upload()
+
+
+# --------------------------------------------------------------------- weights
+
+class Weights:
+    def __init__(self, cfg: Qwen4Config, model_dir, weight_dtype: str = "int8", keep_bf16=(), int4=(),
+                 load_mtp: bool = False):
+        """weight_dtype: dense layers in int8 (weight-only, bf16 activations) or bf16. "w8a8" runs as
+        int8 (the Qwen4 kernels take no int8 activations yet). Routers, norms and the PLE projections
+        stay bf16."""
+        assert weight_dtype in ("bf16", "int8", "w8a8"), weight_dtype
+        st = self.st = SafetensorsDir(model_dir)
+        keep_bf16 = set(keep_bf16) | set(filter(None, os.environ.get("SERVE_QWEN4_KEEP_BF16", "").split(",")))
+        q8 = QWeight.quantize if weight_dtype != "bf16" else (lambda w: w)
+
+        # int4: groups in int4 (MSE scales, like the experts) instead of int8
+        int4 = set(int4) | set(filter(None, os.environ.get("SERVE_QWEN4_DENSE_INT4", "").split(",")))
+        self.int4_groups = int4
+
+        def quant_for(group):   # keep_bf16: groups (hc, attn, gdn, shared, head) left in bf16
+            if group in keep_bf16:
+                return lambda w: w
+            return Q.quantize_w4_mse if group in int4 else q8
+
+        def raw(name):   # the MTP's tensors are top-level ("mtp."), the rest under PREFIX
+            return st.get(name if name.startswith("mtp.") else PREFIX + name)
+
+        def up(name):
+            return DT.from_numpy(np.ascontiguousarray(raw(name)), "bf16")
+
+        def cat(names, rows=None):
+            a = np.concatenate([raw(n).reshape(-1, raw(n).shape[-1]) for n in names], axis=0)
+            if rows is not None and rows > a.shape[0]:
+                a = np.concatenate([a, np.zeros((rows - a.shape[0], a.shape[1]), a.dtype)])
+            return DT.from_numpy(np.ascontiguousarray(a), "bf16")
+
+        def hc(p, combine=True):
+            names = [p + "input_mix_weight_down.weight"] + ([p + "block_inject_weight.weight"] if combine else [])
+            qh = quant_for("hc")
+            return {"norm": up(p + "hc_norm.weight"), "dc": qh(cat(names, DC if combine else None)),
+                    "up": qh(up(p + "input_mix_weight_up.weight"))}
+
+        H = cfg.hidden_size
+        self.rows = RowReader()
+        self.embed = raw("embed_tokens.weight")              # host memmap [vocab, H]
+        self.lm_head = quant_for("head")(DT.from_numpy(np.ascontiguousarray(st.get("lm_head.weight")), "bf16"))
+        self.mixer = hc("hyper_connection_mixer.", combine=False)
+        def block(p, kind):
+            L = {"kind": kind, "attn_hc": hc(p + "attn_hyper_connection."),
+                 "mlp_hc": hc(p + "mlp_hyper_connection."),
+                 "router": cat([p + "mlp.gate.weight", p + "mlp.shared_expert_gate.weight"], DC),
+                 "sh_gate_up": quant_for("shared")(cat([p + "mlp.shared_expert.gate_proj.weight",
+                                          p + "mlp.shared_expert.up_proj.weight"])),
+                 "sh_down": quant_for("shared")(up(p + "mlp.shared_expert.down_proj.weight"))}
+            if kind == "full_attention":
+                a = p + "self_attn."
+                qa = quant_for("attn")
+                L.update(qkv=qa(cat([a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight"])),
+                         o=qa(up(a + "o_proj.weight")), q_norm=up(a + "q_norm.weight"),
+                         k_norm=up(a + "k_norm.weight"), idx_qk=qa(up(a + "indexer.index_qk_proj.weight")),
+                         idx_qn=up(a + "indexer.q_layernorm.weight"),
+                         idx_kn=up(a + "indexer.k_layernorm.weight"))
+            else:
+                a = p + "linear_attn."
+                L["in"] = quant_for("gdn")(cat([a + "in_proj_qkv.weight", a + "in_proj_z.weight",
+                                     a + "in_proj_b.weight", a + "in_proj_a.weight"]))
+                conv = raw(a + "conv1d.weight")[:, 0, :]  # [C, K]
+                L["conv_wt"] = DT.from_numpy(np.ascontiguousarray(conv.T), "bf16")
+                L["A_log"] = up(a + "A_log")
+                L["dt_bias"] = up(a + "dt_bias")
+                L["norm"] = up(a + "norm.weight")
+                L["out"] = quant_for("gdn")(up(a + "out_proj.weight"))
+            return L
+
+        self.layers = []
+        for i, kind in enumerate(cfg.layer_types):
+            p = f"layers.{i}."
+            L = block(p, kind)
+            if i in cfg.ple_layers:
+                L["ple"] = self._ple(cfg, st, p + "ple.", raw, up, self.rows)
+            self.layers.append(L)
+        self.mtp = None
+        if load_mtp:
+            # the MTP layer (an attention layer with its own 256 experts, all int4 on the GPU) and
+            # its inputs: the main model's final streams and the next token's embedding (see mtp_step)
+            m = self.mtp = block("mtp.layers.0.", "full_attention")
+            m.update(pre_e=up("mtp.pre_fc_norm_embedding.weight"), pre_h=up("mtp.pre_fc_norm_hidden.weight"),
+                     fc_e=q8(up("mtp.fc_embedding.weight")), fc_h=q8(up("mtp.fc_hidden.weight")),
+                     mixer=hc("mtp.hyper_connection_mixer.", combine=False))
+        dev.sync()
+
+    @staticmethod
+    def _ple(cfg, st, p, raw, up, rows):
+        # dilated causal conv (kernel K, dilation ngram_size) as a plain one with zero taps between
+        K, dil = cfg.ple_conv_kernel_size, cfg.ngram_size
+        w = raw(p + "conv1d.weight")[:, 0, :]  # [C, K] bf16 bits
+        wt = np.zeros(((K - 1) * dil + 1, w.shape[0]), np.uint16)
+        wt[::dil] = w.T
+        e = p + "ple_embedding."
+        return {"key": up(p + "key_proj.weight"), "value": up(p + "value_proj.weight"),
+                "norm_key": up(p + "norm_key.weight"), "norm_query": up(p + "norm_query.weight"),
+                "norm_conv": up(p + "norm_conv.weight"), "conv_wt": DT.from_numpy(wt, "bf16"),
+                "mult": raw(e + "layer_multipliers").astype(np.int64),
+                "sizes": raw(e + "ngram_heads_vocab_sizes").astype(np.int64),
+                "offs": raw(e + "ngram_heads_offsets").astype(np.int64),
+                "shards": [raw(f"{e}ngram_embedding.shard_{k}.weight") for k in range(cfg.split_ngram_parts)],
+                "tables": [rows.table(st, PREFIX + f"{e}ngram_embedding.shard_{k}.weight")
+                           for k in range(cfg.split_ngram_parts)]}
+
+
+class RowReader:
+    """Random rows of tables in checkpoint files that don't fit in RAM (the 41 GB n-gram table),
+    read with pread from a thread pool.
+
+    Through the memmap every row was a page fault served one after another, each also reading ahead
+    128 KB for a 256-byte row: ~0.3 ms a row, 5 s for a 1024-token prompt from the disk. Here the
+    file says no readahead (POSIX_FADV_RANDOM) and up to `threads` reads are in flight at once."""
+
+    PARALLEL_MIN = 4   # fewer rows are read on the calling thread (a decode token needs 16)
+
+    def __init__(self, threads: int = 32):
+        self.fds = {}
+        self.pool = ThreadPoolExecutor(threads, thread_name_prefix="rows") if threads > 1 else None
+        self.threads = threads
+
+    def table(self, st: SafetensorsDir, name: str):
+        """(fd, data offset, row bytes, rows) of a 2-D tensor."""
+        path, off = st.location(name)
+        if path not in self.fds:
+            fd = os.open(path, os.O_RDONLY)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+            self.fds[path] = fd
+        rows, width = st.shape(name)
+        return self.fds[path], off, width * 2, rows   # bf16
+
+    def read(self, jobs: list, out: np.ndarray):
+        """jobs: [(table, row indices, output rows)]; out: [n, row bytes] uint8."""
+        work = [(fd, off + int(r) * rb, rb, int(o)) for (fd, off, rb, _), rows, outs in jobs
+                for r, o in zip(rows, outs)]
+
+        def run(part):
+            for fd, pos, n, o in part:
+                out[o] = np.frombuffer(os.pread(fd, n, pos), np.uint8)
+
+        if self.pool is None or len(work) < self.PARALLEL_MIN:
+            run(work)
+        else:
+            k = -(-len(work) // self.threads)
+            list(self.pool.map(run, [work[j : j + k] for j in range(0, len(work), k)]))
+
+
+# --------------------------------------------------------------------- cache
+
+KV_STORAGE = {"bf16": "bf16", "fp8": "u8"}
+
+
+class Qwen4Cache:
+    """Paged KV for the attention layers; per slot: DeltaNet conv + recurrent state, PLE conv state."""
+
+    def __init__(self, cfg: Qwen4Config, num_slots: int, num_blocks: int, block_size: int = 64, mtp: bool = False,
+                 ssm_dtype: str = "bf16", kv_dtype: str = "bf16"):
+        self.num_slots, self.num_blocks, self.block_size = num_slots, num_blocks, block_size
+        Hkv, D = cfg.num_key_value_heads, cfg.head_dim
+        self.k, self.v, self.conv, self.ssm, self.ple_conv = {}, {}, {}, {}, {}
+        self.ik, self.ig = {}, {}   # indexer: raw keys per position, normed + rotated key per group
+        self.ple_ids = {}   # (layer, slot) -> last ngram_size - 1 tokens (host)
+        self.ngram_ctx, self.eos = cfg.ngram_size - 1, cfg.eos_token_id
+        for i in list(cfg.full_layers) + (["mtp"] if mtp else []):
+            self.k[i] = DT.zeros((num_blocks, Hkv, block_size, D), KV_STORAGE[kv_dtype])
+            self.v[i] = DT.zeros((num_blocks, Hkv, block_size, D), KV_STORAGE[kv_dtype])
+            self.ik[i] = DT.zeros((num_blocks, block_size, cfg.indexer_head_dim), "bf16")
+            self.ig[i] = DT.zeros((num_blocks, block_size // cfg.indexer_group, cfg.indexer_head_dim), "bf16")
+        Hv, Dk, Dv = cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim
+        for i in cfg.linear_layers:
+            self.conv[i] = DT.zeros((num_slots, cfg.linear_conv_kernel_dim - 1, cfg.linear_conv_dim), "bf16")
+            self.ssm[i] = DT.zeros((num_slots, Hv, Dk, Dv), ssm_dtype)
+        for i in cfg.ple_layers:
+            self.ple_conv[i] = DT.zeros((num_slots, Qwen4Cache._ple_state_rows(cfg), cfg.hc_count * cfg.hidden_size),
+                                        "bf16")
+
+    @staticmethod
+    def _ple_state_rows(cfg):
+        return (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
+
+    def load_host_state(self, slot: int, ids):
+        """The n-gram context of a slot whose state came from a prefix snapshot of ids (its last
+        ngram_size - 1 tokens, eos before the first token, as _ngram_ids starts a sequence)."""
+        ctx = self.ngram_ctx
+        hist = np.concatenate([np.full(ctx, self.eos, np.int64), np.asarray(ids, np.int64)])[-ctx:]
+        for i in self.ple_conv:
+            self.ple_ids[(i, slot)] = hist.copy()
+
+    def reset_slot(self, slot: int):
+        for d in (self.conv, self.ssm, self.ple_conv):
+            for i in d:
+                d[i][slot].zero_()
+        for key in [k for k in self.ple_ids if k[1] == slot]:
+            del self.ple_ids[key]
+
+    @staticmethod
+    def bytes_per_slot(cfg: Qwen4Config, ssm_dtype: str = "bf16") -> int:
+        conv = (cfg.linear_conv_kernel_dim - 1) * cfg.linear_conv_dim * 2
+        ssm = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * \
+            (4 if ssm_dtype == "f32" else 2)
+        ple = Qwen4Cache._ple_state_rows(cfg) * cfg.hc_count * cfg.hidden_size * 2
+        return len(cfg.linear_layers) * (conv + ssm) + len(cfg.ple_layers) * ple
+
+    @staticmethod
+    def bytes_per_block(cfg: Qwen4Config, block_size: int, mtp: bool = False, kv_dtype: str = "bf16") -> int:
+        item = 1 if kv_dtype == "fp8" else 2
+        kv = 2 * block_size * cfg.num_key_value_heads * cfg.head_dim * item
+        idx = (block_size + block_size // cfg.indexer_group) * cfg.indexer_head_dim * 2
+        return (len(cfg.full_layers) + mtp) * (kv + idx)
+
+
+# --------------------------------------------------------------------- model
+
+class _DecodeGraph:
+    """Input buffers of one captured decode step (see Qwen4Model._graph_step)."""
+    ARRAYS = ("tokens", "positions", "slot_mapping", "tok_info", "seq_info", "gdn_decode", "decode_info",
+              "logit_rows", "block_tables", "tok_seq")
+
+    def __init__(self, batch: ForwardBatch, emb: np.ndarray, ngram: dict):
+        self.batch = copy.copy(batch)   # same counts; the arrays below replace the batch's own
+        for name in self.ARRAYS:
+            src = getattr(batch, name)
+            if src is not None:
+                setattr(self.batch, name, DT.empty(src.shape, src.dtype))
+        T = batch.padded_tokens
+        self.staging, self._bufs = {}, []
+        self.emb = self._input("emb", (T, emb.shape[1]))
+        self.ngram = {i: self._input(i, (T, a.shape[1])) for i, a in ngram.items()}
+        self.graph = self.plan = self.logits = self.hidden = None
+
+    def _input(self, key, shape):
+        buf, arr, _ = pinned(shape, np.uint16)
+        arr[:] = 0
+        self._bufs.append(buf)
+        self.staging[key] = arr
+        return DT.zeros(shape, "bf16")
+
+    def feed(self, batch: ForwardBatch, emb: np.ndarray, ngram: dict):
+        """Copy this step's arrays and host lookups into the input buffers (on the stream, before the graph)."""
+        for name in self.ARRAYS:
+            src = getattr(batch, name)
+            if src is not None:
+                getattr(self.batch, name).copy_(src)
+        n = len(emb)
+        for key, rows, dst in [("emb", emb, self.emb)] + [(i, ngram[i], self.ngram[i]) for i in ngram]:
+            st = self.staging[key]
+            st[:n] = rows
+            Buffer.from_handle(dst.ptr, dst.nbytes).copy_from(Buffer.from_handle(st.ctypes.data, st.nbytes),
+                                                              stream=dev.stream())
+
+
+
+class Qwen4Model:
+    # MTP only while one request runs: verifying k tokens per request makes the step's distinct
+    # experts grow with requests x tokens (cache misses, expert reads); 2 requests were already
+    # slower with it (117 vs 122 tok/s), 8 much slower (157 vs 202)
+    spec_max_batch = 1
+    takes_reserve = True     # the engine passes the GPU memory to leave free (see __init__)
+
+    def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
+                 weight_dtype: str = "int8", reserve_bytes: int | None = None):
+        """reserve_bytes: GPU memory to leave free for the KV cache, state slots and activations after
+        the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB."""
+        dev.init()
+        self.cfg = c = cfg or Qwen4Config.from_model_dir(model_dir)
+        t = time.perf_counter()
+        self.w = Weights(c, model_dir, weight_dtype, load_mtp=load_mtp)
+        log.info("dense weights loaded in %.1f s", time.perf_counter() - t)
+        self.experts = ExpertStore(c, model_dir, self.w.st, mtp=load_mtp)
+        dev.trim()
+        if reserve_bytes is None:
+            reserve_bytes = int(float(os.environ.get("SERVE_QWEN4_RESERVE_GB", "3")) * 2**30)
+        from cuda.bindings import driver
+        _, free, _ = driver.cuMemGetInfo()
+        slots = int((free - reserve_bytes) // self.experts.bytes_per_expert)
+        self.experts.allocate(slots)
+        self._pairs = {}
+        self.use_graphs = os.environ.get("SERVE_QWEN4_GRAPHS", "1") != "0"
+        self._graphs, self._arena, self._graph_cache = {}, None, None
+        self._bak, self._bak_rows = None, 0      # verify backups, shared by every step (see _backups)
+        self._ple_hist, self._step_backups = {}, {}
+        self._ones = {}
+        log.info("expert cache: %d of %d experts (%.0f%%, %.2f GB) on the GPU", slots, self.experts.L *
+                 c.num_experts, 100 * slots / (self.experts.L * c.num_experts),
+                 slots * self.experts.bytes_per_expert / 1e9)
+        self.load_seconds = time.perf_counter() - t
+        inv_freq = 1.0 / (c.rope_theta ** (np.arange(0, c.rotary_dim, 2, dtype=np.float32) / c.rotary_dim))
+        self.inv_freq = DT.from_numpy(inv_freq.astype(np.float32))
+        self.max_context = self.context_limit(c)
+
+    @staticmethod
+    def context_limit(cfg: Qwen4Config) -> int:
+        """Longest context served (the checkpoint's max_position_embeddings)."""
+        return cfg.max_position_embeddings
+
+    def _sparse(self, batch: ForwardBatch) -> bool:
+        """Does any query of the step have more complete key groups than the indexer budget? (Else
+        every key is selected: the selection is skipped.)"""
+        c = self.cfg
+        return (batch.max_pos + 1) // c.indexer_group > c.indexer_budget // c.indexer_group
+
+    def forward(self, batch: ForwardBatch, cache: Qwen4Cache, return_hidden: bool = False):
+        res = self.step(batch, cache, collect=return_hidden)
+        return (res.logits, self._collected) if return_hidden else res.logits
+
+    # ---- host lookups
+    def _host_rows(self, table_rows: np.ndarray, T: int) -> DT:
+        a = np.zeros((T, table_rows.shape[1]), np.uint16)
+        a[: len(table_rows)] = table_rows
+        return DT.from_numpy(a, "bf16", sync=False)
+
+    def _ngram_ids(self, i, P, batch: ForwardBatch, cache) -> np.ndarray:
+        """[num_tokens, heads] rows of the n-gram table, as Qwen4Reference.ngram_ids per sequence; each
+        slot keeps its last ngram_size - 1 tokens on the host (eos before the first token)."""
+        c = self.cfg
+        ctx, eos = c.ngram_size - 1, c.eos_token_id
+        out, row = [], 0
+        for slot, n in batch.host_seqs:
+            toks = batch.host_tokens[row : row + n]
+            row += n
+            prev = cache.ple_ids.get((i, slot))
+            if prev is None:
+                prev = np.full(ctx, eos, np.int64)
+            hist = np.concatenate([prev, toks])
+            cache.ple_ids[(i, slot)] = hist[-ctx:].copy()
+            self._ple_hist[(i, slot)] = hist   # a verify step's rollback takes the context back
+            pos = np.arange(len(hist))
+            eos_pos = np.where(hist == eos, pos, -1)
+            prev_eos = np.concatenate([[-1], np.maximum.accumulate(eos_pos)[:-1]])
+            in_seg = pos - (prev_eos + 1)
+            shifted = [np.where((in_seg >= s) & (pos - s >= 0), hist[np.maximum(pos - s, 0)], eos)
+                       for s in range(c.ngram_size)]
+            blocks = []
+            with np.errstate(over="ignore"):
+                for g in range(2, c.ngram_size + 1):
+                    a = (g - 2) * c.heads_per_ngram
+                    mixed = shifted[0] * P["mult"][0]
+                    for q in range(1, g):
+                        mixed = np.bitwise_xor(mixed, shifted[q] * P["mult"][q])
+                    ids = np.remainder(mixed[:, None], P["sizes"][None, a : a + c.heads_per_ngram])
+                    blocks.append(ids + P["offs"][None, a : a + c.heads_per_ngram])
+            out.append(np.concatenate(blocks, axis=1)[ctx:])
+        return np.concatenate(out)
+
+    def _ngram_rows(self, P, ids: np.ndarray) -> np.ndarray:
+        """The n-gram table rows of ids [tokens, heads] -> [tokens, heads * width] bf16 bits; each
+        distinct row read once (see RowReader)."""
+        n_rows, width = P["shards"][0].shape
+        uniq, inv = np.unique(ids.reshape(-1), return_inverse=True)
+        shard, row = np.divmod(uniq, n_rows)
+        got = np.empty((len(uniq), width * 2), np.uint8)
+        jobs = []
+        for s in np.unique(shard):
+            m = np.nonzero(shard == s)[0]
+            jobs.append((P["tables"][s], row[m], m))
+        self.w.rows.read(jobs, got)
+        return got.view(np.uint16)[inv].reshape(ids.shape[0], -1)
+
+    # ---- blocks
+    def _hc_mix(self, hcw, hn: DT, T: int, nT: int, inj: DT | None) -> DT:
+        """GatedResidual mix of the normed streams hn -> block input [T, H]; writes inj if given."""
+        c = self.cfg
+        out = DT.empty((T, c.hidden_size), "bf16")
+        if isinstance(hcw["dc"], (QWeight, Q4Weight)) and T <= 16:
+            # decode: N = 272, K = 8192 gives the plain GEMM only 17 blocks; split over K to fill the GPU
+            # (prefill keeps the plain GEMM: enough rows, and the same summation order as before)
+            d = Q.matmul_splitk(hn, hcw["dc"])
+        else:
+            d = matmul(hn, hcw["dc"], DT.empty((T, hcw["dc"].shape[0]), "f32")).view(1, T, -1)
+        m = DT.empty((T, c.hc_lowrank), "bf16")
+        Q.hc_act(d, m, inj, nT, c.hc_count)
+        u = matmul(m, hcw["up"], DT.empty((T, c.hc_count * c.hidden_size), "f32"))
+        Q.hc_mix(u, hn, out, nT, c.hc_count)
+        return out
+
+    def _decode_plan(self, batch: ForwardBatch, max_blocks: int | None = None):
+        """max_blocks: plan for up to this many KV blocks (a graph serves every context up to it)."""
+        c = self.cfg
+        H, Hkv, D = c.num_attention_heads, c.num_key_value_heads, c.head_dim
+        splits, ws = (1, 0), None
+        if batch.decode_info is not None:
+            splits = attention.decode_splits(batch.num_decode, max_blocks or batch.max_decode_blocks, Hkv)
+            if splits[0] > 1:
+                G, Bp, Sp = H // Hkv, pad16(batch.num_decode), pad16(splits[0])
+                ws = (DT.empty((Bp, Hkv, Sp, G), "f32"), DT.empty((Bp, Hkv, Sp, G), "f32"),
+                      DT.empty((Bp, Hkv, Sp, G, D), "f32"))
+        return splits, ws
+
+    @property
+    def has_mtp(self) -> bool:
+        return self.w.mtp is not None
+
+    def _attention(self, i, L, cache: Qwen4Cache, h, batch: ForwardBatch, plan) -> DT:
+        c = self.cfg
+        T, nT = batch.padded_tokens, batch.num_tokens
+        H, Hkv, D = c.num_attention_heads, c.num_key_value_heads, c.head_dim
+        Hi, Di = c.indexer_n_heads, c.indexer_head_dim
+        kc, vc = cache.k[i], cache.v[i]
+        qkv = matmul(h, L["qkv"])
+        q = DT.empty((T, H, D), "bf16")
+        attention.qk_norm_rope_store(qkv, batch.positions, batch.slot_mapping, L["q_norm"], L["k_norm"],
+                                     self.inv_freq, q, kc, vc, c.rms_norm_eps, H, Hkv, D, c.rotary_dim,
+                                     n_tokens=nT, mrope_section=c.mrope_section)
+        # indexer: its keys are stored at every step, the selection made only past the budget
+        qi = DT.empty((T, Hi, Di), "bf16")
+        indexer.store_keys(matmul(h, L["idx_qk"]), batch.positions, batch.slot_mapping, L["idx_qn"], L["idx_kn"],
+                           self.inv_freq, qi, cache.ik[i], cache.ig[i], c.rms_norm_eps, Hi, Di, c.rotary_dim, nT,
+                           G=c.indexer_group)
+        mask = sel = None
+        if self._sparse(batch):
+            mask, *sel = indexer.select(qi, cache.ig[i], batch.block_tables, batch.tok_seq, nT, c.indexer_budget
+                                  // c.indexer_group, Di, G=c.indexer_group, prefill_tiles=batch.prefill_tiles,
+                                  n_tiles=batch.num_prefill_tiles, decode_info=batch.decode_info,
+                                  n_decode=batch.num_decode, BQ=PREFILL_BQ)
+        attn = DT.empty((T, H, D), "bf16")
+        gate = attention.gate_view(qkv, H, Hkv, D)
+        if batch.prefill_tiles is not None:
+            attention.attention_prefill(q, kc, vc, gate, attn, batch.block_tables, batch.prefill_tiles, D ** -0.5,
+                                        BQ=PREFILL_BQ, n_tiles=batch.num_prefill_tiles, mask=mask,
+                                        mask_group=c.indexer_group)
+        if batch.decode_info is not None and sel:   # only the selected keys are read
+            attention.attention_decode_sparse(q, kc, vc, gate, attn, batch.block_tables, batch.decode_info, *sel,
+                                              D ** -0.5, batch.num_decode, group=c.indexer_group)
+        elif batch.decode_info is not None:
+            attention.attention_decode(q, kc, vc, gate, attn, batch.block_tables, batch.decode_info, D ** -0.5,
+                                       n_decode=batch.num_decode, splits=plan[0], workspace=plan[1])
+        return matmul(attn.view(T, H * D), L["o"])
+
+    def _gdn(self, i, L, h, batch: ForwardBatch, cache: Qwen4Cache, bak=None, snap=({}, {}, {})) -> DT:
+        c = self.cfg
+        T, nT, nB = batch.padded_tokens, batch.num_tokens, batch.num_seqs
+        Hk, Hv, Dk, Dv = c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, \
+            c.linear_value_head_dim
+        conv_dim, zdim = c.linear_conv_dim, Hv * Dv
+        proj = matmul(h, L["in"])
+        W = proj.shape[1]
+        conv_out = DT.empty((T, conv_dim), "bf16")
+        gdn.causal_conv1d(proj[:, :conv_dim], cache.conv[i], L["conv_wt"], batch.tok_info, batch.seq_info,
+                          conv_out, n_tokens=nT, n_seqs=nB, backup=bak["conv"][i] if bak else None,
+                          snapshot=snap[0].get(i))
+        core = DT.empty((T, Hv, Dv), "bf16")
+        args = (conv_out.view(T, 2 * Hk + Hv, Dk), proj[:, conv_dim + zdim:], L["A_log"], L["dt_bias"], cache.ssm[i])
+        if batch.gdn_prefill is not None:
+            gdn.delta_rule_chunked(*args, batch.gdn_prefill, core, Hk, Hv, Dk, batch.gdn_chunks,
+                                   n_seqs=batch.num_gdn_prefill, n_chunks=batch.num_gdn_chunks,
+                                   snapshot=snap[1].get(i), snap_round=batch.snap_round)
+        if batch.gdn_decode is not None:
+            gdn.delta_rule_recurrent(*args, batch.gdn_decode, core, Hk, Hv, Dk, n_seqs=batch.num_gdn_decode,
+                                     backup=bak["ssm"][i] if bak else None)
+        z = proj.as_strided((T, Hv, Dv), (W, Dv, 1), offset=conv_dim)
+        normed = DT.empty((T, Hv, Dv), "bf16")
+        norm.rmsnorm_gated(core, z, L["norm"], normed, c.rms_norm_eps, sigmoid=True)
+        return matmul(normed.view(T, zdim), L["out"])
+
+    def _moe(self, i, L, h: DT, T: int, nT: int) -> DT:
+        c, st = self.cfg, self.experts
+        E, K, H, I = c.num_experts, c.num_experts_per_tok, c.hidden_size, c.moe_intermediate_size
+        logits = matmul(h, L["router"], DT.empty((T, DC), "f32"))
+        decode = nT <= st.max_tokens and T == st.max_tokens
+        # decode: the routing goes to the step's routing buffer, read back after the step (maintain)
+        idx = st.routes_dev[i].view(T, K) if decode else DT.empty((T, K), "i32")
+        wt = DT.empty((T, K), "f32")
+        Q.router_topk(logits, idx, wt, nT, E)
+        ys = matmul(matmul_silu_mul(h, L["sh_gate_up"]), L["sh_down"])   # shared expert
+        slot, pool_gu, pool_dn, host_gu, host_dn = st.layer(i)
+        if decode:
+            BM = 16
+            nt = nT * K
+            if nT == 1:   # every choice its own BM-row tile, the token in its first row
+                rows, pos = self._pair_layout(T, K, BM)
+                exp = idx.view(T * K)
+            else:         # several tokens (a verify step, a batch): one tile per distinct expert, on the device
+                rows = self._align_rows(T, K, BM)
+                exp, pos = Q.moe_align_decode(idx.view(T * K), nt, rows, K, BM)
+                pos = pos.view(T, K)
+            A = nt * BM
+        else:
+            # prefill: rows grouped by expert (each expert's weights read once per row tile); the
+            # host reads the routing and makes sure every expert is on the GPU first
+            top = idx.numpy()[:nT].reshape(-1)
+            if self._routes is not None:
+                self._routes[i] = top.reshape(nT, K)
+            BM = 16 if nT <= 16 else (32 if nT <= 256 else 64)
+            order = np.argsort(top, kind="stable")
+            uniq, first, counts = np.unique(top[order], return_index=True, return_counts=True)
+            st.ensure(i, uniq)
+            padded = -(-counts // BM) * BM
+            offs = np.concatenate([[0], np.cumsum(padded)[:-1]])
+            A = int(padded.sum())
+            rowpos = np.arange(len(order)) + np.repeat(offs - first, counts)   # row of each sorted pick
+            r = np.zeros(A, np.int32)
+            r[rowpos] = order // K
+            p = np.zeros((T, K), np.int32)
+            p.reshape(-1)[order] = rowpos
+            e_t = np.repeat(uniq, padded // BM).astype(np.int32)
+            nt = len(e_t)
+            exp = DT.from_numpy(np.concatenate([e_t, np.zeros(pad16(nt) - nt, np.int32)]), sync=False)
+            rows, pos = DT.from_numpy(r, sync=False), DT.from_numpy(p, sync=False)
+        h1 = DT.empty((A, I), "bf16")
+        xr = DT.empty((A, H), "bf16")
+        elementwise.embedding(rows[:A], h, xr)   # row gather
+        Q.moe_gate_up(xr, exp, nt, slot, pool_gu, host_gu, h1, BM)
+        eo = DT.empty((A, H), "bf16")
+        Q.moe_down(h1, exp, nt, slot, pool_dn, host_dn, eo, BM)
+        out = DT.empty((T, H), "bf16")
+        Q.moe_combine(eo, pos, wt, ys, logits, out, nT, E)
+        return out
+
+    def _align_rows(self, T, K, BM):
+        """Row -> token table for moe_align_decode: zeros once, then only used rows are written, so
+        every entry stays a valid token index (one table for every layer and graph)."""
+        key = ("align", T, K, BM)
+        if key not in self._pairs:
+            self._pairs[key] = DT.zeros((T * K * BM,), "i32")
+        return self._pairs[key]
+
+    def _pair_layout(self, T, K, BM):
+        """Decode rows (token of every BM-row tile, one tile per (token, choice)) and positions."""
+        key = (T, K, BM)
+        if key not in self._pairs:
+            j = np.arange(T * K)
+            self._pairs[key] = (DT.from_numpy(np.repeat(j // K, BM).astype(np.int32)),
+                                DT.from_numpy((j * BM).reshape(T, K).astype(np.int32)))
+        return self._pairs[key]
+
+    def _ple(self, i, L, batch: ForwardBatch, cache: Qwen4Cache, hq: DT, emb: DT, bak=None, snap=({}, {}, {})):
+        c, P = self.cfg, L["ple"]
+        T, nT = batch.padded_tokens, batch.num_tokens
+        HC = c.hc_count * c.hidden_size
+        kp, vp = matmul(emb, P["key"]), matmul(emb, P["value"])
+        gv, gvn = DT.empty((T, HC), "f32"), DT.empty((T, HC), "bf16")
+        Q.ple_gate(kp, vp, hq, P["norm_key"], P["norm_conv"], gv, gvn, c.rms_norm_eps, nT, c.hc_count)
+        conv = DT.empty((T, HC), "bf16")
+        gdn.causal_conv1d(gvn, cache.ple_conv[i], P["conv_wt"], batch.tok_info, batch.seq_info, conv,
+                          n_tokens=nT, n_seqs=batch.num_seqs, backup=bak["ple"][i] if bak else None,
+                          snapshot=snap[2].get(i))
+        return gv, conv
+
+    def _next_norm(self, i):
+        """Norm weight applied to the residual before layer i (the PLE query norm on PLE layers)."""
+        w = self.w
+        if i == len(w.layers):
+            return w.mixer["norm"]
+        L = w.layers[i]
+        return L["ple"]["norm_query"] if "ple" in L else L["attn_hc"]["norm"]
+
+    def _logits(self, h: DT, batch: ForwardBatch, head=None) -> DT | None:
+        if batch.logit_rows is None:
+            return None
+        P = pad16(batch.num_logit_rows)
+        sel = DT.empty((P, self.cfg.hidden_size), "bf16")
+        elementwise.embedding(batch.logit_rows, h, sel)
+        logits = DT.empty((P, self.cfg.vocab_size), "f32")
+        matmul(sel, head if head is not None else self.w.lm_head, logits)
+        return logits
+
+    def step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool = False, snapshots=None) -> StepResult:
+        """collect: keep each layer's residual streams ([num_tokens, 4H] f32) and expert choices."""
+        c, T, nT = self.cfg, batch.padded_tokens, batch.num_tokens
+        self.experts.maintain()
+        emb, ngram = self._host_inputs(batch, cache)
+        if self.use_graphs and not collect and self._graphable(batch):
+            return self._graph_step(batch, cache, emb, ngram)
+        self._collected = [] if collect else None
+        self._routes = {} if collect else None   # layer -> [num_tokens, top_k] experts (debugging)
+        snap = snapshots if batch.has_snapshot else ({}, {}, {})
+        logits, h = self._body(batch, cache, self._host_rows(emb, T),
+                               {i: self._host_rows(a, T) for i, a in ngram.items()}, self._decode_plan(batch),
+                               self._backups(cache, batch.num_backups), collect, snap)
+        if self._decode_moe(batch):
+            self.experts.finish_step(nT)
+            if collect:
+                dev.sync()
+                r = self.experts.routes_host
+                self._routes = {i: r[i, : nT * c.num_experts_per_tok].reshape(nT, -1).copy()
+                                for i in range(c.num_hidden_layers)}
+        return StepResult(logits, h, None, None)
+
+    def _backups(self, cache: Qwen4Cache, rows: int):
+        """State backups for a verify step (row j: a sequence's state after its first j + 1 tokens):
+        GDN conv and recurrent state and PLE conv state. One buffer serves every step (the engine
+        rolls back before the next one); it grows when a step needs more rows, which drops the
+        captured graphs (they hold its address)."""
+        if rows == 0:
+            return None
+        if rows > self._bak_rows:
+            n = max(rows, 4)
+            new = lambda d: {i: DT.empty((n,) + t.shape[1:], t.dtype) for i, t in d.items()}
+            self._bak = None
+            self._bak = {"conv": new(cache.conv), "ssm": new(cache.ssm), "ple": new(cache.ple_conv)}
+            self._bak_rows = n
+            self._graphs.clear()
+        return self._bak
+
+    def rollback(self, cache: Qwen4Cache, res: StepResult, rows: list[tuple[int, int]]):
+        """After the last step (a verify): restore (slot, backup row) states, i.e. keep the first
+        row - first row of the slot + 1 tokens, and take the slot's n-gram context back as well."""
+        ctx = self.cfg.ngram_size - 1
+        for slot, bk in rows:
+            for d, src in ((cache.conv, "conv"), (cache.ssm, "ssm"), (cache.ple_conv, "ple")):
+                for i in d:
+                    d[i][slot].copy_(self._bak[src][i][bk])
+            kept = bk - self._step_backups[slot] + 1
+            for i in self.cfg.ple_layers:
+                cache.ple_ids[(i, slot)] = self._ple_hist[(i, slot)][: ctx + kept][-ctx:].copy()
+
+    # ---- multi-token prediction
+    def mtp_step(self, batch: ForwardBatch, cache: Qwen4Cache, hidden: DT, hidden_rows: DT, head=None) -> StepResult:
+        """Draft logits. batch.tokens are the next tokens (row p: the token at p + 1); hidden_rows
+        [padded_tokens] picks each row's main-model final streams (position p) from `hidden`.
+
+        Input streams: x[s] = fc_hidden(norm(hidden)[s]) + fc_embedding(norm(embedding)), norm(hidden)
+        grouped per stream; then one attention + MoE layer with hyper-connections and the MTP's mixer
+        before the LM head. This structure is inferred from the checkpoint (no reference code has the
+        Qwen4 MTP); it agrees with the main model's next token 78% of the time (bench/qwen4_mtp_probe.py,
+        swapped projections: 0%). The result's hidden is the MTP's final streams: they stand in for the
+        main model's at the next position when drafting a second token."""
+        c, m = self.cfg, self.w.mtp
+        T, nT, eps, NS, H = batch.padded_tokens, batch.num_tokens, c.rms_norm_eps, c.hc_count, c.hidden_size
+        e = self._host_rows(self.w.embed[batch.host_tokens], T)
+        en = DT.empty((T, H), "bf16")
+        norm.rmsnorm(e, m["pre_e"], en, eps)
+        ye = matmul(en, m["fc_e"])                                   # [T, H] bf16
+        xh = DT.empty((T, NS * H), "f32")
+        elementwise.embedding(hidden_rows, hidden, xh)
+        hh = DT.empty((T, NS * H), "bf16")
+        Q.hc_update(xh, m["pre_h"], hh, eps, nT, Q.NONE, NS=NS)       # grouped norm only
+        x = matmul(hh.view(T * NS, H), m["fc_h"], DT.empty((T * NS, H), "f32")).view(T, NS * H)
+        hn = DT.empty((T, NS * H), "bf16")
+        Q.hc_update(x, m["attn_hc"]["norm"], hn, eps, nT, Q.INJECT, y=ye, inj=self._ones_inj(T), NS=NS)
+        inj = DT.empty((T, 16), "f32")
+        h = self._hc_mix(m["attn_hc"], hn, T, nT, inj)
+        y = self._attention("mtp", m, cache, h, batch, self._decode_plan(batch))
+        Q.hc_update(x, m["mlp_hc"]["norm"], hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=NS)
+        h = self._hc_mix(m["mlp_hc"], hn, T, nT, inj)
+        y = self._moe(c.num_hidden_layers, m, h, T, nT)   # the MTP's experts: the store's last layer
+        Q.hc_update(x, m["mixer"]["norm"], hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=NS)
+        h = self._hc_mix(m["mixer"], hn, T, nT, None)
+        return StepResult(self._logits(h, batch, head), x, None, None)
+
+    def _ones_inj(self, T: int) -> DT:
+        """Injection weights of 1 for every stream: x[s] += y."""
+        if T not in self._ones:
+            self._ones[T] = DT.from_numpy(np.ones((T, 16), np.float32))
+        return self._ones[T]
+
+    def _decode_moe(self, batch) -> bool:
+        """Whether the MoE layers take the decode path (no host sync, see _moe)."""
+        return batch.num_tokens <= self.experts.max_tokens and batch.padded_tokens == self.experts.max_tokens
+
+    def _host_inputs(self, batch: ForwardBatch, cache: Qwen4Cache):
+        """Host lookups: token embedding rows [num_tokens, H] and each PLE layer's n-gram rows (bf16 bits)."""
+        self._step_backups = batch.host_backups
+        ngram = {}
+        for i in self.cfg.ple_layers:
+            P = self.w.layers[i]["ple"]
+            ngram[i] = self._ngram_rows(P, self._ngram_ids(i, P, batch, cache))
+        return self.w.embed[batch.host_tokens], ngram
+
+    def _body(self, batch: ForwardBatch, cache: Qwen4Cache, e: DT, ngram: dict, plan, bak=None,
+              collect: bool = False, snap=({}, {}, {})):
+        """The step on the device: no host work (while an Arena is active each layer's temporaries
+        are given back at its end). Returns (logits, final residual streams [T, 4H] f32: the MTP's
+        input). bak: a verify step's state backups (_backups)."""
+        c, w = self.cfg, self.w
+        T, nT, eps = batch.padded_tokens, batch.num_tokens, c.rms_norm_eps
+        HC = c.hc_count * c.hidden_size
+        x = DT.empty((T, HC), "f32")
+        hn = DT.empty((T, HC), "bf16")
+        inj = DT.empty((T, 16), "f32")
+        Q.hc_update(x, self._next_norm(0), hn, eps, nT, Q.INIT, y=e, NS=c.hc_count)
+        arena = Arena.current
+        for i, L in enumerate(w.layers):
+            mark = arena.mark() if arena else 0
+            if "ple" in L:
+                gv, conv = self._ple(i, L, batch, cache, hn, ngram[i], bak, snap)
+                Q.hc_update(x, L["attn_hc"]["norm"], hn, eps, nT, Q.ADD, z1=gv, z2=conv, NS=c.hc_count)
+            h = self._hc_mix(L["attn_hc"], hn, T, nT, inj)
+            if L["kind"] == "full_attention":
+                y = self._attention(i, L, cache, h, batch, plan)
+            else:
+                y = self._gdn(i, L, h, batch, cache, bak, snap)
+            Q.hc_update(x, L["mlp_hc"]["norm"], hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=c.hc_count)
+            h = self._hc_mix(L["mlp_hc"], hn, T, nT, inj)
+            y = self._moe(i, L, h, T, nT)
+            Q.hc_update(x, self._next_norm(i + 1), hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=c.hc_count)
+            if collect:
+                self._collected.append(x.numpy()[:nT])
+            if arena:
+                arena.reset(mark)
+        h = self._hc_mix(w.mixer, hn, T, nT, None)
+        return self._logits(h, batch), x
+
+    # ---- CUDA graphs for decode steps
+    def _graphable(self, batch: ForwardBatch) -> bool:
+        return (batch.prefill_tiles is None and batch.gdn_prefill is None and self._decode_moe(batch)
+                and batch.num_decode == batch.num_tokens)   # decode steps, verify steps among them
+
+    def _graph_step(self, batch: ForwardBatch, cache: Qwen4Cache, emb: np.ndarray, ngram: dict) -> StepResult:
+        """A decode step as one CUDA graph launch (instead of ~950 kernel launches from Python).
+
+        One graph per (tokens, block table width); every graph records the addresses of the same
+        cache and weights and of its own input buffers, and they share one arena for temporaries
+        (graphs never run at the same time). The batch's arrays and the host lookups are copied into
+        the input buffers before the launch. A new key runs eagerly once (compiling any new kernel
+        shapes), and is captured the next time it comes."""
+        if self._graph_cache is not cache:   # graphs hold the cache's addresses: new cache, new graphs
+            self._graphs.clear()
+            self._graph_cache = cache
+        key = (tuple(n for _, n in batch.host_seqs), batch.block_tables.shape, self._sparse(batch))
+        bak = self._backups(cache, batch.num_backups)   # before the lookup: growing it drops the graphs
+        g = self._graphs.get(key)
+        if g is None:
+            self._graphs[key] = "seen"
+            plan = self._decode_plan(batch, batch.block_tables.shape[1])
+            T = batch.padded_tokens
+            logits, h = self._body(batch, cache, self._host_rows(emb, T),
+                                   {i: self._host_rows(a, T) for i, a in ngram.items()}, plan, bak)
+            self.experts.finish_step(batch.num_tokens)
+            return StepResult(logits, h, None, None)
+        if g == "seen":
+            g = self._graphs[key] = self._capture(batch, cache, emb, ngram, bak)
+        g.feed(batch, emb, ngram)
+        g.graph.launch(dev.stream())
+        self.experts.finish_step(batch.num_tokens)
+        return StepResult(g.logits, g.hidden, None, None)
+
+    def _capture(self, batch, cache, emb, ngram, bak) -> "_DecodeGraph":
+        g = _DecodeGraph(batch, emb, ngram)
+        g.feed(batch, emb, ngram)
+        plan = g.plan = self._decode_plan(g.batch, batch.block_tables.shape[1])   # kept: the graph uses its workspace
+        if self._arena is None:
+            self._arena = Arena(int(float(os.environ.get("SERVE_QWEN4_GRAPH_ARENA_MB", "64")) * 2**20))
+        dev.sync()
+        gb = dev.stream().create_graph_builder()
+        gb.begin_building()
+        with dev.use_stream(gb.stream), self._arena:
+            g.logits, g.hidden = self._body(g.batch, cache, g.emb, g.ngram, plan, bak)
+        gb.end_building()
+        g.graph = gb.complete()
+        log.info("captured a decode graph for tokens per sequence %s, block table %s (arena %.0f MB used)",
+                 [n for _, n in batch.host_seqs], batch.block_tables.shape, self._arena.peak / 2**20)
+        return g
+

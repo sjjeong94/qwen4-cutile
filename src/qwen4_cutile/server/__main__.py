@@ -1,0 +1,86 @@
+"""OpenAI-compatible Qwen4 server.
+
+    uv run qwen4-cutile --model models/Qwen4-35B-A3B --port 8000
+"""
+
+import argparse
+import asyncio
+import logging
+from pathlib import Path
+
+from qwen4_cutile.chat_template import ChatTemplate
+from qwen4_cutile.engine.engine import Engine, EngineConfig
+from qwen4_cutile.model.registry import tokenizer_dir
+from qwen4_cutile.server.http import HTTPServer
+from qwen4_cutile.server.openai_api import OpenAIAPI, generation_defaults
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="qwen4-cutile", description="OpenAI-compatible Qwen4 server (cuTile kernels)")
+    p.add_argument("--model", default="models/Qwen4-35B-A3B", help="model directory")
+    p.add_argument("--served-model-name", default=None, help="model id reported by the API (default: dir name)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--max-num-seqs", type=int, default=16, help="max concurrent sequences")
+    p.add_argument("--max-num-batched-tokens", type=int, default=2048, help="token budget per step")
+    p.add_argument("--decode-prefill-tokens", type=int, default=0,
+                   help="prefill tokens per step while some request decodes (0: no cap)")
+    p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")
+    p.add_argument("--num-kv-blocks", type=int, default=None, help="KV cache blocks (default: from free memory)")
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    p.add_argument("--prefix-cache-slots", type=int, default=8,
+                   help="DeltaNet state snapshots kept for prefix caching, ~26 MB each with a bf16 state (0 disables)")
+    p.add_argument("--no-speculative", action="store_true", help="disable MTP speculative decoding")
+    p.add_argument("--spec-max-batch", type=int, default=16,
+                   help="speculate only while at most this many requests are running")
+    p.add_argument("--num-spec-tokens", type=int, choices=(1, 2), default=2,
+                   help="MTP drafts per step (the second applies the MTP layer to its own output)")
+    p.add_argument("--spec2-max-batch", type=int, default=8,
+                   help="use 2 drafts only while at most this many requests are running")
+    p.add_argument("--weight-dtype", choices=["w8a8", "int8", "bf16"], default="w8a8",
+                   help="linear layer weights (int8: weight-only, a scale per output row and 128 inputs; half the memory)")
+    p.add_argument("--kv-cache-dtype", choices=["bf16", "fp8"], default="bf16",
+                   help="full-attention KV cache storage (fp8: e4m3, twice the tokens)")
+    p.add_argument("--gdn-state-dtype", choices=["bf16", "f32"], default="bf16",
+                   help="storage of the DeltaNet recurrent state (f32: exact as computed, twice the memory)")
+    p.add_argument("--draft-head", choices=["auto", "int4", "int8", "model"], default="auto",
+                   help="LM head for MTP drafts: a 4-bit copy (~8%% faster single stream, costs KV cache memory), "
+                        "an int8 copy (bf16 weights only) or the model's own; auto: int4 if the copy takes at "
+                        "most 10%% of the KV cache memory")
+    p.add_argument("--generation-config", choices=["auto", "none"], default="auto",
+                   help="auto: requests that leave out temperature / top_p / top_k get the model's recommended "
+                        "values from generation_config.json; none: OpenAI's defaults (1.0, 1.0, no top-k)")
+    p.add_argument("--log-level", default="info")
+    args = p.parse_args(argv)
+
+    logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    log = logging.getLogger("qwen4_cutile")
+
+    engine = Engine(EngineConfig(
+        model_dir=args.model, max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_num_batched_tokens, max_model_len=args.max_model_len,
+        decode_prefill_tokens=args.decode_prefill_tokens,
+        num_kv_blocks=args.num_kv_blocks, gpu_memory_utilization=args.gpu_memory_utilization,
+        prefix_cache_slots=args.prefix_cache_slots, speculative=not args.no_speculative,
+        spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
+        spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head,
+        gdn_state_dtype=args.gdn_state_dtype, kv_cache_dtype=args.kv_cache_dtype,
+        weight_dtype=args.weight_dtype))
+    engine.start()
+    name = args.served_model_name or Path(args.model).resolve().name
+    defaults = generation_defaults(args.model) if args.generation_config == "auto" else {}
+    if defaults:
+        log.info("default sampling from generation_config.json: %s",
+                 ", ".join(f"{k}={v}" for k, v in defaults.items()))
+    api = OpenAIAPI(engine, name, ChatTemplate.from_file(tokenizer_dir(args.model)), sampling_defaults=defaults)
+    log.info("serving %s on http://%s:%d/v1", name, args.host, args.port)
+    try:
+        asyncio.run(HTTPServer(api.routes()).serve(args.host, args.port))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.shutdown()
+
+
+if __name__ == "__main__":
+    main()

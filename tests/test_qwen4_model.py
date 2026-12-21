@@ -1,0 +1,244 @@
+"""Qwen4 GPU model vs the numpy reference on real weights. Slow (~5 min); needs models/Qwen4-35B-A3B
+and ~18 GB of free RAM (the int4 experts are pinned in host memory). Run it in its own unit so that
+memory pressure cannot take the terminal down with it:
+  systemd-run --user --scope -p MemoryMax=26G uv run python -m unittest tests.test_qwen4_model -v
+
+What is compared: the GPU model runs every case first and records which experts each token chose;
+then (the GPU model closed, so the two never hold memory together) the reference reruns each case
+with the same int4 experts (the int4 cache; the quantizer is checked against numpy in
+tests/kernels/test_qwen4_kernels.py) and the same expert choices. Bar: cosine > 0.995, same argmax.
+
+Why force the choices: a token's top 8 of 256 experts often has a near-tie at the boundary, and
+bf16 activations flip a few per layer (1-19 of 30 tokens here), which then compounds (free-running:
+last-token cosine ~0.994, a few argmax flips). Forced, the cosine is ~0.9997. What int4 costs
+against the bf16 checkpoint is printed against the HF logits (bench/results/qwen4-golden.npz).
+"""
+
+import gc
+import os
+import unittest
+
+import numpy as np
+
+MODEL = os.environ.get("SERVE_QWEN4_MODEL", "models/Qwen4-35B-A3B")
+GOLDEN = "bench/results/qwen4-golden.npz"
+GOLDEN_LONG = "bench/results/qwen4-golden-long.npz"   # ~2400 tokens: past the indexer budget
+
+
+def cos(a, b):
+    a, b = a.ravel().astype(np.float64), b.ravel().astype(np.float64)
+    return float(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
+
+
+@unittest.skipUnless(os.path.isdir(MODEL), "model not downloaded")
+class Qwen4ModelTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tokenizers import Tokenizer
+
+        from qwen4_cutile.chat_template import ChatTemplate
+        from qwen4_cutile.engine.engine import EngineConfig
+        from qwen4_cutile.model.config import Qwen4Config
+        from qwen4_cutile.model.qwen4 import Qwen4Model, dequantize_expert, open_expert_cache
+        from qwen4_cutile.model.qwen4_reference import Qwen4Reference, RefState
+        from qwen4_cutile.model.registry import tokenizer_dir
+
+        td = tokenizer_dir(MODEL)
+        tok = Tokenizer.from_file(str(td / "tokenizer.json"))
+        prompt = ChatTemplate.from_file(td).render([{"role": "user", "content": "Write a haiku about GPUs."}],
+                                                   enable_thinking=False)
+        ids = cls.ids = tok.encode(prompt, add_special_tokens=False).ids
+        n = len(ids)
+        long_ids = ids + [(i * 7919) % 50000 + 1000 for i in range(300 - n)]
+
+        # ---- GPU: every case, keeping (logits, expert choices) per step
+        wd = os.environ.get("SERVE_WEIGHT_DTYPE", EngineConfig.__dataclass_fields__["weight_dtype"].default)
+        cls.model = Qwen4Model(MODEL, weight_dtype=wd, reserve_bytes=3 * 2**30)
+        print(f"\n  weights {wd}")
+        g = cls.gpu = {}
+        cache = cls.new_cache()
+        g["prefill"] = cls.run_seq([ids], cache=cache, logits_all=True)[0]
+        toks = [int(np.argmax(g["prefill"][0][-1]))]
+        steps = []
+        for j in range(4):
+            steps += cls.run_seq([[toks[-1]]], start=n + j, cache=cache)
+            toks.append(int(np.argmax(steps[-1][0][-1])))
+        g["decode"] = steps
+        g["chunked"] = cls.run_seq([ids[: n // 3], ids[n // 3 :]])
+        g["long"] = cls.run_seq([long_ids], slot=0, blocks=(3, 1, 4, 0, 6))[0]
+        g["batch_pre"], g["batch"] = cls.run_batch(toks[0])
+        g["verify"] = cls.run_verify(toks)
+        sparse_ids = cls.sparse_ids()
+        if sparse_ids:   # prefill 2048 + rest, then decode 3: the selection on both paths
+            cache = cls.new_cache(blocks=48)
+            a, b = sparse_ids[:2048], sparse_ids[2048:-3]
+            g["sparse"] = cls.run_seq([a], cache=cache, blocks=cls.SPARSE_BLOCKS)
+            g["sparse"] += cls.run_seq([b], start=len(a), cache=cache, blocks=cls.SPARSE_BLOCKS, logits_all=True)
+            g["sparse"] += [cls.run_seq([[t]], start=len(sparse_ids) - 3 + j, cache=cache, blocks=cls.SPARSE_BLOCKS)[0]
+                            for j, t in enumerate(sparse_ids[-3:])]
+        g["hf"] = []
+        if os.path.exists(GOLDEN):
+            z = np.load(GOLDEN)
+            for p in range(4):
+                lg = cls.run_seq([z[f"ids{p}"].tolist()], slot=0)[0][0][-1]
+                g["hf"].append((lg, z[f"logits{p}"][-1]))
+        cls.model.experts.close()
+        del cls.model
+        gc.collect()
+
+        # ---- reference: the same experts, the same expert choices
+        experts = open_expert_cache(Qwen4Config.from_model_dir(MODEL), MODEL)
+        ref = Qwen4Reference(MODEL, expert_fn=lambda i, e: dequantize_expert(experts, i, e))
+
+        def run(tokens, routes, st):
+            ref.force_routes = routes
+            return ref.forward(tokens, st)
+
+        r = cls.ref = {}
+        st = RefState()
+        r["prefill"] = run(ids, g["prefill"][1], st)
+        r["decode"] = [run([t], rt, st)[-1] for t, (_, rt) in zip(toks[:4], steps)]
+        st = RefState()
+        r["chunked"] = [run(c, rt, st)[-1] for c, (_, rt) in zip([ids[: n // 3], ids[n // 3 :]], g["chunked"])]
+        r["long"] = run(long_ids, g["long"][1], RefState())[-1]
+        st = RefState()
+        run(ids, g["batch_pre"][1], st)                    # sequence B's prefill, a step of its own
+        rb = g["batch"][1]
+        r["batch"] = (run(ids, {i: x[:n] for i, x in rb.items()}, RefState())[-1],
+                      run([toks[0]], {i: x[n:] for i, x in rb.items()}, st)[-1])
+        (_, pre_rt), (_, ver_rt), (_, after_rt) = g["verify"]
+        st = RefState()
+        run(ids, pre_rt, st)
+        r["verify"] = run(cls.verify_tokens(toks), ver_rt, st)
+        st = RefState()                                    # the rollback kept 2 of the 3 tokens
+        run(ids, pre_rt, st)
+        run(cls.verify_tokens(toks)[:2], {i: x[:2] for i, x in ver_rt.items()}, st)
+        r["after_rollback"] = run([toks[2]], after_rt, st)[-1]
+        if sparse_ids:
+            st = RefState()
+            parts = [sparse_ids[:2048], sparse_ids[2048:-3]] + [[t] for t in sparse_ids[-3:]]
+            r["sparse"] = [run(p, rt, st) for p, (_, rt) in zip(parts, g["sparse"])]
+        del ref, experts
+
+    SPARSE_BLOCKS = tuple(int(b) for b in np.random.default_rng(1).permutation(48)[:40])
+
+    @staticmethod
+    def sparse_ids():
+        if not os.path.exists(GOLDEN_LONG):
+            return None
+        return np.load(GOLDEN_LONG)["ids"].tolist()
+
+    # ---- GPU helpers (class methods: they run in setUpClass)
+    @classmethod
+    def new_cache(cls, slots=3, blocks=16):
+        from qwen4_cutile.model.qwen4 import Qwen4Cache
+        return Qwen4Cache(cls.model.cfg, slots, blocks)
+
+    @classmethod
+    def run_seq(cls, chunks, slot=1, blocks=(5, 2, 7, 0, 9, 3), cache=None, start=0, logits_all=False):
+        """[(logits [rows, vocab], expert choices {layer: [tokens, k]})] per chunk."""
+        from qwen4_cutile.model.batch import ForwardBatch, SeqInput
+        cache = cache or cls.new_cache()
+        pos, out = start, []
+        for chunk in chunks:
+            rows = len(chunk) if logits_all else 1
+            b = ForwardBatch([SeqInput(chunk, pos, slot=slot, block_table=list(blocks), logit_rows=rows)],
+                             cache.block_size)
+            lg, _ = cls.model.forward(b, cache, return_hidden=True)
+            out.append((lg.numpy()[:rows], dict(cls.model._routes)))
+            pos += len(chunk)
+        return out
+
+    @staticmethod
+    def verify_tokens(toks):
+        return [toks[0], toks[1], 777]   # the last "draft" is wrong
+
+    @classmethod
+    def run_verify(cls, toks):
+        """A speculative verify step (3 tokens of one sequence on the decode path), then a rollback
+        that keeps 2 of them and a decode step after it."""
+        from qwen4_cutile.model.batch import ForwardBatch, SeqInput
+        cache, blocks, n = cls.new_cache(), [5, 2, 7], len(cls.ids)
+        pre = cls.run_seq([cls.ids], slot=1, blocks=blocks, cache=cache)[0]
+        b = ForwardBatch([SeqInput(cls.verify_tokens(toks), n, 1, blocks, decode=True, logit_rows=3)],
+                         cache.block_size)
+        res = cls.model.step(b, cache, collect=True)
+        ver = (res.logits.numpy()[:3], dict(cls.model._routes))
+        cls.model.rollback(cache, res, [(1, b.host_backups[1] + 1)])
+        after = cls.run_seq([[toks[2]]], slot=1, blocks=blocks, cache=cache, start=n + 2)[0]
+        return pre, ver, after
+
+    @classmethod
+    def run_batch(cls, nxt):
+        """Sequence B prefilled alone, then one step with A prefilling and B decoding."""
+        from qwen4_cutile.model.batch import ForwardBatch, SeqInput
+        cache = cls.new_cache()
+        pre = cls.run_seq([cls.ids], slot=2, blocks=(8, 9), cache=cache)[0]
+        b = ForwardBatch([SeqInput(cls.ids, 0, 0, [1, 4]), SeqInput([nxt], len(cls.ids), 2, [8, 9])],
+                         cache.block_size)
+        lg, _ = cls.model.forward(b, cache, return_hidden=True)
+        return pre, (lg.numpy()[:2], dict(cls.model._routes))
+
+    def check(self, got, ref):
+        c = cos(got, ref)
+        self.assertGreater(c, 0.995, f"cosine {c:.5f}")
+        self.assertEqual(int(np.argmax(got)), int(np.argmax(ref)))
+        return c
+
+    # ---- tests
+    def test_prefill_every_position(self):
+        cs = [self.check(g, w) for g, w in zip(self.gpu["prefill"][0], self.ref["prefill"])]
+        print(f"\nprefill cosine: min {min(cs):.5f} last {cs[-1]:.5f}")
+
+    def test_decode(self):
+        cs = [self.check(g[0][0], r) for g, r in zip(self.gpu["decode"], self.ref["decode"])]
+        print("\ndecode cosine:", " ".join(f"{c:.5f}" for c in cs))
+
+    def test_chunked_prefill(self):
+        cs = [self.check(g[0][0], r) for g, r in zip(self.gpu["chunked"], self.ref["chunked"])]
+        print("\nchunked cosine:", " ".join(f"{c:.5f}" for c in cs))
+
+    @unittest.skipUnless(os.path.exists(GOLDEN_LONG), "no long prompt (bench/qwen4_hf_stream.py golden --long-file)")
+    def test_sparse_attention(self):
+        """Past indexer_budget + 3 tokens (~2400): the indexer's top-512 group selection, in a prefill
+        chunk and in decode steps. Last 32 rows of the second chunk, and every decode step."""
+        g, r = self.gpu["sparse"], self.ref["sparse"]
+        cs = [self.check(g[1][0][-k], r[1][-k]) for k in range(1, 33)]
+        cd = [self.check(g[2 + j][0][-1], r[2 + j][-1]) for j in range(3)]
+        print("\nsparse cosine: chunk min %.5f median %.5f, decode %s" % (min(cs), np.median(cs),
+              " ".join(f"{c:.5f}" for c in cd)))
+        z = np.load(GOLDEN_LONG)
+        hf = z["logits"]
+        k = min(len(hf) - 3, 32)
+        ch = [cos(g[1][0][-j], hf[-j - 3]) for j in range(1, k + 1)]
+        print("  vs HF (int4 experts): cosine median %.5f" % np.median(ch))
+
+    def test_long_prompt(self):
+        """300 tokens: several GDN chunks and attention tiles, the 64-row MoE tiles, many experts."""
+        print("\nlong prompt cosine:", f"{self.check(self.gpu['long'][0][0], self.ref['long']):.5f}")
+
+    def test_batch(self):
+        """Two sequences in one step (one prefilling, one decoding) give their own results."""
+        lg = self.gpu["batch"][0]
+        print("\nbatch cosine:", f"{self.check(lg[0], self.ref['batch'][0]):.5f}",
+              f"{self.check(lg[1], self.ref['batch'][1]):.5f}")
+
+    def test_verify_and_rollback(self):
+        """A 3-token verify step (decode path, experts grouped on the device), then the GDN, PLE conv
+        and n-gram state taken back to 2 tokens and one more decode step."""
+        cs = [self.check(g, r) for g, r in zip(self.gpu["verify"][1][0], self.ref["verify"])]
+        c = self.check(self.gpu["verify"][2][0][0], self.ref["after_rollback"])
+        print("\nverify cosine:", " ".join(f"{x:.5f}" for x in cs), f"after rollback {c:.5f}")
+
+    def test_quality_vs_hf(self):
+        """int4 experts and int8 dense weights against the bf16 HF model (reported; loose bound)."""
+        if not self.gpu["hf"]:
+            self.skipTest("no HF golden logits")
+        for p, (got, want) in enumerate(self.gpu["hf"]):
+            print(f"\n  HF prompt {p}: cosine {cos(got, want):.5f}, argmax "
+                  f"{'same' if np.argmax(got) == np.argmax(want) else 'differs'}", end="")
+            self.assertGreater(cos(got, want), 0.9)
+
+
+if __name__ == "__main__":
+    unittest.main()

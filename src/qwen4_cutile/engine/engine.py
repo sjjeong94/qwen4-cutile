@@ -250,8 +250,9 @@ class Engine:
         t = time.perf_counter()
         slot, blocks = self.free_slots[0], list(self.pool.free)[:4]
         self.cache.reset_slot(slot)
-        lg = self.model.forward(ForwardBatch([SeqInput(list(range(100, 170)), 0, slot, blocks)],
-                                             self.config.block_size), self.cache)
+        pre = self.model.step(ForwardBatch([SeqInput(list(range(100, 170)), 0, slot, blocks)],
+                                           self.config.block_size), self.cache)
+        lg = pre.logits
         self.model.forward(ForwardBatch([SeqInput([5], 70, slot, blocks)], self.config.block_size), self.cache)
         P = lg.shape[0]
         out = DT.empty((P,), "i32")
@@ -268,10 +269,12 @@ class Engine:
                 res = self.model.step(ForwardBatch([SeqInput(toks, 71, slot, blocks, decode=True,
                                                              logit_rows=len(toks))], bs), self.cache)
                 self.model.rollback(self.cache, res, [(slot, len(toks) - 2)])
+            # hidden rows come from the 70-token prefill: a verify step's result has only 16 rows, and
+            # reading past them filled the MTP's KV blocks with NaN, which the first request then got
             for toks, start, decode in [(list(range(101, 171)), 0, None), ([6], 71, None), ([6, 7], 71, True)]:
                 n = len(toks)
                 self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
-                                    self.cache, res.hidden, _padded(list(range(n)), np.int32), self.draft_head)
+                                    self.cache, pre.hidden, _padded(list(range(n)), np.int32), self.draft_head)
         dev.sync()
         self.cache.reset_slot(slot)
         log.info("warmup %.1fs", time.perf_counter() - t)

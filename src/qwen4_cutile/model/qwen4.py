@@ -6,9 +6,9 @@ Where the weights live (113.6 GB of bf16 does not fit a 16 GB GPU):
   * GPU: every dense weight (int8 by default) and an LRU cache of int4 routed experts that fills
     the memory left after the KV cache reserve (ExpertStore).
   * Pinned host memory: all 10240 routed experts as int4 (17.1 GB; quantized once into a cache on
-    disk, see build_expert_cache), copied to a GPU slot when a
-    token routes to an expert that is not cached. The host must see the routing for that, so each
-    MoE layer syncs once.
+    disk, see build_expert_cache). The expert GEMMs read an uncached expert straight from there;
+    decode copies the experts a step missed into GPU slots after it, and prefill copies the ones it
+    reads many times before its GEMMs (so each prefill MoE layer syncs once for the routing).
   * Host memmap of the checkpoint: the token embedding (one row per token) and the 41 GB hashed
     n-gram table of the PLE layer (16 rows of 128 per token), both looked up on the host.
 
@@ -186,7 +186,8 @@ class ExpertStore:
     reads the previous step's routing, and copies the experts it missed into LRU slots on a copy
     stream. A slot is taken from the table before its copy starts (after the kernels that may still
     read it), and the new expert is entered only once its copy is done. ensure() is the synchronous
-    path (prefill): it copies a layer's missing experts in on the compute stream before the GEMMs."""
+    path (prefill): it copies in, on the compute stream before the GEMMs, the layer's missing experts
+    that have many row tiles; the GEMMs read the rest from host memory."""
 
     MAX_ADMIT = 128   # experts copied in per step at most (a burst would hold the copy engine)
 
@@ -301,18 +302,27 @@ class ExpertStore:
         return changed
 
     # ---- synchronous path (prefill)
-    def ensure(self, i: int, experts: np.ndarray):
-        """Copy layer i's `experts` (unique ids) that are not cached into slots, on the compute stream,
-        and update the device table, so the GEMMs that follow find all of them on the GPU."""
+    # Prefill copies in only experts it reads many times. Copying every uncached expert (as before)
+    # thrashed the LRU: a chunk sweeps nearly all experts of all 40 layers, so they were evicted again
+    # before the next chunk came back, and the decode's hot experts went with them. 8192-token prompt
+    # (RTX 5060 Ti), TTFT / 200-token decode right after: copy all 8.5-9.1 s / 83 tok/s; >= 4 tiles
+    # 5.3-5.5 s / 108-111; never 5.6-6.8 s / 112. Same outputs either way (the GEMMs read the same bytes).
+    COPY_MIN_TILES = 4
+
+    def ensure(self, i: int, experts: np.ndarray, tiles: np.ndarray):
+        """Before layer i's expert GEMMs in a prefill: `experts` (unique ids) with `tiles` row tiles each.
+        An uncached expert with at least COPY_MIN_TILES tiles is copied into a slot on the compute stream
+        first; the GEMMs read the others straight from host memory, once per row tile."""
         changed = self._apply_done(wait=bool(self.pending))
-        need = {(i, int(e)) for e in experts}
+        need = {(i, int(e)): int(n) for e, n in zip(experts, tiles)}
         for key in need:
             if self.slot_of[key] >= 0:
                 self.lru.move_to_end(key)
                 self.hits += 1
-        for key in need:
-            if self.slot_of[key] < 0:
+            else:
                 self.misses += 1
+        for key, n in need.items():
+            if self.slot_of[key] < 0 and n >= self.COPY_MIN_TILES:
                 s = self._take_slot(keep=need)
                 self._copy(*key, s, dev.stream())
                 self._enter(*key, s)
@@ -840,15 +850,15 @@ class Qwen4Model:
             A = nt * BM
         else:
             # prefill: rows grouped by expert (each expert's weights read once per row tile); the
-            # host reads the routing and makes sure every expert is on the GPU first
+            # host reads the routing and copies in the uncached experts with many tiles (ensure)
             top = idx.numpy()[:nT].reshape(-1)
             if self._routes is not None:
                 self._routes[i] = top.reshape(nT, K)
             BM = 16 if nT <= 16 else (32 if nT <= 256 else 64)
             order = np.argsort(top, kind="stable")
             uniq, first, counts = np.unique(top[order], return_index=True, return_counts=True)
-            st.ensure(i, uniq)
             padded = -(-counts // BM) * BM
+            st.ensure(i, uniq, padded // BM)
             offs = np.concatenate([[0], np.cumsum(padded)[:-1]])
             A = int(padded.sum())
             rowpos = np.arange(len(order)) + np.repeat(offs - first, counts)   # row of each sorted pick

@@ -36,7 +36,7 @@ prefix caching, 32K context. Not supported: images.
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.kernels.test_qwen4_kernels tests.kernels.test_indexer
+uv run python -m unittest tests.test_parsing tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
 ```
 

@@ -15,6 +15,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
+from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, select_tokens, take_rows
 from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
 from qwen4_cutile.engine.prefix_cache import BlockPool, PrefixCache
 from qwen4_cutile.engine.request import Output, Request, Status
@@ -56,9 +57,10 @@ class EngineConfig:
     weight_dtype: str = "w8a8"             # linear layers: w8a8 (int8 weights and activations), int8 (weight-only) or bf16
     kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16 or fp8 (e4m3, twice the tokens)
     gdn_state_dtype: str = "bf16"          # DeltaNet recurrent state storage: bf16 (half memory) or f32
-    draft_head: str = "auto"               # LM head for MTP draft logits: "int4" (a 4-bit copy, half the bytes
+    draft_head: str = "auto"               # LM head for MTP draft logits: "subset" (the rows of 64K common tokens,
+                                           # see draft_head.py; Qwen4's "auto"), "int4" (a 4-bit copy, half the bytes
                                            # of int8), "int8" (a copy, for bf16 weights), "model" (its own) or
-                                           # "auto" (int4 if the copy costs <= 10% of the KV cache memory)
+                                           # "auto"
 
 
 class Engine:
@@ -197,13 +199,15 @@ class Engine:
             c.num_kv_blocks = -(-max(c.max_model_len, c.max_num_seqs * 2048) // c.block_size)
         workspace = 0.75 * 2**30 + c.max_num_batched_tokens * 200_000
         margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
-        if c.draft_head == "auto":   # the memory of an int4 head copy serves better as weight cache
-            c.draft_head = "model"   # (Qwen4, 8 requests: 194 vs 183 tok/s; one request: 78 vs 80)
+        if c.draft_head == "auto":   # a full int4 copy's memory serves better as weight cache (8 requests:
+            c.draft_head = "subset"  # 194 vs 183 tok/s without it); the subset takes half of that
         spec = 0
         if c.speculative:   # verify backups, and an int4 draft head made after the model (_make_draft_head)
             spec = self._max_backups() * slot_bytes
             if c.draft_head == "int4":
                 spec += mc.vocab_size * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * mc.vocab_size * 4
+            elif c.draft_head == "subset":   # at most: rows as in the model's head
+                spec += SUBSET_TOKENS * mc.hidden_size * (2 if c.weight_dtype == "bf16" else 1.04)
         return int(margin + workspace + (c.max_num_seqs + c.prefix_cache_slots) * slot_bytes
                    + c.num_kv_blocks * block_bytes + spec)
 
@@ -232,6 +236,11 @@ class Engine:
             mode = "int4" if copy_bytes <= self.AUTO_DRAFT_HEAD_KV_SHARE * budget else "model"
             log.info("draft head: %s (an int4 copy takes %.2f GB, %.0f%% of the KV cache memory)", mode,
                      copy_bytes / 1e9, 100 * copy_bytes / max(budget, 1))
+        if mode == "subset":
+            ids = select_tokens(self.tokenizer)
+            sub = SubsetHead(take_rows(head, ids), ids, head.shape[0])
+            dev.trim()
+            return sub
         if mode == "int4":
             q = gemm.Q4Weight.quantize(head)
             dev.sync()
@@ -275,8 +284,10 @@ class Engine:
             # reading past them filled the MTP's KV blocks with NaN, which the first request then got
             for toks, start, decode in [(list(range(101, 171)), 0, None), ([6], 71, None), ([6, 7], 71, True)]:
                 n = len(toks)
-                self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
-                                    self.cache, pre.hidden, _padded(list(range(n)), np.int32), self.draft_head)
+                for head, ids in {id(h): (h, i) for h, i in (self._head_for([]), (None, None))}.values():
+                    mres = self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
+                                               self.cache, pre.hidden, _padded(list(range(n)), np.int32), head)
+                    self._greedy(mres.logits, 1, ids)
         dev.sync()
         self.cache.reset_slot(slot)
         log.info("warmup %.1fs", time.perf_counter() - t)
@@ -540,6 +551,13 @@ class Engine:
         an MTP pass is launched: this thread would only wait for it."""
         self.model.read_ahead(self.cache, [(r.slot, [r.output_ids[-1], *r.drafts]) for r in reqs])
 
+    def _head_for(self, reqs: list[Request]):
+        """(LM head to draft with, token ids of its rows), None for the model's own head / all tokens."""
+        h = self.draft_head
+        if not isinstance(h, SubsetHead):
+            return h, None
+        return (h.weight, h.ids) if all(h.covers(r.prompt_ids, r.output_ids) for r in reqs) else (None, None)
+
     def _draft(self, plan, res, starts):
         """Run the MTP layer over every position committed this step (keeps its KV complete) and
         take a draft for each request that decodes next. With num_spec_tokens = 2 (and few requests
@@ -571,12 +589,12 @@ class Engine:
         if not seqs:
             return
         mb = ForwardBatch(seqs, c.block_size)
-        mres = self.model.mtp_step(mb, self.cache, res.hidden, _padded(rows, np.int32, mb.padded_tokens),
-                                   self.draft_head)
+        head, head_ids = self._head_for(need)
+        mres = self.model.mtp_step(mb, self.cache, res.hidden, _padded(rows, np.int32, mb.padded_tokens), head)
         if not need:
             return
         self._read_ahead(need)
-        for r, d in zip(need, self._greedy(mres.logits, len(need))):
+        for r, d in zip(need, self._greedy(mres.logits, len(need), head_ids)):
             r.drafts = [d]
         if c.num_spec_tokens < 2 or len(self.running) > c.spec2_max_batch:
             return
@@ -590,18 +608,20 @@ class Engine:
         mb2 = ForwardBatch(seqs2, c.block_size)
         logits2 = self.model.mtp_step(mb2, self.cache, mres.hidden,
                                       _padded([row for _, row in need2], np.int32, mb2.padded_tokens),
-                                      self.draft_head).logits
+                                      head).logits
         self._read_ahead([r for r, _ in need2])
-        for (r, _), d in zip(need2, self._greedy(logits2, len(need2))):
+        for (r, _), d in zip(need2, self._greedy(logits2, len(need2), head_ids)):
             r.drafts.append(d)
 
     @staticmethod
-    def _greedy(logits: DT, n: int) -> list[int]:
+    def _greedy(logits: DT, n: int, ids=None) -> list[int]:
+        """Best token of each of the first n rows; ids: the token of each logit column (default: itself)."""
         P = logits.shape[0]
         out = DT.empty((P,), "i32")
         sampling.sample(logits, _padded([], np.float32, P), _padded([1.0] * P, np.float32, P),
                         _padded([], np.int32, P), _padded([], np.int32, P), out, n_rows=n)
-        return [int(d) for d in out.numpy()[:n]]
+        best = out.numpy()[:n]
+        return [int(d) for d in (best if ids is None else ids[best])]
 
     def _sample(self, logits: DT, rows: list[tuple[int, Request, list[int]]]):
         """Sample logit row j for rows[j] = (j, request, extra), where extra are tokens that precede

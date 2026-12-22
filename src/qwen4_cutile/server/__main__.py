@@ -44,10 +44,10 @@ def main(argv=None):
                    help="full-attention KV cache storage (fp8: e4m3, twice the tokens)")
     p.add_argument("--gdn-state-dtype", choices=["bf16", "f32"], default="bf16",
                    help="storage of the DeltaNet recurrent state (f32: exact as computed, twice the memory)")
-    p.add_argument("--draft-head", choices=["auto", "int4", "int8", "model"], default="auto",
-                   help="LM head for MTP drafts: a 4-bit copy (~8%% faster single stream, costs KV cache memory), "
-                        "an int8 copy (bf16 weights only) or the model's own; auto: int4 if the copy takes at "
-                        "most 10%% of the KV cache memory")
+    p.add_argument("--draft-head", choices=["auto", "subset", "int4", "int8", "model"], default="auto",
+                   help="LM head for MTP drafts: the rows of 64K common tokens (auto; drafts are verified, so the output "
+                        "stays the same), a 4-bit copy of all rows, an int8 copy (bf16 weights only) or the "
+                        "model's own")
     p.add_argument("--generation-config", choices=["auto", "none"], default="auto",
                    help="auto: requests that leave out temperature / top_p / top_k get the model's recommended "
                         "values from generation_config.json; none: OpenAI's defaults (1.0, 1.0, no top-k)")

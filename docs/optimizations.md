@@ -50,6 +50,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
 | [CUDA graphs](#cuda-graphs) | decode | step 18.9 -> 14.5 ms |
 | [MTP speculative decoding](#speculative-decoding-with-mtp) | 1 request | 73 -> 115 tok/s |
+| [Draft head over 64K tokens](#draft-head) | 1 request | about +5% to +12% for Korean, English, code and math |
 | [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
 | [Copy in only experts read many times](#which-experts-to-copy-in) | prefill | 8K prompt: 8.5-9.1 -> 5.3-5.5 s |
 | [4096-token chunks](#chunk-size) | prefill | 8K prompt: 6.1 -> 5.0 s |
@@ -156,6 +157,28 @@ output). The main model verifies them together with the last token in one step.
 | No MTP | 73 |
 | 1 draft | 104 |
 | 2 drafts (default) | 115 |
+
+### Draft head
+
+Code: `engine/draft_head.py`, `_head_for` in `engine/engine.py`.
+
+The LM head over all 248K tokens takes 1.33 ms, and with 2 drafts a step runs it three times. Drafts are
+verified by the full head, so the MTP layer uses a copy with only 65,536 rows (0.38 ms, 138 MB): the
+special tokens, every Hangul token, 12,288 tokens with Chinese characters or kana, and the most common
+Latin, digit and symbol tokens. A token it lacks is never drafted; the output stays the same.
+
+If more than 6 of a request's last 32 tokens are missing from the subset, it drafts with the full head.
+
+| One request, greedy | Full head | Subset | Output tokens missing from the subset |
+|---|---|---|---|
+| Korean | 107 tok/s | 120 tok/s | 1% |
+| Code | 133 tok/s | 143-148 tok/s | 5% |
+| Math | 145 tok/s | 156 tok/s | 4% |
+| Chinese | 131 tok/s | 132 tok/s | 11% |
+| Japanese | 100 tok/s | 101 tok/s | 26% |
+| Russian | 114 tok/s | 113 tok/s | 65%, full head for nearly all steps |
+
+Without the Chinese and Japanese tokens, always drafting from the subset took Chinese to 88 tok/s.
 
 ### Split-K GEMM
 
@@ -309,6 +332,7 @@ The defaults favor quality and one to a few requests.
 | `--max-model-len 8192` | long contexts are not needed; the KV memory becomes expert cache | shorter context |
 | `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
 | `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
+| `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
 | `--kv-cache-dtype fp8` | more KV or expert memory is needed | quality not validated for this model |
 
 `--weight-dtype w8a8` is the default, but the Qwen4 kernels have no int8 activations yet: it runs as
@@ -341,7 +365,7 @@ Korean and code text:
 | Broadcasting the token row in the expert GEMM instead of gathering rows | 1.8 -> 2.1 ms |
 | Reading decode n-gram rows on background threads | decode about 5% slower, probably from competing for the GIL |
 | MTP with 2 or more requests | slower than plain decoding (8 requests: 157 vs 202 tok/s) |
-| A separate int4 LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
+| An int4 copy of the whole LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
 
 The MTP measurements predate the admission filter and have not been repeated since.
 

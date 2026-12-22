@@ -1009,8 +1009,9 @@ class Qwen4Model:
         P = pad16(batch.num_logit_rows)
         sel = DT.empty((P, self.cfg.hidden_size), "bf16")
         elementwise.embedding(batch.logit_rows, h, sel)
-        logits = DT.empty((P, self.cfg.vocab_size), "f32")
-        matmul(sel, head if head is not None else self.w.lm_head, logits)
+        head = head if head is not None else self.w.lm_head
+        logits = DT.empty((P, head.shape[0]), "f32")   # an MTP draft head may have fewer rows (SubsetHead)
+        matmul(sel, head, logits)
         return logits
 
     def step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool = False, snapshots=None) -> StepResult:

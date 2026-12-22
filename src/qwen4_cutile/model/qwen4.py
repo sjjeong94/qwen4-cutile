@@ -653,6 +653,8 @@ class Qwen4Model:
         self._graphs, self._arena, self._graph_cache = {}, None, None
         self._bak, self._bak_rows = None, 0      # verify backups, shared by every step (see _backups)
         self._ple_hist, self._step_backups = {}, {}
+        self._ahead = {}      # (layer, slot) -> (context + tokens, future of their n-gram rows): see _ngram_lookup
+        self._ahead_pool = ThreadPoolExecutor(1, thread_name_prefix="ngram-ahead")
         self._ones = {}
         log.info("expert cache: %d of %d experts (%.0f%%, %.2f GB) on the GPU", slots, self.experts.L *
                  c.num_experts, 100 * slots / (self.experts.L * c.num_experts),
@@ -683,38 +685,76 @@ class Qwen4Model:
         a[: len(table_rows)] = table_rows
         return DT.from_numpy(a, "bf16", sync=False)
 
-    def _ngram_ids(self, i, P, batch: ForwardBatch, cache) -> np.ndarray:
-        """[num_tokens, heads] rows of the n-gram table, as Qwen4Reference.ngram_ids per sequence; each
-        slot keeps its last ngram_size - 1 tokens on the host (eos before the first token)."""
-        c = self.cfg
-        ctx, eos = c.ngram_size - 1, c.eos_token_id
+    def _ngram_hists(self, i, batch: ForwardBatch, cache) -> list:
+        """[(slot, its last ngram_size - 1 tokens + this step's tokens)] per sequence; each slot keeps
+        its context on the host (eos before the first token)."""
+        ctx = self.cfg.ngram_size - 1
         out, row = [], 0
         for slot, n in batch.host_seqs:
-            toks = batch.host_tokens[row : row + n]
-            row += n
             prev = cache.ple_ids.get((i, slot))
             if prev is None:
-                prev = np.full(ctx, eos, np.int64)
-            hist = np.concatenate([prev, toks])
+                prev = np.full(ctx, self.cfg.eos_token_id, np.int64)
+            hist = np.concatenate([prev, batch.host_tokens[row : row + n]])
+            row += n
             cache.ple_ids[(i, slot)] = hist[-ctx:].copy()
             self._ple_hist[(i, slot)] = hist   # a verify step's rollback takes the context back
-            pos = np.arange(len(hist))
-            eos_pos = np.where(hist == eos, pos, -1)
-            prev_eos = np.concatenate([[-1], np.maximum.accumulate(eos_pos)[:-1]])
-            in_seg = pos - (prev_eos + 1)
-            shifted = [np.where((in_seg >= s) & (pos - s >= 0), hist[np.maximum(pos - s, 0)], eos)
-                       for s in range(c.ngram_size)]
-            blocks = []
-            with np.errstate(over="ignore"):
-                for g in range(2, c.ngram_size + 1):
-                    a = (g - 2) * c.heads_per_ngram
-                    mixed = shifted[0] * P["mult"][0]
-                    for q in range(1, g):
-                        mixed = np.bitwise_xor(mixed, shifted[q] * P["mult"][q])
-                    ids = np.remainder(mixed[:, None], P["sizes"][None, a : a + c.heads_per_ngram])
-                    blocks.append(ids + P["offs"][None, a : a + c.heads_per_ngram])
-            out.append(np.concatenate(blocks, axis=1)[ctx:])
-        return np.concatenate(out)
+            out.append((slot, hist))
+        return out
+
+    def _ngram_ids(self, P, hist: np.ndarray) -> np.ndarray:
+        """[tokens, heads] rows of the n-gram table for hist[ngram_size - 1:], as Qwen4Reference.ngram_ids.
+        A token's rows depend only on it and the ngram_size - 1 tokens before it."""
+        c = self.cfg
+        ctx, eos = c.ngram_size - 1, c.eos_token_id
+        pos = np.arange(len(hist))
+        eos_pos = np.where(hist == eos, pos, -1)
+        prev_eos = np.concatenate([[-1], np.maximum.accumulate(eos_pos)[:-1]])
+        in_seg = pos - (prev_eos + 1)
+        shifted = [np.where((in_seg >= s) & (pos - s >= 0), hist[np.maximum(pos - s, 0)], eos)
+                   for s in range(c.ngram_size)]
+        blocks = []
+        with np.errstate(over="ignore"):
+            for g in range(2, c.ngram_size + 1):
+                a = (g - 2) * c.heads_per_ngram
+                mixed = shifted[0] * P["mult"][0]
+                for q in range(1, g):
+                    mixed = np.bitwise_xor(mixed, shifted[q] * P["mult"][q])
+                ids = np.remainder(mixed[:, None], P["sizes"][None, a : a + c.heads_per_ngram])
+                blocks.append(ids + P["offs"][None, a : a + c.heads_per_ngram])
+        return np.concatenate(blocks, axis=1)[ctx:]
+
+    def _ngram_lookup(self, i, P, batch: ForwardBatch, cache) -> np.ndarray:
+        """[num_tokens, heads * width] n-gram rows of the step: from the read-ahead of the previous step
+        where its tokens are the ones that came, the rest read now. Then starts the next read-ahead
+        (batch.host_next), which runs while the GPU works on this step."""
+        ctx = self.cfg.ngram_size - 1
+        hists = self._ngram_hists(i, batch, cache)
+        parts, ids = [], []   # per sequence: (read-ahead rows or None, tokens left to read)
+        for slot, hist in hists:
+            ahead, k = self._ahead.pop((i, slot), None), 0
+            if ahead is not None:
+                k = min(len(hist), len(ahead[0])) - ctx
+                # compared by content, so a slot given to another request cannot get stale rows
+                if not np.array_equal(hist[: ctx + k], ahead[0][: ctx + k]):
+                    k = 0
+            parts.append((ahead[1].result()[:k] if k else None, len(hist) - ctx - k))
+            if len(hist) - ctx > k:
+                ids.append(self._ngram_ids(P, hist[k:]))
+        read = self._ngram_rows(P, np.concatenate(ids)) if ids else None
+        for slot, toks in batch.host_next:
+            nxt = np.concatenate([cache.ple_ids[(i, slot)], np.asarray(toks, np.int64)])
+            self._ahead[(i, slot)] = (nxt, self._ahead_pool.submit(
+                lambda h=nxt: self._ngram_rows(P, self._ngram_ids(P, h))))
+        if len(ids) == len(parts) and all(a is None for a, _ in parts):   # decode: nothing to merge
+            return read
+        out, row = [], 0
+        for a, n in parts:
+            if a is not None:
+                out.append(a)
+            if n:
+                out.append(read[row : row + n])
+                row += n
+        return np.concatenate(out) if len(out) > 1 else out[0]
 
     def _ngram_rows(self, P, ids: np.ndarray) -> np.ndarray:
         """The n-gram table rows of ids [tokens, heads] -> [tokens, heads * width] bf16 bits; each
@@ -1028,7 +1068,7 @@ class Qwen4Model:
         ngram = {}
         for i in self.cfg.ple_layers:
             P = self.w.layers[i]["ple"]
-            ngram[i] = self._ngram_rows(P, self._ngram_ids(i, P, batch, cache))
+            ngram[i] = self._ngram_lookup(i, P, batch, cache)
         return self.w.embed[batch.host_tokens], ngram
 
     def _body(self, batch: ForwardBatch, cache: Qwen4Cache, e: DT, ngram: dict, plan, bak=None,

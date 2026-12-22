@@ -39,7 +39,8 @@ def _padded(values, dtype, length=None):
 class EngineConfig:
     model_dir: str
     max_num_seqs: int = 16                 # concurrent sequences (GDN state slots)
-    max_num_batched_tokens: int = 2048     # token budget per step (prefill chunk size)
+    max_num_batched_tokens: int = 4096     # token budget per step (prefill chunk size). Larger chunks read each
+                                           # uncached expert fewer times, but stall running decodes for longer
     decode_prefill_tokens: int = 0         # prefill tokens per step while some request decodes (0: no cap):
                                            # bounds the decode stall a long prefill causes
     max_model_len: int = 32768
@@ -422,6 +423,8 @@ class Engine:
         seqs, rows = [], []   # rows: (logit row, request, context extra)
         bak_row, nb = {}, 0   # verifying request -> its first GDN backup row (ForwardBatch numbering)
         snaps = []            # (request, snapshot row, position) written by this step
+        c = self.config       # ahead: tokens a prefill's next chunk can have at most
+        ahead = c.decode_prefill_tokens if c.decode_prefill_tokens > 0 and len(plan) > 1 else c.max_num_batched_tokens
         for r, n in plan:
             if r.verify:
                 d = r.drafts[: r.verify]
@@ -438,8 +441,9 @@ class Engine:
                     # without a row the state is still rounded there, so outputs do not depend on it
                     snap = (-1 if row is None else row, r.snap_point - r.num_cached)
                     r.snap_point = None
-                seqs.append(self._seq(r, r.all_ids[r.num_cached : r.num_cached + n], r.num_cached,
-                                      logit_rows=int(done), snapshot=snap))
+                ids, end = r.all_ids, r.num_cached + n
+                seqs.append(self._seq(r, ids[r.num_cached : end], r.num_cached, logit_rows=int(done), snapshot=snap,
+                                      next_tokens=None if done else ids[end : end + ahead]))
                 if done:
                     rows.append((len(rows), r, []))
         batch = ForwardBatch(seqs, self.config.block_size)

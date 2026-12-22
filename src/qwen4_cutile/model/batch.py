@@ -22,6 +22,8 @@ class SeqInput:
     decode: bool | None = None  # decode path (one attention entry per token, recurrent GDN); default n == 1
     logit_rows: int = 1        # logits for this many trailing tokens
     snapshot: tuple[int, int] | None = None  # prefill only: (prefix snapshot row or -1, token offset 0 < o <= n)
+    next_tokens: list[int] | None = None  # prefill only: the tokens expected to follow in the next step (a hint:
+                                          # Qwen4 reads their n-gram rows while this step runs)
 
 
 class ForwardBatch:
@@ -90,6 +92,7 @@ class ForwardBatch:
         self.block_size = block_size
         self.host_tokens = np.asarray(tokens, np.int64)   # host copy (Qwen4 embeds on the host)
         self.host_seqs = [(s.slot, len(s.tokens)) for s in seqs]   # (state slot, tokens) in row order
+        self.host_next = [(s.slot, s.next_tokens) for s in seqs if s.next_tokens]   # see SeqInput.next_tokens
         self.logit_meta = logit_meta   # (position, sequence) of each logit row
         self.num_prefill_tiles, self.num_decode = len(tiles), len(decode)
         max_dec_blocks = max((-(-kv // block_size) for _, kv, _ in decode), default=1)

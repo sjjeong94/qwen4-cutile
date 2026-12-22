@@ -22,7 +22,8 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--max-num-seqs", type=int, default=16, help="max concurrent sequences")
-    p.add_argument("--max-num-batched-tokens", type=int, default=2048, help="token budget per step")
+    p.add_argument("--max-num-batched-tokens", type=int, default=4096,
+                   help="token budget per step (prefill chunk size; smaller: shorter decode stalls, slower prefill)")
     p.add_argument("--decode-prefill-tokens", type=int, default=0,
                    help="prefill tokens per step while some request decodes (0: no cap)")
     p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")

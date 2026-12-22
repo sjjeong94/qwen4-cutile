@@ -190,6 +190,8 @@ class ExpertStore:
     that have many row tiles; the GEMMs read the rest from host memory."""
 
     MAX_ADMIT = 128   # experts copied in per step at most (a burst would hold the copy engine)
+    FILTER_TOKENS = 4 # a step of at least this many tokens (several requests) copies in only the experts
+    ADMIT_WINDOW = 4  # that were also missed in one of this many steps before it (see _admit)
 
     def __init__(self, cfg: Qwen4Config, model_dir, st: SafetensorsDir | None = None, mtp: bool = False):
         """mtp: the MTP layer's experts too, as layer num_hidden_layers (they share the GPU cache, so
@@ -238,6 +240,7 @@ class ExpertStore:
         self.slot_of = np.full((self.L, self.E), -1, np.int32)
         self.slot_dev = DT.empty((self.L, self.E), "i32")
         self.lru: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self.step, self.last_miss = 0, {}     # decode steps counted, and the last one that missed an expert
         self.free = list(range(S - 1, -1, -1))
         per = S // self.L
         for e in range(min(per, self.E)):
@@ -338,6 +341,23 @@ class ExpertStore:
         self.routes_event = dev.stream().record()
         self.routes_n = n_tokens
 
+    def _admit(self, missed: list) -> list:
+        """Which of a decode step's missed experts to copy in.
+
+        A missed expert has crossed PCIe already (the GEMMs read it from host memory), so copying it in pays
+        off only if it is used again before it is evicted. With several requests most are not, and the
+        copies slow down the next step's reads: there an expert is copied in at its second miss within
+        ADMIT_WINDOW steps. RTX 5060 Ti, new prompts from mixed topics, all misses -> filtered (window 8;
+        4 was 2-4% faster still with 8 and 16 requests): 4 requests 117 -> 136 tok/s, 8: 135 -> 164,
+        16: 145 -> 173. One or two requests gain nothing: they miss little and reuse more."""
+        self.step += 1
+        new = [k for k in missed if k not in self.inflight]
+        if self.routes_n >= self.FILTER_TOKENS:
+            new = [k for k in new if self.step - self.last_miss.get(k, -self.ADMIT_WINDOW - 1) <= self.ADMIT_WINDOW]
+        for k in missed:
+            self.last_miss[k] = self.step
+        return new[: self.MAX_ADMIT]
+
     def maintain(self):
         """Before a step: enter finished copies, then count the last decode step's hits and misses
         and start copying the missed experts in."""
@@ -347,15 +367,15 @@ class ExpertStore:
             self.routes_event = None
             r = self.routes_host[:, : self.routes_n * self.K]
             used = {(i, int(e)) for i in range(self.L) for e in np.unique(r[i])}
-            admit = []
+            missed = []
             for key in used:
                 if self.slot_of[key] >= 0:
                     self.lru.move_to_end(key)
                     self.hits += 1
                 else:
                     self.misses += 1
-                    if key not in self.inflight and len(admit) < self.MAX_ADMIT:
-                        admit.append(key)
+                    missed.append(key)
+            admit = self._admit(missed)
             if admit:
                 items = [(i, e, self._take_slot(keep=used)) for i, e in admit]
                 self._upload()                 # the victims leave the table first ...

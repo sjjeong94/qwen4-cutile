@@ -479,19 +479,17 @@ class Weights:
 
 
 class RowReader:
-    """Random rows of tables in checkpoint files that don't fit in RAM (the 41 GB n-gram table),
-    read with pread from a thread pool.
+    """Random rows of tables in checkpoint files that don't fit in RAM (the 41 GB n-gram table).
 
     Through the memmap every row was a page fault served one after another, each also reading ahead
-    128 KB for a 256-byte row: ~0.3 ms a row, 5 s for a 1024-token prompt from the disk. Here the
-    file says no readahead (POSIX_FADV_RANDOM) and up to `threads` reads are in flight at once."""
+    128 KB for a 256-byte row. Here the file says no readahead (POSIX_FADV_RANDOM), and the kernel is
+    asked for all rows at once (POSIX_FADV_WILLNEED, which does not wait) before they are read one by
+    one. That beats 32 threads calling pread at every size, and does not make the engine's thread
+    compete for the GIL: 16 rows 0.5 ms from the disk / 0.1 from the page cache (threads: 1.6 / 0.8),
+    32768 rows 480 / 42 ms (642 / 473)."""
 
-    PARALLEL_MIN = 4   # fewer rows are read on the calling thread (a decode token needs 16)
-
-    def __init__(self, threads: int = 32):
+    def __init__(self):
         self.fds = {}
-        self.pool = ThreadPoolExecutor(threads, thread_name_prefix="rows") if threads > 1 else None
-        self.threads = threads
 
     def table(self, st: SafetensorsDir, name: str):
         """(fd, data offset, row bytes, rows) of a 2-D tensor."""
@@ -507,16 +505,11 @@ class RowReader:
         """jobs: [(table, row indices, output rows)]; out: [n, row bytes] uint8."""
         work = [(fd, off + int(r) * rb, rb, int(o)) for (fd, off, rb, _), rows, outs in jobs
                 for r, o in zip(rows, outs)]
-
-        def run(part):
-            for fd, pos, n, o in part:
-                out[o] = np.frombuffer(os.pread(fd, n, pos), np.uint8)
-
-        if self.pool is None or len(work) < self.PARALLEL_MIN:
-            run(work)
-        else:
-            k = -(-len(work) // self.threads)
-            list(self.pool.map(run, [work[j : j + k] for j in range(0, len(work), k)]))
+        for fd, pos, n, _ in work:
+            os.posix_fadvise(fd, pos, n, os.POSIX_FADV_WILLNEED)
+        for fd, pos, n, o in work:
+            got = os.preadv(fd, [out[o]], pos)
+            assert got == n, (got, n)
 
 
 # --------------------------------------------------------------------- cache
@@ -653,7 +646,7 @@ class Qwen4Model:
         self._graphs, self._arena, self._graph_cache = {}, None, None
         self._bak, self._bak_rows = None, 0      # verify backups, shared by every step (see _backups)
         self._ple_hist, self._step_backups = {}, {}
-        self._ahead = {}      # (layer, slot) -> (context + tokens, future of their n-gram rows): see _ngram_lookup
+        self._ahead = {}      # (layer, slot) -> (context + tokens, [(rows getter, first row, rows)]): see read_ahead
         self._ahead_pool = ThreadPoolExecutor(1, thread_name_prefix="ngram-ahead")
         self._ones = {}
         log.info("expert cache: %d of %d experts (%.0f%%, %.2f GB) on the GPU", slots, self.experts.L *
@@ -724,9 +717,9 @@ class Qwen4Model:
         return np.concatenate(blocks, axis=1)[ctx:]
 
     def _ngram_lookup(self, i, P, batch: ForwardBatch, cache) -> np.ndarray:
-        """[num_tokens, heads * width] n-gram rows of the step: from the read-ahead of the previous step
-        where its tokens are the ones that came, the rest read now. Then starts the next read-ahead
-        (batch.host_next), which runs while the GPU works on this step."""
+        """[num_tokens, heads * width] n-gram rows of the step: from read_ahead where its tokens are the
+        ones that came, the rest read now. Then starts reading the prefills' next chunks
+        (batch.host_next), while the GPU works on this step."""
         ctx = self.cfg.ngram_size - 1
         hists = self._ngram_hists(i, batch, cache)
         parts, ids = [], []   # per sequence: (read-ahead rows or None, tokens left to read)
@@ -737,24 +730,56 @@ class Qwen4Model:
                 # compared by content, so a slot given to another request cannot get stale rows
                 if not np.array_equal(hist[: ctx + k], ahead[0][: ctx + k]):
                     k = 0
-            parts.append((ahead[1].result()[:k] if k else None, len(hist) - ctx - k))
+            got, left = [], k
+            for rows, row, n in ahead[1] if k else ():
+                if left > 0:
+                    got.append(rows()[row : row + min(n, left)])
+                    left -= n
+            parts.append((got, len(hist) - ctx - k))
             if len(hist) - ctx > k:
                 ids.append(self._ngram_ids(P, hist[k:]))
         read = self._ngram_rows(P, np.concatenate(ids)) if ids else None
-        for slot, toks in batch.host_next:
-            nxt = np.concatenate([cache.ple_ids[(i, slot)], np.asarray(toks, np.int64)])
-            self._ahead[(i, slot)] = (nxt, self._ahead_pool.submit(
-                lambda h=nxt: self._ngram_rows(P, self._ngram_ids(P, h))))
-        if len(ids) == len(parts) and all(a is None for a, _ in parts):   # decode: nothing to merge
-            return read
+        self._read_ahead(i, P, cache, batch.host_next, background=True)
         out, row = [], 0
-        for a, n in parts:
-            if a is not None:
-                out.append(a)
+        for got, n in parts:
+            out += got
             if n:
                 out.append(read[row : row + n])
                 row += n
         return np.concatenate(out) if len(out) > 1 else out[0]
+
+    def read_ahead(self, cache, items: list):
+        """Read the host rows of tokens the next step will probably hold, for when the GPU has work anyway.
+        items: [(slot, tokens)], the tokens that follow those the slot has taken so far. Called again
+        with more tokens (a draft for the token after the last), it reads only the new ones."""
+        for i in self.cfg.ple_layers:
+            self._read_ahead(i, self.w.layers[i]["ple"], cache, items)
+
+    def _read_ahead(self, i, P, cache, items: list, background: bool = False):
+        """background: on another thread (a prefill's next chunk). The few rows of a decode step are read
+        here: a thread competing for the GIL cost the engine's more time than the read."""
+        ctx = self.cfg.ngram_size - 1
+        new, row = [], 0      # one read for all slots
+        for slot, toks in items:
+            hist = np.concatenate([cache.ple_ids[(i, slot)], np.asarray(toks, np.int64)])
+            old, segs = self._ahead.get((i, slot), (hist[:ctx], []))
+            if len(old) > len(hist) or not np.array_equal(old, hist[: len(old)]):
+                old, segs = hist[:ctx], []
+            n = len(hist) - len(old)
+            if n:
+                new.append((slot, hist, segs, row, n))
+                row += n
+        if not new:
+            return
+        tails = [hist[len(hist) - n - ctx :] for _, hist, _, _, n in new]
+        read = lambda: self._ngram_rows(P, np.concatenate([self._ngram_ids(P, h) for h in tails]))
+        if background:
+            rows = self._ahead_pool.submit(read).result
+        else:
+            got = read()
+            rows = lambda: got
+        for slot, hist, segs, row, n in new:
+            self._ahead[(i, slot)] = (hist, segs + [(rows, row, n)])
 
     def _ngram_rows(self, P, ids: np.ndarray) -> np.ndarray:
         """The n-gram table rows of ids [tokens, heads] -> [tokens, heads * width] bf16 bits; each

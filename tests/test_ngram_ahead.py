@@ -1,5 +1,5 @@
-"""N-gram row read-ahead of a chunked prefill (Qwen4Model._ngram_lookup): same rows as reading every
-chunk when it comes, whatever the next step turns out to hold. Host only."""
+"""N-gram row read-ahead of prefill chunks and decode steps (Qwen4Model.read_ahead, _ngram_lookup): same
+rows as reading them when the step comes, whatever it turns out to hold. Host only."""
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -48,6 +48,13 @@ class NgramAheadTest(unittest.TestCase):
     def look(self, b, cache=None):
         return self.m._ngram_lookup(1, self.P, b, cache or SimpleNamespace(ple_ids={}))
 
+    def ahead(self, cache, *items):
+        self.m._read_ahead(1, self.P, cache, list(items))
+
+    def wait(self, slot):
+        for rows, _, _ in self.m._ahead[(1, slot)][1]:
+            rows()
+
     def chunks(self, plan):
         """plan: (tokens in the step, tokens hinted for the next step)"""
         cache, got, p, ids = SimpleNamespace(ple_ids={}), [], 0, self.ids
@@ -64,7 +71,7 @@ class NgramAheadTest(unittest.TestCase):
     def test_rows_come_from_the_read_ahead(self):
         cache = SimpleNamespace(ple_ids={})
         self.look(batch((0, self.ids[:100], self.ids[100:200])), cache)
-        self.m._ahead[(1, 0)][1].result()
+        self.wait(0)
         self.m.w.rows = None                     # any further read would fail
         got = self.look(batch((0, self.ids[100:200], None)), cache)
         np.testing.assert_array_equal(got, self.want[100:200])
@@ -80,6 +87,43 @@ class NgramAheadTest(unittest.TestCase):
         self.look(batch((0, self.ids[:100], self.ids[100:150])), cache)
         got = self.look(batch((3, self.ids[:5], None), (0, self.ids[100:200], None), (4, self.ids[:1], None)), cache)
         np.testing.assert_array_equal(got, np.concatenate([self.want[:5], self.want[100:200], self.want[:1]]))
+
+
+    def test_decode_drafts_added_one_by_one(self):
+        """The last token, then each draft: every token is read once and the step reads nothing."""
+        cache = SimpleNamespace(ple_ids={})
+        self.look(batch((0, self.ids[:98], None)), cache)   # the next tokens hold two eos
+        for n in (1, 2, 2, 3):
+            self.ahead(cache, (0, self.ids[98 : 98 + n]))
+        self.wait(0)
+        self.assertEqual([n for _, _, n in self.m._ahead[(1, 0)][1]], [1, 1, 1])
+        rows, self.m.w.rows = self.m.w.rows, None
+        got = self.look(batch((0, self.ids[98:101], None)), cache)
+        np.testing.assert_array_equal(got, self.want[98:101])
+        self.m.w.rows = rows
+
+    def test_decode_step_with_fewer_more_or_other_tokens(self):
+        for took in (1, 2, 4):
+            cache = SimpleNamespace(ple_ids={})
+            self.look(batch((0, self.ids[:98], None)), cache)
+            self.ahead(cache, (0, self.ids[98:99]))
+            self.ahead(cache, (0, self.ids[98:101]))
+            got = self.look(batch((0, self.ids[98 : 98 + took], None)), cache)
+            np.testing.assert_array_equal(got, self.want[98 : 98 + took])
+        cache = SimpleNamespace(ple_ids={})
+        self.look(batch((0, self.ids[:98], None)), cache)
+        self.ahead(cache, (0, [39, 39]))
+        self.ahead(cache, (0, self.ids[98:100]))            # replaces the other tokens
+        got = self.look(batch((0, self.ids[98:100], None)), cache)
+        np.testing.assert_array_equal(got, self.want[98:100])
+
+    def test_decode_batch_shares_one_read(self):
+        cache = SimpleNamespace(ple_ids={})
+        self.look(batch((0, self.ids[:50], None), (1, self.ids[:70], None)), cache)
+        self.ahead(cache, (0, self.ids[50:51]), (1, self.ids[70:71]))
+        self.assertIs(self.m._ahead[(1, 0)][1][0][0], self.m._ahead[(1, 1)][1][0][0])
+        got = self.look(batch((1, self.ids[70:71], None), (0, self.ids[50:51], None)), cache)
+        np.testing.assert_array_equal(got, self.want[[70, 50]])
 
 
 if __name__ == "__main__":

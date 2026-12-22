@@ -535,6 +535,11 @@ class Engine:
                     r.drafts = []
         self.stats["steps"] += 1
 
+    def _read_ahead(self, reqs: list[Request]):
+        """Host reads for the next step of reqs (the last token and the drafts so far). Called right after
+        an MTP pass is launched: this thread would only wait for it."""
+        self.model.read_ahead(self.cache, [(r.slot, [r.output_ids[-1], *r.drafts]) for r in reqs])
+
     def _draft(self, plan, res, starts):
         """Run the MTP layer over every position committed this step (keeps its KV complete) and
         take a draft for each request that decodes next. With num_spec_tokens = 2 (and few requests
@@ -570,6 +575,7 @@ class Engine:
                                    self.draft_head)
         if not need:
             return
+        self._read_ahead(need)
         for r, d in zip(need, self._greedy(mres.logits, len(need))):
             r.drafts = [d]
         if c.num_spec_tokens < 2 or len(self.running) > c.spec2_max_batch:
@@ -585,6 +591,7 @@ class Engine:
         logits2 = self.model.mtp_step(mb2, self.cache, mres.hidden,
                                       _padded([row for _, row in need2], np.int32, mb2.padded_tokens),
                                       self.draft_head).logits
+        self._read_ahead([r for r, _ in need2])
         for (r, _), d in zip(need2, self._greedy(logits2, len(need2))):
             r.drafts.append(d)
 

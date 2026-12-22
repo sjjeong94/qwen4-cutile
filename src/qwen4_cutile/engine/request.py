@@ -58,7 +58,9 @@ class Request:
     num_cached: int = 0          # tokens whose KV / state is in the cache
     aborted: bool = False
     detok: object = None
-    snap_point: int | None = None   # prefix cache: snapshot the state once num_cached reaches this
+    snap_points: list[int] = field(default_factory=list)   # prefix cache: snapshot the state as num_cached reaches each
+    shared_pos: int = 0             # prefix cache: end of the system prompt, in whole blocks (0: none worth caching)
+    shared_key: int | None = None   # ... and the cache key of the tokens before it
     cached_tokens: int = 0          # prompt tokens served from the prefix cache
     drafts: list = field(default_factory=list)   # MTP drafts for the tokens after the last one
     verify: int = 0                 # drafts verified this step: tokens [last, *drafts[:verify]]

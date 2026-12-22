@@ -11,7 +11,9 @@ p is always a multiple of the block size, so a request that reuses an entry
 writes its own tokens into fresh blocks and never touches shared ones. The
 engine takes one snapshot per request, at its prompt length rounded down to a
 block boundary. A later request whose prompt extends that prompt reuses it,
-which covers multi-turn chat and repeated prompts.
+which covers multi-turn chat and repeated prompts. It takes another at the end
+of the system prompt (tools included), if no entry covers that yet, so that
+conversations with the same system prompt share it (Engine._find_shared_prefix).
 
 The snapshot is written by the prefill step itself, in the middle of its chunk
 (see kernels/gdn.py): `reserve` hands out a snapshot row before the step and
@@ -89,6 +91,15 @@ class PrefixCache:
             keys.append(h)
         return keys
 
+    def key(self, ids: list[int], pos: int) -> int:
+        """The key of the entry for ids[:pos] (pos: a positive multiple of the block size)."""
+        return self._keys(ids, pos // self.bs)[-1]
+
+    def touch(self, key: int | None):
+        """Mark an entry as recently used, if it exists."""
+        if key in self.entries:
+            self.entries.move_to_end(key)
+
     def lookup(self, ids: list[int]) -> Entry | None:
         """Longest cached prefix that leaves at least one token to compute."""
         nb = (len(ids) - 1) // self.bs
@@ -123,7 +134,7 @@ class PrefixCache:
         """A snapshot row for the entry ids[:pos], to be written by the next step; None if the entry
         exists already or every row is taken. Evicting here is safe for the same reason as in load."""
         assert pos % self.bs == 0 and pos > 0
-        key = self._keys(ids, pos // self.bs)[-1]
+        key = self.key(ids, pos)
         if key in self.entries:
             self.entries.move_to_end(key)
             return None
@@ -133,7 +144,7 @@ class PrefixCache:
 
     def commit(self, ids: list[int], pos: int, snap: int, blocks: list[int]):
         """Register the reserved row `snap`, now holding the state at `pos`, as the entry for ids[:pos]."""
-        key = self._keys(ids, pos // self.bs)[-1]
+        key = self.key(ids, pos)
         if key in self.entries:   # another request in the same step made it first
             self.free_snaps.append(snap)
             return

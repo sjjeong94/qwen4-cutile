@@ -71,6 +71,7 @@ class Engine:
         # Qwen4's thinking and tool-call markers are special tokens: keep them in the text for the API
         # parser (end-of-sequence tokens never reach the text)
         self.skip_special_tokens = False
+        self.user_turn = tuple(self.tokenizer.token_to_id(t) for t in ("<|im_start|>", "user"))
         if config.eos_token_ids is None:
             eos = set(getattr(self.model_cfg, "eos_token_ids", None) or (self.model_cfg.eos_token_id,))
             im_end = self.tokenizer.token_to_id("<|im_end|>")
@@ -293,6 +294,7 @@ class Engine:
                 break
             if kind == "add":
                 req.detok = IncrementalDetokenizer(self.tokenizer, req.params.stop, self.skip_special_tokens)
+                self._find_shared_prefix(req)
                 self.waiting.append(req)
         for req in [r for r in self.waiting if r.aborted]:
             self.waiting.remove(req)
@@ -301,6 +303,35 @@ class Engine:
             self._finish(req, "abort")
 
     # ------------------------------------------------------------ scheduling
+
+    # Shorter system prompts are not worth a snapshot row and the extra prefill step that writes it.
+    MIN_SHARED_TOKENS = 256
+
+    def _find_shared_prefix(self, req: Request):
+        """Set req.shared_pos / shared_key: the whole blocks before the first user turn, i.e. the system
+        prompt and tools, which other conversations are likely to start with too."""
+        if self.prefix is None:
+            return
+        ids, (start, user), bs = req.prompt_ids, self.user_turn, self.config.block_size
+        end = next((i for i in range(len(ids) - 1) if ids[i] == start and ids[i + 1] == user), 0)
+        pos = end // bs * bs
+        if pos >= self.MIN_SHARED_TOKENS:
+            req.shared_pos, req.shared_key = pos, self.prefix.key(ids, pos)
+
+    def _shared_pending(self, req: Request) -> bool:
+        """Is a running request about to cache the system prompt req starts with? Then req waits for
+        that entry instead of computing the same tokens in the same steps."""
+        return req.shared_pos > 0 and any(r.shared_key == req.shared_key and r.shared_pos in r.snap_points
+                                          for r in self.running)
+
+    @staticmethod
+    def _chunk(req: Request, n: int) -> int:
+        """Prefill n tokens next, or fewer: a step stops at a snapshot point that has another one after
+        it (a step writes one snapshot per sequence). A request that reuses the entry later starts
+        its chunks there too, so it computes the same as the one that made it."""
+        if len(req.snap_points) > 1:
+            n = min(n, req.snap_points[0] - req.num_cached)
+        return n
 
     def _blocks_needed(self, req: Request, upto: int) -> int:
         return max(0, -(-upto // self.config.block_size) - len(req.blocks))
@@ -322,7 +353,7 @@ class Engine:
         self.pool.decref(req.blocks)
         req.blocks = []
         req.num_cached = 0
-        req.snap_point = None
+        req.snap_points = []
         req.drafts = []
 
     def _preempt(self, victim: Request):
@@ -359,7 +390,7 @@ class Engine:
                 elif prefill_budget <= 0:
                     continue
                 else:
-                    n = min(remaining, budget, prefill_budget)
+                    n = self._chunk(req, min(remaining, budget, prefill_budget))
             while not self._grow(req, req.num_cached + n):
                 victims = [r for r in self.running if r is not req and r not in [p for p, _ in plan]]
                 if not victims:
@@ -374,23 +405,27 @@ class Engine:
             self._preempt(req)  # could not even fit itself
         # 2) admit waiting requests while slots, blocks and budget allow
         bs = self.config.block_size
-        while self.waiting and self.free_slots and min(budget, prefill_budget) > 0:
-            req = self.waiting[0]
-            slot = self.free_slots[0]
+        for req in list(self.waiting):
+            if not self.free_slots or min(budget, prefill_budget) <= 0:
+                break
+            if self._shared_pending(req):
+                continue
+            if self.prefix is not None:   # keep a system prompt in use, also when a longer entry is hit
+                self.prefix.touch(req.shared_key)
             hit = self.prefix.lookup(req.key_ids) if self.prefix is not None else None
             if hit is not None:  # share the cached prefix's KV blocks (state is copied once admitted)
                 req.blocks = self.prefix.pin(hit)
                 req.num_cached = req.cached_tokens = hit.pos
             if self.prefix is not None:
                 p = (len(req.prompt_ids) - 1) // bs * bs
-                req.snap_point = p if p > req.num_cached else None
-            n = min(req.num_tokens - req.num_cached, budget, prefill_budget)
+                req.snap_points = [q for q in sorted({req.shared_pos, p}) if q > req.num_cached]
+            n = self._chunk(req, min(req.num_tokens - req.num_cached, budget, prefill_budget))
             reserve = len(self.running)  # keep a block per running seq for decode growth
             if not self._grow(req, req.num_cached + n, reserve):
                 self._release(req)       # unpin; the slot was never taken
                 req.cached_tokens = 0
                 break
-            self.waiting.popleft()
+            self.waiting.remove(req)
             req.verify = 0
             req.slot = self.free_slots.popleft()
             if hit is None:
@@ -434,13 +469,13 @@ class Engine:
             else:
                 done = r.num_cached + n == r.num_tokens
                 snap = None
-                if r.snap_point is not None and r.num_cached < r.snap_point <= r.num_cached + n:
-                    row = self.prefix.reserve(r.key_ids, r.snap_point)
+                if r.snap_points and r.num_cached < r.snap_points[0] <= r.num_cached + n:
+                    point = r.snap_points.pop(0)
+                    row = self.prefix.reserve(r.key_ids, point)
                     if row is not None:
-                        snaps.append((r, row, r.snap_point))
+                        snaps.append((r, row, point))
                     # without a row the state is still rounded there, so outputs do not depend on it
-                    snap = (-1 if row is None else row, r.snap_point - r.num_cached)
-                    r.snap_point = None
+                    snap = (-1 if row is None else row, point - r.num_cached)
                 ids, end = r.all_ids, r.num_cached + n
                 seqs.append(self._seq(r, ids[r.num_cached : end], r.num_cached, logit_rows=int(done), snapshot=snap,
                                       next_tokens=None if done else ids[end : end + ahead]))

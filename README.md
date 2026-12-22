@@ -33,6 +33,9 @@ prefix caching, 32K context. Not supported: images.
 - Single-stream decode: ~115 tok/s with MTP, ~73 without
 - Second turn over a 30K-token document: 0.22 s to first token, because of prefix caching
 
+How it gets there, the settings that trade quality or latency for speed, and what did not work:
+[docs/optimizations.md](docs/optimizations.md).
+
 ## Tests
 
 ```bash

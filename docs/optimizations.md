@@ -1,0 +1,358 @@
+# Optimizations
+
+What makes `qwen4-cutile` fast, why each piece exists, and where it lives in the code. The last
+sections cover the optional settings and the ideas that were tried and dropped.
+
+- [The problem](#the-problem)
+- [Overview](#overview)
+- [1. Weight placement and quantization](#1-weight-placement-and-quantization)
+- [2. Expert cache](#2-expert-cache)
+- [3. Decode](#3-decode)
+- [4. Prefill](#4-prefill)
+- [5. Attention and long contexts](#5-attention-and-long-contexts)
+- [6. Host lookups](#6-host-lookups)
+- [7. Scheduling and prefix caching](#7-scheduling-and-prefix-caching)
+- [8. Sampling](#8-sampling)
+- [Settings and trade-offs](#settings-and-trade-offs)
+- [Tried and dropped](#tried-and-dropped)
+- [Where time goes now](#where-time-goes-now)
+
+**About the numbers.** All were measured on one machine: RTX 5060 Ti 16 GB (448 GB/s), PCIe 4.0 x8
+(12.6 GB/s host to GPU, measured), Core i5-14400F, 32 GB of RAM. Each compares before and after *that*
+change, with the code, prompts and cache state of its time, so numbers from different sections cannot
+be compared or added up. Throughput depends strongly on the prompts: they decide the expert cache's hit
+rate and how many drafts are accepted.
+
+## The problem
+
+Qwen4-35B-A3B is 113.6 GB in bf16. The GPU has 16 GB.
+
+| Part | Read per token | Lives in |
+|---|---|---|
+| Dense weights (attention, DeltaNet, hyper-connections, shared experts, LM head) | all of it, 2.4 GB in int8 | GPU |
+| 10,240 routed experts (40 layers x 256), plus 256 of the MTP layer | 8 per layer, 0.53 GB in int4 | GPU cache + pinned host memory |
+| Hashed n-gram table, 41 GB | 16 rows of 256 bytes | disk (checkpoint file) |
+| Token embedding | 1 row | host (memory-mapped checkpoint) |
+
+Three resources limit speed, and each optimization targets one of them:
+
+- **GPU memory bandwidth**, for decode with few requests: a token has to read about 3 GB of weights.
+- **PCIe**, for prefill and for many requests: experts missing from the GPU come over a link about 35
+  times slower than GPU memory.
+- **The host**, whenever the GPU waits for Python, disk reads or a synchronization.
+
+## Overview
+
+| Optimization | Helps | Measured effect |
+|---|---|---|
+| [int8 dense, int4 expert weights](#1-weight-placement-and-quantization) | everything | makes the model fit |
+| [Expert GEMMs read misses from host memory](#reading-misses-in-place) | decode | step 21.6 -> 18.1 ms |
+| [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
+| [CUDA graphs](#cuda-graphs) | decode | step 18.9 -> 14.5 ms |
+| [MTP speculative decoding](#speculative-decoding-with-mtp) | 1 request | 73 -> 115 tok/s |
+| [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
+| [Copy in only experts read many times](#which-experts-to-copy-in) | prefill | 8K prompt: 8.5-9.1 -> 5.3-5.5 s |
+| [4096-token chunks](#chunk-size) | prefill | 8K prompt: 6.1 -> 5.0 s |
+| [N-gram rows read ahead](#6-host-lookups) | prefill, 1 request | 8K prompt: 5.0 -> 4.3 s; decode +3% to +6% |
+| [Attention over selected keys only](#5-attention-and-long-contexts) | long contexts | 0.17 -> 0.04 ms per layer at 30K tokens |
+| [Prefix caching](#prefix-caching) | multi-turn chat | second turn over 30K tokens: 0.22 s to first token |
+| [Shared system prompts](#shared-system-prompts) | many conversations | 2000-token system prompt: 1.45 -> 0.47 s |
+| [Two-stage sampling](#8-sampling) | decode | 1.90 -> 0.26 ms per step |
+
+## 1. Weight placement and quantization
+
+Code: `kernels/gemm.py`, `kernels/qwen4.py`, `Weights` and `build_expert_cache` in `model/qwen4.py`.
+
+- **Dense weights are int8** (`QWeight`): symmetric, one scale per output row and group of 128 inputs.
+  The GEMM kernels scale each tile to bf16 just before multiplying, so int8 halves the bytes read and
+  the result matches a bf16 GEMM on the dequantized weight. Routers, norms and the n-gram (PLE)
+  projections stay bf16.
+- **Experts are int4** (`Q4Weight` layout, 1.67 MB each). Each group's scale minimizes the squared error
+  over 13 clipping ratios, instead of coming from the largest value. That cuts the relative weight error
+  from 12.1% to 10.4% at no cost at run time.
+- **The int4 experts are cached on disk** (17 GB). The first start quantizes them in about 3 minutes;
+  later starts only read them into pinned memory, about 15 s in all.
+- **The nibble layout follows the kernel**: one byte tile holds two whole groups, one in the low and one
+  in the high nibbles, so unpacking needs no interleaving.
+
+## 2. Expert cache
+
+Code: `ExpertStore` in `model/qwen4.py`, `moe_gate_up` and `moe_down` in `kernels/qwen4.py`.
+
+All experts sit in pinned host memory. The GPU memory left after the dense weights, KV cache, state
+slots and workspace becomes a cache of about 6,000 experts (57% of them) with LRU replacement.
+
+### Reading misses in place
+
+The expert GEMMs look up each expert's GPU slot in a table **on the device**. If it has none, the kernel
+reads the weights straight from pinned host memory over PCIe.
+
+The host therefore does not need to know the routing before a decode step runs: there is no
+synchronization per layer, and a miss gives the same bits as a hit. The routing is copied back
+asynchronously, and the cache is updated between steps on a separate copy stream (`maintain`). A victim
+leaves the table before its slot is overwritten, and a new expert enters it only when its copy is done,
+so a kernel never sees a half-written slot.
+
+### Admission with several requests
+
+A missed expert has already crossed PCIe once, so copying it into the cache pays off only if it is used
+again before it is evicted. With many requests most are not, and the copies slow down the next step's
+reads.
+
+A step of 4 or more tokens (`FILTER_TOKENS`) therefore copies in only experts that were also missed in
+one of the 4 steps before it (`ADMIT_WINDOW`). Smaller steps copy in every miss.
+
+| Requests | All misses | Filtered |
+|---|---|---|
+| 4 | 117 tok/s | 136 tok/s |
+| 8 | 135 tok/s | 164 tok/s |
+| 16 | 145 tok/s | 173 tok/s |
+| 16, same prompts repeated | 294 tok/s | 385 tok/s |
+
+New prompts from mixed topics, except in the last row. The first three rows used a window of 8 steps; 4
+was another 2-4% faster with 8 and 16 requests and equal with 4. The last row used 4.
+
+### Grouping by expert
+
+- **Prefill**: rows are grouped by expert on the host and padded to whole row tiles, so an expert's
+  weights are read once per tile and not once per token.
+- **Decode steps with several tokens**: `moe_align_decode` does the grouping on the GPU, without a
+  synchronization. A 3-token verify step has 24 (token, expert) pairs but only about 17 distinct experts
+  per layer.
+
+## 3. Decode
+
+### CUDA graphs
+
+Code: `_graph_step`, `_capture`, `_DecodeGraph` in `model/qwen4.py`; `Arena` in `runtime/tensor.py`.
+
+A decode step launches about 950 small kernels. From Python that took about 10 ms, longer than the GPU
+needed at the time. Decode and verify steps are now captured once as a CUDA graph and replayed with a
+single launch.
+
+- There is one graph per combination of tokens per request, block table width and dense or sparse
+  attention. A new combination runs eagerly once, which compiles its kernels, and is captured the next
+  time it comes.
+- Graphs record addresses, so inputs are copied into fixed buffers and temporaries come from a bump
+  allocator (`Arena`) that all graphs share.
+- The results are bit-identical to eager execution.
+
+### Speculative decoding with MTP
+
+Code: `mtp_step` and `rollback` in `model/qwen4.py`, `_draft` in `engine/engine.py`.
+
+The checkpoint's multi-token prediction layer drafts up to 2 tokens per step (the second from its own
+output). The main model verifies them together with the last token in one step.
+
+- **Every draft is verified**, so MTP changes speed and not the sampled tokens.
+- **Rollback is cheap**: a verify step saves the recurrent states after each token, so rejecting a draft
+  is a copy and not a recomputation.
+- **Only while one request runs** (`spec_max_batch = 1`): with more requests, the extra tokens touch
+  more distinct experts, and the misses cost more than the drafts save.
+- The MTP layer's experts share the expert cache, so they leave it when MTP is not used.
+
+| One request, greedy | tok/s |
+|---|---|
+| No MTP | 73 |
+| 1 draft | 104 |
+| 2 drafts (default) | 115 |
+
+### Split-K GEMM
+
+The hyper-connection "down" projection has only 272 outputs but 8,192 inputs. A normal GEMM gives it 17
+blocks, too few to fill the GPU. `matmul_splitk` splits the input dimension over 16 blocks per output
+tile, and the next kernel sums the partial results. It is used only for up to 16 rows; prefill has
+enough rows already.
+
+### Smaller kernel choices
+
+- **Fused epilogues**: SwiGLU runs inside the gate/up GEMM, and a residual update and the following norm
+  are one kernel (`hc_update`).
+- **16-row queries in decode attention**: each group of query heads is zero-padded to 16 rows, because
+  the tensor cores run far below their rate on fewer (1.7x end to end when measured).
+- **Flash-decoding**: decode attention splits the keys over enough blocks to fill the GPU, then merges
+  the partial softmax results.
+- **Padding to 16**: batch-dependent sizes are padded to a multiple of 16, so a few compiled kernel
+  variants serve every batch.
+
+## 4. Prefill
+
+### Chunk size
+
+A prefill step processes up to 4,096 tokens (`--max-num-batched-tokens`). Larger chunks put more tokens
+on each expert, so an uncached expert crosses PCIe fewer times per prompt. The costs are about 240 fewer
+expert slots (more workspace) and longer pauses for requests that are decoding.
+
+### Which experts to copy in
+
+A chunk uses nearly every expert of every layer. Copying them all in made the LRU thrash: about 11 GB of
+copies per chunk, which also evicted the experts decode needed. Now `ensure` copies in only uncached
+experts with at least 4 row tiles (`COPY_MIN_TILES`); the GEMMs read the others from host memory.
+
+| 8192-token prompt | Time to first token | Decode right after |
+|---|---|---|
+| Copy all | 8.5-9.1 s | 83 tok/s |
+| At least 4 tiles | 5.3-5.5 s | 108-111 tok/s |
+
+### Gated DeltaNet in chunks
+
+Code: `delta_rule_chunked` in `kernels/gdn.py`.
+
+The recurrence is sequential by definition. Prefill rewrites it over 64-token chunks in three passes:
+everything that does not depend on the state (parallel), the state chain (serial, but only a few matrix
+products per chunk), and the outputs (parallel). The 64x64 triangular inverse in the first pass is built
+from 16x16 blocks, which leaves 15 dependent steps instead of 63.
+
+## 5. Attention and long contexts
+
+Code: `kernels/indexer.py`, `kernels/attention.py`.
+
+Past 2,051 tokens the model's own indexer lets a query attend to only 512 groups of 4 keys, plus its
+incomplete group.
+
+- **Decode gathers only the selected keys** (`attention_decode_sparse`). The selection is spread over
+  nearly all KV blocks, so skipping unselected blocks saved nothing; reading a list of keys did. One
+  token at 30K context: 0.17 -> 0.04 ms per layer.
+- **Prefill masks**, and skips slices of 32 keys that no query of the tile selected.
+- **Prefill scores are GEMMs** over 32 queries x 64 groups instead of per-token kernels. A 2048-token
+  chunk at 30K context: 36 -> 7.8 ms per layer, selection included.
+- **No sort**: the 512th best score is found by bisection on the scores' bits.
+- **Short contexts skip the selection**; only the indexer keys are stored.
+
+The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, cached
+prefixes are evicted first, then the youngest request is preempted and prefilled again later.
+
+## 6. Host lookups
+
+Code: `RowReader`, `read_ahead`, `_ngram_lookup` in `model/qwen4.py`.
+
+Every token needs 16 rows of 256 bytes from the 41 GB n-gram table, at effectively random positions.
+
+- **Reading without page faults.** Through a memory map each row was a page fault that also read 128 KB
+  ahead, about 0.3 ms per row. `RowReader` turns readahead off, asks the kernel for all rows at once
+  (`POSIX_FADV_WILLNEED`, which does not wait for the data), then reads them on one thread. Rows that
+  occur several times in a step are read once.
+
+  | Rows | 32 threads: disk / page cache | Now: disk / page cache |
+  |---|---|---|
+  | 16 (one token) | 1.6 / 0.8 ms | 0.5 / 0.1 ms |
+  | 32,768 | 642 / 473 ms | 480 / 42 ms |
+
+- **Prefill reads the next chunk ahead** on a background thread while the GPU works on the current one.
+- **Decode reads ahead during MTP.** The rows of the last token and of the first draft are read right
+  after an MTP pass is launched, when the engine would only wait for the GPU.
+- **Read-ahead cannot change results.** Rows are matched by token content, so a reused slot or a
+  different next step falls back to a normal read.
+
+One request with MTP, rows on disk: 112 -> 119 tok/s; in the page cache: 117 -> 121 tok/s.
+
+## 7. Scheduling and prefix caching
+
+Code: `engine/engine.py`, `engine/prefix_cache.py`.
+
+### Continuous batching
+
+Decodes and prefill chunks of any requests share a step, and new requests join between steps.
+`--decode-prefill-tokens` limits how much prefill a step may contain while others decode.
+
+### Prefix caching
+
+KV blocks can be shared between requests, but a DeltaNet layer's state summarizes the whole prefix and
+cannot be cut into blocks. A cache entry is therefore a set of shared KV blocks **plus** a snapshot of
+all recurrent states at that position. The prefill step writes the snapshot in the middle of its chunk,
+so no extra step is needed. Each request leaves one at the last whole block of its prompt, which the
+next turn of the conversation reuses.
+
+### Shared system prompts
+
+That entry often ends inside the user's message, so another conversation with the same system prompt
+could not use it. Prefill now also stops at the first user turn and takes a snapshot there, covering the
+system prompt and tools.
+
+- System prompts under 256 tokens (`MIN_SHARED_TOKENS`) are skipped.
+- Requests that arrive while another one is computing the same system prompt wait for its entry.
+  Unrelated requests are not held back.
+- Every use marks the entry as recent, so a long conversation does not evict it.
+
+| Time to first token, 190-300 token questions | Without | First request | Later requests |
+|---|---|---|---|
+| 2,000-token system prompt | 1.45-1.49 s | 1.91 s | 0.47 s |
+| 6,000-token system prompt | 3.6-4.1 s | 3.77 s | 0.43 s |
+| 2,000 tokens, last of 8 simultaneous requests | 9.0 s | - | 2.65 s |
+
+The first request pays for one more prefill step. Requests that hit the cache produced the same greedy
+tokens as cold ones. Compared with the feature switched off, greedy output can differ, because chunk
+boundaries round the DeltaNet state (5 of 9 prompts did).
+
+## 8. Sampling
+
+Code: `kernels/sampling.py`.
+
+- **Two stages.** Blocks over (row, vocabulary chunk) reduce each row to statistics and its top 32
+  candidates per chunk; one block per row then picks the token among them. It falls back to the full row
+  only if the candidates may not contain every token to keep. The sampled tokens are the same as with
+  one block per row.
+- **No sort**: the top-k / top-p threshold is found by bisection, and the Gumbel-max trick draws the
+  token with a single argmax.
+
+With the 248K vocabulary and top-k 20, one row went from 1.73 to 0.04 ms.
+
+## Settings and trade-offs
+
+The defaults favor quality and one to a few requests.
+
+| Setting | Use it when | Cost |
+|---|---|---|
+| `SERVE_QWEN4_DENSE_INT4=gdn,attn,shared,head` | throughput with many requests matters most | quality, see below |
+| `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
+| `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
+| `--max-model-len 8192` | long contexts are not needed; the KV memory becomes expert cache | shorter context |
+| `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
+| `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
+| `--kv-cache-dtype fp8` | more KV or expert memory is needed | quality not validated for this model |
+
+`--weight-dtype w8a8` is the default, but the Qwen4 kernels have no int8 activations yet: it runs as
+`int8`.
+
+### Dense weights in int4
+
+Quality against bf16 dense weights (int4 experts throughout), over 4,096 positions of English, math,
+Korean and code text:
+
+| int4 groups | KL divergence | Same top token | Loss (NLL) |
+|---|---|---|---|
+| none (default) | 0.023 | 94.7% | 1.411 |
+| `head` | 0.045 | 90.4% | 1.417 |
+| `gdn,attn,shared,head` | 0.183 | 82.8% | 1.489 |
+| `hc` | 1.266 | 65.4% | 2.480 |
+
+- `gdn,attn,shared,head` raised 16-request throughput from 267 to 350 tok/s (before the admission
+  filter). Perplexity is about 8% worse than with int8. GSM8K (128 questions) and ARC-Challenge (400)
+  showed no drop, but samples this small cannot rule out one of a few points.
+- **Never include `hc`** (the hyper-connections): perplexity nearly triples.
+
+## Tried and dropped
+
+| Idea | Result |
+|---|---|
+| LFU or frequency-aware replacement instead of LRU | nearly the same misses in simulation on recorded routing |
+| Copying prefill misses in asynchronously after the step | slower: the same experts crossed PCIe again |
+| Fusing the hyper-connection act, up GEMM and mix into one kernel | the kernel got faster, the whole step 0.3 ms slower |
+| Broadcasting the token row in the expert GEMM instead of gathering rows | 1.8 -> 2.1 ms |
+| Reading decode n-gram rows on background threads | decode about 5% slower, probably from competing for the GIL |
+| MTP with 2 or more requests | slower than plain decoding (8 requests: 157 vs 202 tok/s) |
+| A separate int4 LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
+
+The MTP measurements predate the admission filter and have not been repeated since.
+
+## Where time goes now
+
+Candidates for further work, from profiles taken along the way:
+
+- **One request**: almost all of a step is GPU time. Fewer bytes per token (lower-bit dense weights) or
+  better drafts would help most. MTP passes are still launched kernel by kernel; capturing them as
+  graphs could save up to about 1 ms of a 20 ms step.
+- **Many requests**: expert misses over PCIe. More cache slots help directly, for example by trimming
+  the workspace reserve or storing expert scales in bf16 (about 3% more slots).
+- **Prefill**: the expert GEMMs take about half of a chunk, much of it PCIe transfer. At 28K tokens of
+  context, attention and key selection add about a fifth.

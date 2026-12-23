@@ -8,7 +8,8 @@ Where the weights live (113.6 GB of bf16 does not fit a 16 GB GPU):
   * Pinned host memory: all 10240 routed experts as int4 (17.1 GB; quantized once into a cache on
     disk, see build_expert_cache). The expert GEMMs read an uncached expert straight from there;
     decode copies the experts a step missed into GPU slots after it, and prefill copies the ones it
-    reads many times before its GEMMs (so each prefill MoE layer syncs once for the routing).
+    reads many times before its GEMMs (so each prefill MoE layer syncs once for the routing), a long
+    chunk also the next layer's, one layer ahead.
   * Host memmap of the checkpoint: the token embedding (one row per token) and the 41 GB hashed
     n-gram table of the PLE layer (16 rows of 128 per token), both looked up on the host.
 
@@ -187,7 +188,8 @@ class ExpertStore:
     stream. A slot is taken from the table before its copy starts (after the kernels that may still
     read it), and the new expert is entered only once its copy is done. ensure() is the synchronous
     path (prefill): it copies in, on the compute stream before the GEMMs, the layer's missing experts
-    that have many row tiles; the GEMMs read the rest from host memory."""
+    that have many row tiles; the GEMMs read the rest from host memory. A long prefill chunk also copies
+    each layer's missing experts in one layer ahead (begin_prefill, prefetch)."""
 
     MAX_ADMIT = 128   # experts copied in per step at most (a burst would hold the copy engine)
     FILTER_TOKENS = 4 # a step of at least this many tokens (several requests) copies in only the experts
@@ -197,6 +199,7 @@ class ExpertStore:
         """mtp: the MTP layer's experts too, as layer num_hidden_layers (they share the GPU cache, so
         they leave it while MTP is not used)."""
         L = cfg.num_hidden_layers
+        self.main_layers = L
         self.L, self.E, self.K = L + mtp, cfg.num_experts, cfg.num_experts_per_tok
         self.shapes = expert_shapes(cfg)
         d = build_expert_cache(cfg, model_dir, st)
@@ -239,6 +242,8 @@ class ExpertStore:
             self.pool[k] = DT.empty((S * a, b), "u8" if k.endswith("_p") else "f32")
         self.slot_of = np.full((self.L, self.E), -1, np.int32)
         self.slot_dev = DT.empty((self.L, self.E), "i32")
+        self.ring, self.staged = [], {}       # prefetch slots: free ones, and layer -> (copy event, {expert: slot})
+        self.last_tiles = np.zeros((self.L, self.E), np.int32)   # row tiles in the layer's last prefill chunk
         self.lru: OrderedDict[tuple[int, int], int] = OrderedDict()
         self.step, self.last_miss = 0, {}     # decode steps counted, and the last one that missed an expert
         self.free = list(range(S - 1, -1, -1))
@@ -317,21 +322,97 @@ class ExpertStore:
         An uncached expert with at least COPY_MIN_TILES tiles is copied into a slot on the compute stream
         first; the GEMMs read the others straight from host memory, once per row tile."""
         changed = self._apply_done(wait=bool(self.pending))
+        changed |= self._enter_staged(i)
+        staged = self.staged[i][1] if i in self.staged else {}
+        self.last_tiles[i] = 0
+        self.last_tiles[i, experts] = tiles
         need = {(i, int(e)): int(n) for e, n in zip(experts, tiles)}
         for key in need:
-            if self.slot_of[key] >= 0:
+            if key in self.lru:
                 self.lru.move_to_end(key)
                 self.hits += 1
-            else:
+            else:                             # a prefetched expert crossed PCIe too
                 self.misses += 1
         for key, n in need.items():
-            if self.slot_of[key] < 0 and n >= self.COPY_MIN_TILES:
+            if key[1] in staged and n >= self.COPY_MIN_TILES:   # stays cached: the ring gets another slot for it
+                self._enter(*key, staged.pop(key[1]))
+                self.ring.append(self._take_slot(keep=need))
+                changed = True
+            elif self.slot_of[key] < 0 and n >= self.COPY_MIN_TILES:
                 s = self._take_slot(keep=need)
                 self._copy(*key, s, dev.stream())
                 self._enter(*key, s)
                 changed = True
         if changed:
             self._upload()
+
+    # ---- prefetch (prefill)
+    # A long chunk uses nearly every expert of every layer, so the next layer's misses are known before
+    # its routing: its uncached experts. They are copied in on the copy stream while this layer's GEMMs
+    # run, into a ring of slots borrowed from the LRU's cold end for the step. Layer i's staged experts
+    # live until layer i + 1's routing has been read (a sync, so no kernel reads them any more).
+    # RTX 5060 Ti, time to first token without -> with: 1024 tokens 0.71 -> 0.85 s (too many staged experts
+    # go unused), 2048: 1.05 -> 0.90, 4096: 1.74 -> 1.46, 8188: 3.67 -> 3.02. Same logits, bit for bit.
+    PREFETCH_MIN_TOKENS = 2048
+    PREFETCH_SLOTS = 128    # experts staged per layer at most; the ring holds two layers
+
+    def begin_prefill(self, n_tokens: int):
+        """Before a step that runs ensure() for every main layer: borrow the ring, prefetch layer 0."""
+        per = min(self.PREFETCH_SLOTS, self.num_slots // 8)
+        if n_tokens < self.PREFETCH_MIN_TOKENS or per == 0:
+            return
+        self._apply_done(wait=bool(self.pending))
+        self.ring = [self._take_slot() for _ in range(2 * per)]
+        self._upload()                                 # the victims leave the table ...
+        self.copy_stream.wait(dev.stream().record())   # ... after every kernel that may still read them
+        self.prefetch(0)
+
+    def prefetch(self, i: int):
+        """Start copying main layer i's uncached experts into the ring (those with the most tiles in the
+        layer's last chunk first). Its table row changes only in ensure(i)."""
+        if not self.ring or i >= self.main_layers:
+            return
+        want = np.nonzero(self.slot_of[i] < 0)[0]
+        want = want[np.argsort(-self.last_tiles[i, want], kind="stable")][: self.PREFETCH_SLOTS]
+        slots = {}
+        for e in want.tolist():
+            if not self.ring:
+                break
+            slots[e] = self.ring.pop()
+            self._copy(i, e, slots[e], self.copy_stream)
+        if slots:
+            self.staged[i] = (self.copy_stream.record(), slots)
+
+    def _enter_staged(self, i: int) -> bool:
+        """Layer i's routing has been read: earlier layers' staged slots return to the ring, and layer
+        i's enter the table (the compute stream waits for their copies). Returns whether it changed."""
+        changed = False
+        for l in [l for l in self.staged if l < i]:
+            for e, s in self.staged.pop(l)[1].items():
+                self.slot_of[l, e] = -1
+                self.ring.append(s)
+                changed = True
+        if i in self.staged:
+            ev, slots = self.staged[i]
+            dev.stream().wait(ev)
+            for e, s in slots.items():
+                self.slot_of[i, e] = s
+            changed = True
+        return changed
+
+    def end_prefill(self):
+        """After the step (also a failed one): the ring's slots go back to the cache, the experts still
+        staged as its first victims."""
+        if not self.ring and not self.staged:
+            return
+        for i, (ev, slots) in self.staged.items():
+            ev.sync()
+            for e, s in slots.items():
+                self._enter(i, e, s)
+                self.lru.move_to_end((i, e), last=False)
+        self.free += self.ring
+        self.ring, self.staged = [], {}
+        self._upload()
 
     # ---- asynchronous path (decode)
     def finish_step(self, n_tokens: int):
@@ -961,6 +1042,8 @@ class Qwen4Model:
         Q.moe_gate_up(xr, exp, nt, slot, pool_gu, host_gu, h1, BM)
         eo = DT.empty((A, H), "bf16")
         Q.moe_down(h1, exp, nt, slot, pool_dn, host_dn, eo, BM)
+        if not decode:
+            st.prefetch(i + 1)    # after the launches: the copies' host time runs beside these GEMMs
         out = DT.empty((T, H), "bf16")
         Q.moe_combine(eo, pos, wt, ys, logits, out, nT, E)
         return out
@@ -1016,8 +1099,17 @@ class Qwen4Model:
 
     def step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool = False, snapshots=None) -> StepResult:
         """collect: keep each layer's residual streams ([num_tokens, 4H] f32) and expert choices."""
-        c, T, nT = self.cfg, batch.padded_tokens, batch.num_tokens
+        nT = batch.num_tokens
         self.experts.maintain()
+        if not self._decode_moe(batch):
+            self.experts.begin_prefill(nT)
+        try:
+            return self._step(batch, cache, collect, snapshots)
+        finally:
+            self.experts.end_prefill()
+
+    def _step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool, snapshots) -> StepResult:
+        c, T, nT = self.cfg, batch.padded_tokens, batch.num_tokens
         emb, ngram = self._host_inputs(batch, cache)
         if self.use_graphs and not collect and self._graphable(batch):
             return self._graph_step(batch, cache, emb, ngram)

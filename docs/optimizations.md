@@ -53,6 +53,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [Draft head over 64K tokens](#draft-head) | 1 request | about +5% to +12% for Korean, English, code and math |
 | [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
 | [Copy in only experts read many times](#which-experts-to-copy-in) | prefill | 8K prompt: 8.5-9.1 -> 5.3-5.5 s |
+| [Next layer's experts copied in ahead](#next-layers-experts-ahead) | prefill from 2048 tokens | 8K prompt: 3.7 -> 3.0 s |
 | [4096-token chunks](#chunk-size) | prefill | 8K prompt: 6.1 -> 5.0 s |
 | [N-gram rows read ahead](#6-host-lookups) | prefill, 1 request | 8K prompt: 5.0 -> 4.3 s; decode +3% to +6% |
 | [Attention over selected keys only](#5-attention-and-long-contexts) | long contexts | 0.17 -> 0.04 ms per layer at 30K tokens |
@@ -217,6 +218,28 @@ experts with at least 4 row tiles (`COPY_MIN_TILES`); the GEMMs read the others 
 | Copy all | 8.5-9.1 s | 83 tok/s |
 | At least 4 tiles | 5.3-5.5 s | 108-111 tok/s |
 
+### Next layer's experts ahead
+
+Code: `begin_prefill`, `prefetch`, `end_prefill` of `ExpertStore`.
+
+A long chunk uses nearly every expert, so a layer's misses are known before its routing: the experts that
+are not cached. While layer i's expert GEMMs run, layer i + 1's uncached experts are copied in on the copy
+stream, up to 128 of them, so much of the PCIe transfer hides behind computation.
+
+- **No memory is set aside.** The copies go into 256 slots borrowed from the cold end of the LRU for the
+  step, two layers' worth. An expert with at least 4 row tiles keeps its slot, as above, without a second copy.
+- **The output is the same**, bit for bit: only where the GEMMs read the weights changes.
+- **Only from 2048 tokens** (`PREFETCH_MIN_TOKENS`): a shorter chunk leaves too many of the copies unused.
+
+| Prompt | Time to first token without | With |
+|---|---|---|
+| 1,024 tokens | 0.71 s | 0.85 s (so it is off) |
+| 2,048 tokens | 1.05 s | 0.90 s |
+| 4,096 tokens | 1.74 s | 1.46 s |
+| 8,188 tokens | 3.67 s | 3.02 s |
+
+Medians of 3 to 6 runs; code and documentation text, no prefix cache.
+
 ### Gated DeltaNet in chunks
 
 Code: `delta_rule_chunked` in `kernels/gdn.py`.
@@ -378,5 +401,6 @@ Candidates for further work, from profiles taken along the way:
   graphs could save up to about 1 ms of a 20 ms step.
 - **Many requests**: expert misses over PCIe. More cache slots help directly, for example by trimming
   the workspace reserve or storing expert scales in bf16 (about 3% more slots).
-- **Prefill**: the expert GEMMs take about half of a chunk, much of it PCIe transfer. At 28K tokens of
-  context, attention and key selection add about a fifth.
+- **Prefill**: the expert GEMMs take about half of a chunk. From 2048 tokens much of their PCIe transfer
+  runs beside other work (section 4); shorter prompts still wait for all of it. At 28K tokens of context,
+  attention and key selection add about a fifth.

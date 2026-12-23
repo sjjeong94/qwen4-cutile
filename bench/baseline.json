@@ -1,0 +1,24 @@
+{
+ "commit": "db7ef17",
+ "gpu": "NVIDIA GeForce RTX 5060 Ti",
+ "values": {
+  "decode": 97.94383898641965,
+  "sampled": 93.76488763823973,
+  "ttft_128": 0.29678922350012726,
+  "ttft_512": 0.4149304239999765,
+  "ttft_1024": 0.5188982274994487,
+  "ttft_2048": 0.7844276790001459,
+  "ttft_8188": 2.965171565499986,
+  "requests_8": 138.6841852672856
+ },
+ "tokens": {
+  "decode": "2af0ad1eff15bd71",
+  "sampled": "c7b4e3ff0fb6d721",
+  "ttft_128": "5182154605cb8bd4",
+  "ttft_512": "538e5387ac5197cd",
+  "ttft_1024": "8e2fc99cb590c4fe",
+  "ttft_2048": "3b4f19733cbd71f2",
+  "ttft_8188": "b039bc6fb4560bb6",
+  "requests_8": "a75cf5570cd471f6"
+ }
+}

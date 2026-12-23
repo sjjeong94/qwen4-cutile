@@ -39,9 +39,23 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_expert_admission tests.test_expert_prefetch tests.test_draft_head tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling
+uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_expert_admission tests.test_expert_prefetch tests.test_draft_head tests.test_bench tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
 ```
+
+## Benchmarks
+
+One model load each, so stop the server first.
+
+```bash
+systemd-run --user --scope -p MemoryMax=26G uv run python bench/run.py --check         # ~1.5 min
+systemd-run --user --scope -p MemoryMax=26G uv run python bench/profile_decode.py      # time per kernel
+```
+
+`bench/run.py` measures time to first token and decode speed on fixed prompts and compares them, and the
+output tokens, with `bench/baseline.json`. `--check` fails if a speed is more than 10% lower or tokens changed.
+Runs of the same code have differed by up to 8%, so repeat a run that fails narrowly. After a change that is
+meant to be faster, update the baseline with `--save-baseline`.
 
 ## License
 

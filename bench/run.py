@@ -39,7 +39,7 @@ TEXT_COMMIT = "4e85ec2"
 TEXTS = [["src/qwen4_cutile/engine/engine.py", "src/qwen4_cutile/server/openai_api.py"],
          ["docs/optimizations.md", "README.md"],
          ["src/qwen4_cutile/kernels/gdn.py", "src/qwen4_cutile/kernels/attention.py"]]
-LENGTHS = [(128, 6), (512, 6), (1024, 6), (2048, 3), (8188, 2)]     # (tokens, prompts)
+LENGTHS = [(128, 6), (512, 6), (1024, 6), (2048, 3), (8188, 3)]     # (tokens, prompts)
 QUESTIONS = [
     "Explain how a GPU executes a matrix multiplication, in detail.", "한국의 경제 발전 과정을 자세히 설명해줘.",
     "Write a red-black tree in Rust with insert and delete.", "Write a short story about a lighthouse keeper.",
@@ -60,6 +60,7 @@ class Bench:
         from qwen4_cutile.model.registry import tokenizer_dir
         self.engine = Engine(EngineConfig(model_dir, prefix_cache_slots=0))
         self.engine.start()
+        self.samples = {}                        # the single times behind each median
         self.template = ChatTemplate.from_file(tokenizer_dir(model_dir))
 
     def encode(self, text):
@@ -106,8 +107,10 @@ class Bench:
 
     # ---- measurements: (value, output tokens)
     def warm_up(self, texts):
-        for n in (128, 512, 1024, 2048):         # compiles the kernels of each size
-            self.run([texts[0][:n]], 2)
+        # Compiles the kernels of each size. New code compiles them at first use (2 s at 8K tokens), later
+        # runs load them from cuTile's disk cache.
+        for n, _ in LENGTHS:
+            self.run([max(texts, key=len)[:n]], 2)
         for q in ("Count from 1 to 50.", "Tell me a joke.", "Name ten animals."):    # captures the graphs
             self.run([self.chat(q)], 60)
 
@@ -122,6 +125,7 @@ class Bench:
             out, first, _ = self.run([ids], 1)
             times.append(first)
             tokens += out
+        self.samples[f"ttft_{n}"] = [round(t, 4) for t in times]
         return float(np.median(times)), tokens
 
     def decode(self, questions, max_tokens, **sampling):
@@ -161,7 +165,7 @@ def measure(model_dir) -> dict:
         add("requests_8", b.requests_8())
     finally:
         b.engine.shutdown()
-    return {"values": values, "tokens": tokens}
+    return {"values": values, "tokens": tokens, "samples": b.samples}
 
 
 def compare(base: dict, new: dict, tolerance: float) -> tuple[list[str], list[str]]:

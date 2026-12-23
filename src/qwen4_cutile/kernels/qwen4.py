@@ -17,7 +17,7 @@ Layouts
 
 import cuda.tile as ct
 
-from qwen4_cutile.kernels.gemm import G4, GROUP, Q4Weight, QWeight, _w8_tile
+from qwen4_cutile.kernels.gemm import G4, GROUP, Q4Weight, QWeight, _w8_tile, matmul
 from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.tensor import DeviceTensor
 
@@ -32,26 +32,27 @@ NONE, INIT, INJECT, ADD = 0, 1, 2, 3
 def _hc_update(X, Y, INJ, Z1, Z2, W, HN, eps: float, H: ct.Constant[int], NS: ct.Constant[int],
                MODE: ct.Constant[int], NORM: ct.Constant[bool]):
     """INIT: x = y in every stream. INJECT: x[s] += y * inj[s]. ADD: x += z1 + z2 (full width).
-    NORM: then hn = grouped rmsnorm(x) * (1 + w)."""
+    NORM: then hn = grouped rmsnorm(x) * (1 + w). A block has NS of the streams."""
     t = ct.bid(0)
+    b = ct.bid(1)
     if MODE == INIT:
         x = ct.broadcast_to(ct.load(Y, (t, 0), shape=(1, H)).astype(ct.float32), (NS, H))
     else:
-        x = ct.load(X, (t, 0), shape=(1, NS * H)).reshape((NS, H))
+        x = ct.load(X, (t, b), shape=(1, NS * H)).reshape((NS, H))
         if MODE == INJECT:
             y = ct.load(Y, (t, 0), shape=(1, H)).astype(ct.float32)
-            inj = ct.load(INJ, (t, 0), shape=(1, NS)).reshape((NS, 1))
+            inj = ct.load(INJ, (t, b), shape=(1, NS)).reshape((NS, 1))
             x = x + y * inj
         if MODE == ADD:
-            z1 = ct.load(Z1, (t, 0), shape=(1, NS * H)).reshape((NS, H))
-            z2 = ct.load(Z2, (t, 0), shape=(1, NS * H)).reshape((NS, H)).astype(ct.float32)
+            z1 = ct.load(Z1, (t, b), shape=(1, NS * H)).reshape((NS, H))
+            z2 = ct.load(Z2, (t, b), shape=(1, NS * H)).reshape((NS, H)).astype(ct.float32)
             x = x + z1 + z2
     if MODE != NONE:
-        ct.store(X, (t, 0), tile=x.reshape((1, NS * H)))
+        ct.store(X, (t, b), tile=x.reshape((1, NS * H)))
     if NORM:
-        w = ct.load(W, (0,), shape=(NS * H,)).astype(ct.float32).reshape((NS, H))
+        w = ct.load(W, (b,), shape=(NS * H,)).astype(ct.float32).reshape((NS, H))
         inv = ct.rsqrt(ct.sum(x * x, axis=1, keepdims=True) / H + eps)
-        ct.store(HN, (t, 0), tile=(x * inv * (1.0 + w)).reshape((1, NS * H)).astype(HN.dtype))
+        ct.store(HN, (t, b), tile=(x * inv * (1.0 + w)).reshape((1, NS * H)).astype(HN.dtype))
 
 
 def hc_update(x: DeviceTensor, w: DeviceTensor | None, hn: DeviceTensor | None, eps: float, n_tokens: int,
@@ -60,9 +61,10 @@ def hc_update(x: DeviceTensor, w: DeviceTensor | None, hn: DeviceTensor | None, 
     """Update the residual x [T, NS * H] (see _hc_update) and, if w is given, write hn."""
     H = x.shape[1] // NS
     d = x
-    launch(_hc_update, n_tokens, x, y if y is not None else d, inj if inj is not None else d,
+    S = 1 if n_tokens <= 16 else NS     # streams per block: few tokens give too few blocks (8.2 -> 6.9 us)
+    launch(_hc_update, (n_tokens, NS // S), x, y if y is not None else d, inj if inj is not None else d,
            z1 if z1 is not None else d, z2 if z2 is not None else d, w if w is not None else d,
-           hn if hn is not None else d, eps, H, NS, mode, w is not None)
+           hn if hn is not None else d, eps, H, S, mode, w is not None)
 
 
 @ct.kernel
@@ -148,17 +150,48 @@ def matmul_w8_splitk(x: DeviceTensor, w: QWeight, ks: int = SPLITK, BN: int = 32
 
 
 @ct.kernel
-def _hc_mix(U, HN, Out, H: ct.Constant[int], NS: ct.Constant[int]):
-    """out = mean over streams of sigmoid(u) * hn."""
+def _hc_mix(U, HN, Out, H: ct.Constant[int], NS: ct.Constant[int], B: ct.Constant[int]):
+    """out = mean over streams of sigmoid(u) * hn, B columns per block."""
     t = ct.bid(0)
-    u = ct.load(U, (t, 0), shape=(1, NS * H)).reshape((NS, H)).astype(ct.float32)
-    hn = ct.load(HN, (t, 0), shape=(1, NS * H)).reshape((NS, H)).astype(ct.float32)
-    y = ct.sum(hn / (1.0 + ct.exp(-u)), axis=0, keepdims=True) * (1.0 / NS)
-    ct.store(Out, (t, 0), tile=y.astype(Out.dtype))
+    b = ct.bid(1)
+    y = ct.zeros((1, B), ct.float32)
+    for s in range(NS):
+        u = ct.load(U, (t, s * (H // B) + b), shape=(1, B)).astype(ct.float32)
+        hn = ct.load(HN, (t, s * (H // B) + b), shape=(1, B)).astype(ct.float32)
+        y = y + hn / (1.0 + ct.exp(-u))
+    ct.store(Out, (t, b), tile=(y * (1.0 / NS)).astype(Out.dtype))
 
 
 def hc_mix(u: DeviceTensor, hn: DeviceTensor, out: DeviceTensor, n_tokens: int, NS: int = 4):
-    launch(_hc_mix, n_tokens, u, hn, out, out.shape[1], NS)
+    H, B = out.shape[1], 512
+    launch(_hc_mix, (n_tokens, H // B), u, hn, out, H, NS, B)
+
+
+@ct.kernel(occupancy=2)
+def _matmul_w8_hc_mix(M, W, ST, HN, Out, H: ct.Constant[int], NS: ct.Constant[int], BM: ct.Constant[int],
+                      BN: ct.Constant[int]):
+    """out = mean over streams of sigmoid(M @ dequantize(W)^T) * hn: a block has BN columns of all streams."""
+    b = ct.bid(0)
+    bm = ct.bid(1)
+    nk = ct.num_tiles(M, 1, shape=(BM, GROUP))
+    y = ct.zeros((BM, BN), ct.float32)
+    for s in range(NS):
+        n = s * (H // BN) + b
+        u = ct.zeros((BM, BN), ct.float32)
+        for k in range(nk):
+            u = ct.mma(ct.load(M, (bm, k), shape=(BM, GROUP), padding_mode=ZERO), _w8_tile(W, ST, k, n, 1, BN), u)
+        y = y + ct.load(HN, (bm, n), shape=(BM, BN), padding_mode=ZERO).astype(ct.float32) / (1.0 + ct.exp(-u))
+    ct.store(Out, (bm, b), tile=(y * (1.0 / NS)).astype(Out.dtype))
+
+
+def matmul_hc_mix(m: DeviceTensor, w, hn: DeviceTensor, out: DeviceTensor, n_tokens: int, NS: int = 4):
+    """hc_mix of the up projection u = m @ w^T. With up to 16 rows and an int8 weight both are one kernel with
+    the same result: 11.8 us vs 11.5 + 6.9."""
+    T, H = out.shape
+    if T <= 16 and isinstance(w, QWeight) and not w.a8:
+        launch(_matmul_w8_hc_mix, H // 32, m, w.q, w.scale, hn, out, H, NS, 16, 32)
+    else:
+        hc_mix(matmul(m, w, DeviceTensor.empty((T, NS * H), "f32")), hn, out, n_tokens, NS)
 
 
 @ct.kernel

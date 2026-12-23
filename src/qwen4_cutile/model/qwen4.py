@@ -960,8 +960,7 @@ class Qwen4Model:
             d = matmul(hn, hcw["dc"], DT.empty((T, hcw["dc"].shape[0]), "f32")).view(1, T, -1)
         m = DT.empty((T, c.hc_lowrank), "bf16")
         Q.hc_act(d, m, inj, nT, c.hc_count)
-        u = matmul(m, hcw["up"], DT.empty((T, c.hc_count * c.hidden_size), "f32"))
-        Q.hc_mix(u, hn, out, nT, c.hc_count)
+        Q.matmul_hc_mix(m, hcw["up"], hn, out, nT, c.hc_count)
         return out
 
     def _decode_plan(self, batch: ForwardBatch, max_blocks: int | None = None):

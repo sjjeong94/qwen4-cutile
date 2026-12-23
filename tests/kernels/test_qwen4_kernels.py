@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from qwen4_cutile.kernels import qwen4 as Q
-from qwen4_cutile.kernels.gemm import G4, Q4Weight
+from qwen4_cutile.kernels.gemm import G4, Q4Weight, QWeight, matmul
 from qwen4_cutile.model import qwen4_reference as R
 from qwen4_cutile.runtime.safetensors_io import bf16_to_f32, f32_to_bf16
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
@@ -33,7 +33,11 @@ class Qwen4KernelTest(unittest.TestCase):
         self.assertLess(err, tol, f"rel max err {err:.3e}")
 
     def test_hc_update(self):
-        T = 5
+        for T in (5, 20):           # a block per stream, a block per token
+            with self.subTest(T=T):
+                self.check_hc_update(T)
+
+    def check_hc_update(self, T):
         w = randn(NS * H, scale=0.1)
         y = randn(T, H)
         x = DT.empty((T, NS * H), "f32")
@@ -69,6 +73,19 @@ class Qwen4KernelTest(unittest.TestCase):
         out = DT.empty((T, H), "bf16")
         Q.hc_mix(up(u, "f32"), up(hn), out, T)
         self.assertClose(out.numpy(), (R.sigmoid(u) * hn).reshape(T, NS, H).mean(1))
+
+    def test_matmul_hc_mix(self):
+        """The up projection fused with the mix gives the bits of the two kernels."""
+        w = QWeight.quantize(up(randn(NS * H, 256, scale=0.1)))
+        for T in (1, 5, 16, 20):
+            P = -(-T // 16) * 16
+            m, hn = up(randn(P, 256)), up(randn(P, NS * H))
+            out, ref = DT.empty((P, H), "bf16"), DT.empty((P, H), "bf16")
+            Q.matmul_hc_mix(m, w, hn, out, T)
+            Q.hc_mix(matmul(m, w, DT.empty((P, NS * H), "f32")), hn, ref, T)
+            np.testing.assert_array_equal(out.numpy(raw=True)[:T], ref.numpy(raw=True)[:T])
+            u = m.numpy()[:T] @ w.dequantize_host().T
+            self.assertClose(out.numpy()[:T], (R.sigmoid(u) * hn.numpy()[:T]).reshape(T, NS, H).mean(1), 2e-2)
 
     def test_ple_gate(self):
         T = 4

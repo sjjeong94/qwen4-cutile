@@ -54,6 +54,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [MTP speculative decoding](#speculative-decoding-with-mtp) | 1 request | 73 -> 115 tok/s |
 | [Draft head over 64K tokens](#draft-head) | 1 request | about +5% to +12% for Korean, English, code and math |
 | [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
+| [More blocks for the hyper-connection kernels](#hyper-connection-kernels) | decode | 16.1 -> 15.3 ms per one-token step |
 | [Copy each missing expert once, some a layer ahead](#missing-experts) | prefill | 1K prompt: 0.71 -> 0.54 s; 8K prompt: 3.7 -> 3.1 s |
 | [Keep only the experts a prompt uses often](#which-experts-stay-cached) | prefill, decode after it | 8K prompt: 8.5-9.1 -> 5.3-5.5 s; decode after 512 tokens: 84 -> 100 tok/s |
 | [4096-token chunks](#chunk-size) | prefill | 8K prompt: 6.1 -> 5.0 s |
@@ -222,6 +223,21 @@ The hyper-connection "down" projection has only 272 outputs but 8,192 inputs. A 
 blocks, too few to fill the GPU. `matmul_splitk` splits the input dimension over 16 blocks per output
 tile, and the next kernel sums the partial results. It is used only for up to 16 rows; prefill has
 enough rows already.
+
+### Hyper-connection kernels
+
+Every layer mixes 4 residual streams of 2,048 values twice, so these small kernels run 81 times per step.
+Mix and update gave each token one block for all 8,192 values, so a one-token step used one of the
+GPU's 36 SMs.
+
+- **Up projection and mix in one kernel** (`matmul_hc_mix`): a block has 32 columns of all 4 streams, 64 blocks in all.
+  11.8 us instead of 11.5 + 6.9. For up to 16 rows.
+- **Update** (`hc_update`): a block per stream for up to 16 tokens, 8.2 -> 6.9 us. With hundreds of tokens
+  a block per token is faster.
+- **Mix in prefill** (`hc_mix`): 512 columns per block, 411 -> 251 us for 2,048 tokens. That is too little of a
+  chunk to show in the time to first token.
+
+Results are bit-identical. Together: decode of one request 97.6 -> 101.1 tok/s with MTP (`bench/run.py`, two runs each).
 
 ### Smaller kernel choices
 
@@ -427,7 +443,7 @@ Korean and code text:
 |---|---|
 | LFU or frequency-aware replacement instead of LRU | nearly the same misses in simulation on recorded routing |
 | Copying prefill misses in asynchronously after the step | slower: the same experts crossed PCIe again |
-| Fusing the hyper-connection act, up GEMM and mix into one kernel | the kernel got faster, the whole step 0.3 ms slower |
+| Fusing the hyper-connection act, up GEMM and mix into one kernel | the kernel got faster, the whole step 0.3 ms slower; without the act it pays off ([above](#hyper-connection-kernels)) |
 | Broadcasting the token row in the expert GEMM instead of gathering rows | 1.8 -> 2.1 ms |
 | Reading decode n-gram rows on background threads | decode about 5% slower, probably from competing for the GIL |
 | MTP with 2 or more requests | slower than plain decoding (8 requests: 157 vs 202 tok/s) |

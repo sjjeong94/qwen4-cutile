@@ -292,9 +292,39 @@ class Engine:
                     mres = self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
                                                self.cache, pre.hidden, _padded(list(range(n)), np.int32), head)
                     self._greedy_p(mres.logits, 1, ids)
+        self._warmup_sizes(slot)
+        self.model.compile_variants(self.config.max_model_len, self.config.block_size)
         dev.sync()
         self.cache.reset_slot(slot)
         log.info("warmup %.1fs", time.perf_counter() - t)
+
+    # Kernels have variants for ranges of tokens per step. The longest also takes the sparse attention path
+    # (from about 2050 tokens on).
+    WARMUP_TOKENS = (30, 60, 100, 200, 300, 600, 2400)
+
+    def _warmup_sizes(self, slot: int):
+        """A prompt of each size as real requests run it: prefill (with a state snapshot), MTP pass, one-token and
+        verify steps. New code compiles its kernels here (once: cuTile keeps them on disk) instead of in the
+        first requests, which waited up to 8 s. Always from position 0: nothing reads KV that was not written."""
+        c, bs = self.config, self.config.block_size
+        free = list(self.pool.free)
+        most = min(c.max_model_len - 8, c.max_num_batched_tokens, (len(free) - 1) * bs)
+        for n in sorted({min(n, most) for n in self.WARMUP_TOKENS}):
+            self.cache.reset_slot(slot)
+            ids, blocks = [100 + i % 5000 for i in range(n + 8)], free[: n // bs + 1]
+            snap = (0, n // bs * bs) if self.prefix is not None and n >= bs else None
+            step = lambda toks, pos, **kw: self.model.step(ForwardBatch([SeqInput(toks, pos, slot, blocks, **kw)], bs),
+                                                           self.cache, snapshots=self.prefix.snapshots if snap else None)
+            res = step(ids[:n], 0, snapshot=snap)
+            if c.speculative:
+                for head in {id(h): h for h in (self._head_for([])[0], None)}.values():
+                    self.model.mtp_step(ForwardBatch([SeqInput(ids[1 : n + 1], 0, slot, blocks)], bs), self.cache,
+                                        res.hidden, _padded(list(range(n)), np.int32), head)
+            if (n + 4 - 1) // bs < len(blocks):
+                step(ids[n : n + 1], n)
+                if c.speculative:
+                    res = step(ids[n + 1 : n + 3], n + 1, decode=True, logit_rows=2)
+                    self.model.rollback(self.cache, res, [(slot, 0)])
 
     def _max_backups(self) -> int:
         """GDN backup rows a verify step can need (one per draft); reserved in the memory plan."""

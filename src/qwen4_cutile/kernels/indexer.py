@@ -217,3 +217,13 @@ def select(qi, group_keys, block_tables, tok, n_tokens, budget, Di, G=4, prefill
                Di ** -0.5, nblk, Hi, Di, GB, 16, BPB, G)
     launch(_indexer_select, n_tokens, sc, tok, mask, lst, cnt, budget, NG // BC, BC, G)
     return mask, lst, cnt
+
+
+def compile_select(max_blocks, budget, BS=64, G=4, BC=256):
+    """Compile _indexer_select for every context length up to max_blocks blocks. The number of chunks is a
+    constant of the kernel (as an argument it is 10-25% slower), so each 1024 tokens of context have their own."""
+    tok = DeviceTensor.zeros((16, 2), "i32")
+    for nblk in range(16, max_blocks + 1, 16):
+        NG = nblk * (BS // G)
+        launch(_indexer_select, 1, DeviceTensor.zeros((16, NG), "f32"), tok, DeviceTensor.empty((16, NG), "u8"),
+               DeviceTensor.empty((16, budget), "i32"), DeviceTensor.empty((16,), "i32"), budget, NG // BC, BC, G)

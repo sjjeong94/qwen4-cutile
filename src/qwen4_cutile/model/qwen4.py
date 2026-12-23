@@ -979,6 +979,13 @@ class Qwen4Model:
                       DT.empty((Bp, Hkv, Sp, G, D), "f32"))
         return splits, ws
 
+    def compile_variants(self, max_model_len: int, block_size: int):
+        """Kernels that depend on the context length and that the engine's warm-up steps do not reach."""
+        c = self.cfg
+        if max_model_len > c.indexer_budget:
+            indexer.compile_select(pad16(-(-max_model_len // block_size)), c.indexer_budget // c.indexer_group,
+                                   BS=block_size, G=c.indexer_group)
+
     @property
     def has_mtp(self) -> bool:
         return self.w.mtp is not None

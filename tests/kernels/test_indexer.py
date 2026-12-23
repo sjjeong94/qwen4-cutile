@@ -1,5 +1,6 @@
 """Qwen4 indexer kernels against the reference's rules (Qwen4Reference.select), on random data."""
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -89,6 +90,21 @@ class IndexerTest(unittest.TestCase):
                 self.assertEqual(got[:complete].sum(), min(budget, complete))
                 self.assertEqual(cnt[r], min(budget, complete))     # the list: the same groups, ascending
                 np.testing.assert_array_equal(lst[r, : cnt[r]], np.nonzero(got[:complete])[0])
+
+    def test_compile_select_covers_every_context_length(self):
+        """The warm-up launches _indexer_select with the arguments select() uses at each block table width."""
+        def variants(f):
+            with mock.patch.object(indexer, "launch") as launch:
+                f()
+            return {(*[(a.shape[1:], a.dtype) for a in c.args[2:7]], *c.args[7:]) for c in launch.call_args_list
+                    if c.args[0] is indexer._indexer_select}
+        warm = variants(lambda: indexer.compile_select(512, 512))
+        self.assertEqual(len(warm), 32)
+        qi, gk = DT.empty((16, 4, 128), "bf16"), DT.empty((512, 16, 128), "bf16")
+        for nblk in (16, 48, 512):
+            used = variants(lambda: indexer.select(qi, gk, DT.zeros((16, nblk), "i32"), DT.zeros((16, 2), "i32"), 1,
+                                                   512, 128))
+            self.assertLessEqual(used, warm)
 
     def test_sparse_attention(self):
         """Prefill and decode attention with a random group mask against numpy."""

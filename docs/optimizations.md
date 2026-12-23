@@ -276,6 +276,17 @@ Results are bit-identical. Together: decode of one request 97.6 -> 101.1 tok/s w
 - **Padding to 16**: batch-dependent sizes are padded to a multiple of 16, so a few compiled kernel
   variants serve every batch.
 
+### Compiling at start
+
+cuTile compiles a kernel for each set of constants at its first use and keeps it on disk. After an install or a
+kernel change, the first requests paid for that: 7 s for a 100-token prompt, 8 s for one of 3,000 tokens, up to 25 s
+over a mix of requests. The warm-up now runs a prompt of each size class and compiles the key selection
+for every context length (`_warmup_sizes`, `compile_variants`), and the same mix compiles nothing.
+
+- The first start takes longer: 93 s of warm-up instead of 44. Later starts: 5 s instead of 2.
+- The number of 1,024-token chunks stays a constant of `_indexer_select`. As an argument, one variant would do for
+  every length, but the kernel would be 10-25% slower.
+
 ## 4. Prefill
 
 ### Chunk size

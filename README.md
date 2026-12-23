@@ -14,7 +14,8 @@ uv run python scripts/download_model.py          # -> models/Qwen4-35B-A3B (113.
 uv run qwen4-cutile --model models/Qwen4-35B-A3B --port 8000
 ```
 
-The first start quantizes the experts into `~/.cache/serve/` (17.1 GB, ~3 min). Later starts take
+The first start quantizes the experts into `~/.cache/serve/` (17.1 GB, ~3 min) and
+compiles the kernels (~1.5 min). Later starts take
 ~15 s. The host needs ~18 GB of free RAM.
 
 ```bash

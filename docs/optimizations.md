@@ -447,6 +447,7 @@ Korean and code text:
 | Broadcasting the token row in the expert GEMM instead of gathering rows | 1.8 -> 2.1 ms |
 | Reading decode n-gram rows on background threads | decode about 5% slower, probably from competing for the GIL |
 | MTP with 2 or more requests | slower than plain decoding (8 requests: 157 vs 202 tok/s) |
+| MTP passes as CUDA graphs | same bits, but only 0.17 ms (0.9%) per step: launching from Python (1.1 ms per step) mostly overlaps the GPU's work |
 | An int4 copy of the whole LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
 
 The MTP measurements predate the admission filter and have not been repeated since.
@@ -456,8 +457,7 @@ The MTP measurements predate the admission filter and have not been repeated sin
 Candidates for further work, from profiles taken along the way:
 
 - **One request**: almost all of a step is GPU time. Fewer bytes per token (lower-bit dense weights) or
-  better drafts would help most. MTP passes are still launched kernel by kernel; capturing them as
-  graphs could save up to about 1 ms of a 20 ms step.
+  better drafts would help most.
 - **Many requests**: expert misses over PCIe. More cache slots help directly, for example by trimming
   the workspace reserve or storing expert scales in bf16 (about 3% more slots).
 - **Prefill**: the expert GEMMs take about half of a chunk. Short prompts still wait

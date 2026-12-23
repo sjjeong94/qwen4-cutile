@@ -7,7 +7,7 @@ Where the weights live (113.6 GB of bf16 does not fit a 16 GB GPU):
     the memory left after the KV cache reserve (ExpertStore).
   * Pinned host memory: all 10240 routed experts as int4 (17.1 GB; quantized once into a cache on
     disk, see build_expert_cache). The expert GEMMs read an uncached expert straight from there;
-    decode copies the experts a step missed into GPU slots after it, and prefill before their GEMMs
+    decode's GEMMs store what they read in spare GPU slots for later steps, and prefill copies them in first
     (so each prefill MoE layer syncs once for the routing), some already during the layer before.
   * Host memmap of the checkpoint: the token embedding (one row per token) and the 41 GB hashed
     n-gram table of the PLE layer (16 rows of 128 per token), both looked up on the host.
@@ -182,16 +182,18 @@ class ExpertStore:
 
     The expert GEMMs look each expert's slot up in a device table (slot_dev [L, E], -1: not cached)
     and read an uncached expert straight from host memory over PCIe. So a step can run without the
-    host knowing the routing (decode), and the cache is kept up to date between steps: maintain()
-    reads the previous step's routing, and copies the experts it missed into LRU slots on a copy
+    host knowing the routing (decode), and the cache is kept up to date between steps: the GEMMs store
+    the experts they read from host memory in spare slots (allocate), and maintain() reads the previous
+    step's routing, enters those, and copies the other experts it missed into LRU slots on a copy
     stream. A slot is taken from the table before its copy starts (after the kernels that may still
     read it), and the new expert is entered only once its copy is done. A prefill step sees each layer's
     routing before its expert GEMMs, and copies the missing experts in for them (begin_prefill,
     ensure, end_prefill)."""
 
     MAX_ADMIT = 128   # experts copied in per step at most (a burst would hold the copy engine)
-    FILTER_TOKENS = 4 # a step of at least this many tokens (several requests) copies in only the experts
+    FILTER_SEQS = 4   # a step of at least this many requests copies in only the experts
     ADMIT_WINDOW = 4  # that were also missed in one of this many steps before it (see _admit)
+    SPARE = 4         # empty slots per layer, which decode's expert GEMMs fill themselves (see allocate)
 
     def __init__(self, cfg: Qwen4Config, model_dir, st: SafetensorsDir | None = None, mtp: bool = False):
         """mtp: the MTP layer's experts too, as layer num_hidden_layers (they share the GPU cache, so
@@ -253,6 +255,16 @@ class ExpertStore:
                 s = self.free.pop()
                 self._copy(i, e, s, dev.stream())
                 self._enter(i, e, s)
+        # A decode step's GEMMs store the experts they read from host memory in the layer's spare slots
+        # (kernels/qwen4.py moe_fill_plan), so those cross PCIe once and not again for the cache; maintain()
+        # then enters them and empties other slots. Not the MTP layer: it runs several times per step, and
+        # only the last pass would be seen.
+        self.spare = np.full((self.L, self.SPARE), -1, np.int32)
+        self.spare_dev = DT.empty((self.L, self.SPARE), "i32")
+        self.spare[: self.main_layers] = [[self._take_slot() for _ in range(self.SPARE)]
+                                          for _ in range(self.main_layers)]
+        self.fill_dev = DT.zeros((self.L, self.SPARE), "i32")
+        self._fill_buf, self.fill_host, _ = pinned((self.L, self.SPARE), np.int32)
         self._upload()
         self.copy_stream = dev.device().create_stream()
         self.pending = []            # (copy-done event, [(layer, expert, slot)])
@@ -262,7 +274,7 @@ class ExpertStore:
         # is written after the step's read-back, so maintain() sees the MTP's routing one step late)
         self.routes_dev = DT.zeros((self.L, max_tokens * self.K), "i32")
         self._routes_buf, self.routes_host, _ = pinned((self.L, max_tokens * self.K), np.int32)
-        self.routes_event, self.routes_n = None, 0
+        self.routes_event, self.routes_n, self.routes_seqs = None, 0, 0
         dev.sync()
 
     # ---- helpers
@@ -293,6 +305,7 @@ class ExpertStore:
 
     def _upload(self):
         self.slot_dev.copy_from_host(self.slot_of, sync=False)   # staged: the host copy may change after
+        self.spare_dev.copy_from_host(self.spare, sync=False)
 
     def _apply_done(self, wait=False) -> bool:
         changed, left = False, []
@@ -436,12 +449,14 @@ class ExpertStore:
         self._upload()
 
     # ---- asynchronous path (decode)
-    def finish_step(self, n_tokens: int):
+    def finish_step(self, n_tokens: int, n_seqs: int):
         """After a step whose MoE layers wrote their routing to routes_dev: read it back (async)."""
         Buffer.from_handle(self.routes_dev.ptr, self.routes_dev.nbytes).copy_to(
             Buffer.from_handle(self.routes_host.ctypes.data, self.routes_host.nbytes), stream=dev.stream())
+        Buffer.from_handle(self.fill_dev.ptr, self.fill_dev.nbytes).copy_to(
+            Buffer.from_handle(self.fill_host.ctypes.data, self.fill_host.nbytes), stream=dev.stream())
         self.routes_event = dev.stream().record()
-        self.routes_n = n_tokens
+        self.routes_n, self.routes_seqs = n_tokens, n_seqs
 
     def _admit(self, missed: list) -> list:
         """Which of a decode step's missed experts to copy in.
@@ -454,16 +469,16 @@ class ExpertStore:
         16: 145 -> 173. One or two requests gain nothing: they miss little and reuse more."""
         self.step += 1
         new = [k for k in missed if k not in self.inflight]
-        if self.routes_n >= self.FILTER_TOKENS:
+        if self.routes_seqs >= self.FILTER_SEQS:
             new = [k for k in new if self.step - self.last_miss.get(k, -self.ADMIT_WINDOW - 1) <= self.ADMIT_WINDOW]
         for k in missed:
             self.last_miss[k] = self.step
         return new[: self.MAX_ADMIT]
 
     def maintain(self):
-        """Before a step: enter finished copies, then count the last decode step's hits and misses
-        and start copying the missed experts in."""
-        changed = self._apply_done()
+        """Before a step: count the last decode step's hits and misses, enter finished copies and the
+        experts its GEMMs stored in spare slots, and start copying the other missed experts in."""
+        changed = False
         if self.routes_event is not None:
             self.routes_event.sync()   # done already: the engine read that step's logits
             self.routes_event = None
@@ -477,7 +492,20 @@ class ExpertStore:
                 else:
                     self.misses += 1
                     missed.append(key)
-            admit = self._admit(missed)
+            filled = {}
+            for i, r in zip(*np.nonzero(self.fill_host[: self.main_layers] >= 0)):
+                filled[(int(i), int(self.fill_host[i, r]))] = r
+            changed = self._apply_done()
+            for (i, e), r in filled.items():
+                s = self.spare[i, r]
+                self.spare[i, r] = self._take_slot(keep=used)
+                if (i, e) in self.inflight or self.slot_of[i, e] >= 0:   # an older miss's copy: keep that one
+                    self.free.append(int(s))
+                else:
+                    self._enter(i, e, int(s))
+                changed = True
+            # not cached by now: neither filled, nor by a copy that has just finished
+            admit = self._admit([k for k in missed if self.slot_of[k] < 0])
             if admit:
                 items = [(i, e, self._take_slot(keep=used)) for i, e in admit]
                 self._upload()                 # the victims leave the table first ...
@@ -488,6 +516,8 @@ class ExpertStore:
                     self.inflight.add((i, e))
                 self.pending.append((self.copy_stream.record(), items))
                 changed = False
+        else:
+            changed = self._apply_done()
         if changed:
             self._upload()
 
@@ -1062,8 +1092,9 @@ class Qwen4Model:
         elementwise.embedding(rows[:A], h, xr)   # row gather
         eo = DT.empty((A, H), "bf16")
         if decode:
-            Q.moe_gate_up(xr, exp, nt, slot, pool_gu, host_gu, h1, BM)
-            Q.moe_down(h1, exp, nt, slot, pool_dn, host_dn, eo, BM)
+            dst = Q.moe_fill_plan(exp, nt, slot, st.spare_dev[i], st.fill_dev[i]) if i < st.main_layers else None
+            Q.moe_gate_up(xr, exp, nt, slot, pool_gu, host_gu, h1, BM, dst)
+            Q.moe_down(h1, exp, nt, slot, pool_dn, host_dn, eo, BM, dst)
         else:
             a = 0
             for g, group in groups:
@@ -1153,7 +1184,7 @@ class Qwen4Model:
                                {i: self._host_rows(a, T) for i, a in ngram.items()}, self._decode_plan(batch),
                                self._backups(cache, batch.num_backups), collect, snap)
         if self._decode_moe(batch):
-            self.experts.finish_step(nT)
+            self.experts.finish_step(nT, batch.num_seqs)
             if collect:
                 dev.sync()
                 r = self.experts.routes_host
@@ -1311,13 +1342,13 @@ class Qwen4Model:
             T = batch.padded_tokens
             logits, h = self._body(batch, cache, self._host_rows(emb, T),
                                    {i: self._host_rows(a, T) for i, a in ngram.items()}, plan, bak)
-            self.experts.finish_step(batch.num_tokens)
+            self.experts.finish_step(batch.num_tokens, batch.num_seqs)
             return StepResult(logits, h, None, None)
         if g == "seen":
             g = self._graphs[key] = self._capture(batch, cache, emb, ngram, bak)
         g.feed(batch, emb, ngram)
         g.graph.launch(dev.stream())
-        self.experts.finish_step(batch.num_tokens)
+        self.experts.finish_step(batch.num_tokens, batch.num_seqs)
         return StepResult(g.logits, g.hidden, None, None)
 
     def _capture(self, batch, cache, emb, ngram, bak) -> "_DecodeGraph":

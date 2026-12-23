@@ -52,8 +52,9 @@ class EngineConfig:
     prefix_cache_slots: int = 8            # DeltaNet state snapshots for prefix caching (0: off)
     speculative: bool = True               # MTP speculative decoding (if the checkpoint has MTP)
     spec_max_batch: int = 16               # speculate only while at most this many requests run (no gain above 16)
-    num_spec_tokens: int = 2               # drafts per step (MTP applied recursively), 1 or 2
-    spec2_max_batch: int = 8               # 2 drafts only while at most this many requests run (2 x 8 = the 16 backup rows)
+    num_spec_tokens: int = 3               # drafts per step at most (MTP applied recursively), 1 to 3; fewer
+                                           # when the MTP is unsure (Engine.DRAFT_MIN_P)
+    spec2_max_batch: int = 8               # more than 1 draft only while at most this many requests run
     weight_dtype: str = "w8a8"             # linear layers: w8a8 (int8 weights and activations), int8 (weight-only) or bf16
     kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16 or fp8 (e4m3, twice the tokens)
     gdn_state_dtype: str = "bf16"          # DeltaNet recurrent state storage: bf16 (half memory) or f32
@@ -276,7 +277,7 @@ class Engine:
                           DT.empty((P, sampling.TOP_COLS), "f32"), n_rows=1)
         if self.config.speculative:
             bs = self.config.block_size
-            for toks in ([5, 6], [5, 6, 7])[: self.config.num_spec_tokens]:
+            for toks in ([5, 6], [5, 6, 7], [5, 6, 7, 8])[: self.config.num_spec_tokens]:
                 res = self.model.step(ForwardBatch([SeqInput(toks, 71, slot, blocks, decode=True,
                                                              logit_rows=len(toks))], bs), self.cache)
                 self.model.rollback(self.cache, res, [(slot, len(toks) - 2)])
@@ -287,7 +288,7 @@ class Engine:
                 for head, ids in {id(h): (h, i) for h, i in (self._head_for([]), (None, None))}.values():
                     mres = self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
                                                self.cache, pre.hidden, _padded(list(range(n)), np.int32), head)
-                    self._greedy(mres.logits, 1, ids)
+                    self._greedy_p(mres.logits, 1, ids)
         dev.sync()
         self.cache.reset_slot(slot)
         log.info("warmup %.1fs", time.perf_counter() - t)
@@ -558,11 +559,18 @@ class Engine:
             return h, None
         return (h.weight, h.ids) if all(h.covers(r.prompt_ids, r.output_ids) for r in reqs) else (None, None)
 
+    # A draft is verified only if the MTP gives it and the drafts before it together at least this
+    # probability (first, second, third draft). A verified token costs 4-5 ms, much of it for experts
+    # that are not cached, and unlikely drafts were rejected 9 times in 10. (0.4, 0.5, 0.8) and
+    # (0.5, 0.65, 0.9) were 4-6% slower.
+    DRAFT_MIN_P = (0.3, 0.5, 0.8)
+
     def _draft(self, plan, res, starts):
         """Run the MTP layer over every position committed this step (keeps its KV complete) and
-        take a draft for each request that decodes next. With num_spec_tokens = 2 (and few requests
-        running) a second MTP pass drafts one more token: its input hidden state is the MTP output
-        of the row that drafted the first one, standing in for the main model's at that position."""
+        take a draft for each request that decodes next. While the drafts are likely enough
+        (DRAFT_MIN_P), up to num_spec_tokens in all (one with many requests running), another MTP pass
+        drafts one more token: its input hidden state is the MTP output of the row that drafted the
+        last one, standing in for the main model's at that position."""
         c = self.config
         seqs, rows, need, last = [], [], [], []
         row0 = mrow = 0
@@ -593,35 +601,39 @@ class Engine:
         mres = self.model.mtp_step(mb, self.cache, res.hidden, _padded(rows, np.int32, mb.padded_tokens), head)
         if not need:
             return
-        self._read_ahead(need)
-        for r, d in zip(need, self._greedy(mres.logits, len(need), head_ids)):
-            r.drafts = [d]
-        if c.num_spec_tokens < 2 or len(self.running) > c.spec2_max_batch:
-            return
-        # second draft: a row at the last token's position (its MTP KV is written there, so the block
-        # must exist; the next verify needs it anyway) pairs that stand-in hidden with the first draft
-        need2 = [(r, row) for r, row in zip(need, last) if self._grow(r, r.num_cached + 1)]
-        if not need2:
-            return
-        seqs2 = [self._seq(r, r.drafts, r.num_cached, decode=True, logit_rows=1)
-                 for r, _ in need2]
-        mb2 = ForwardBatch(seqs2, c.block_size)
-        logits2 = self.model.mtp_step(mb2, self.cache, mres.hidden,
-                                      _padded([row for _, row in need2], np.int32, mb2.padded_tokens),
-                                      head).logits
-        self._read_ahead([r for r, _ in need2])
-        for (r, _), d in zip(need2, self._greedy(logits2, len(need2), head_ids)):
-            r.drafts.append(d)
+        prob = [1.0] * len(need)
+        most = c.num_spec_tokens if len(self.running) <= c.spec2_max_batch else 1
+        for k in range(most):
+            self._read_ahead(need)
+            nxt = []                 # (request, probability of its drafts, row of the last one's hidden state)
+            for r, q, row, (d, p) in zip(need, prob, last, self._greedy_p(mres.logits, len(need), head_ids)):
+                if q * p >= self.DRAFT_MIN_P[k]:
+                    r.drafts.append(d)
+                    # the next pass writes MTP KV at the position before that draft, so the block must
+                    # exist; the next verify needs it anyway
+                    if k + 1 < most and self._grow(r, r.num_cached + k + 1):
+                        nxt.append((r, q * p, row))
+            if not nxt:
+                return
+            need, prob = [r for r, _, _ in nxt], [q for _, q, _ in nxt]
+            mb = ForwardBatch([self._seq(r, r.drafts[-1:], r.num_cached + k, decode=True, logit_rows=1) for r in need],
+                              c.block_size)
+            mres = self.model.mtp_step(mb, self.cache, mres.hidden,
+                                       _padded([row for _, _, row in nxt], np.int32, mb.padded_tokens), head)
+            last = list(range(len(need)))
 
     @staticmethod
-    def _greedy(logits: DT, n: int, ids=None) -> list[int]:
-        """Best token of each of the first n rows; ids: the token of each logit column (default: itself)."""
+    def _greedy_p(logits: DT, n: int, ids=None) -> list[tuple[int, float]]:
+        """(best token, its probability) of each of the first n rows; ids: the token of each logit column
+        (default: itself)."""
         P = logits.shape[0]
-        out = DT.empty((P,), "i32")
+        out, lp = DT.empty((P,), "i32"), DT.empty((P,), "f32")
         sampling.sample(logits, _padded([], np.float32, P), _padded([1.0] * P, np.float32, P),
                         _padded([], np.int32, P), _padded([], np.int32, P), out, n_rows=n)
-        best = out.numpy()[:n]
-        return [int(d) for d in (best if ids is None else ids[best])]
+        sampling.logprobs(logits, out, 0, lp, DT.empty((P, sampling.TOP_COLS), "i32"),
+                          DT.empty((P, sampling.TOP_COLS), "f32"), n_rows=n)
+        best, p = out.numpy()[:n], np.exp(lp.numpy()[:n])
+        return [(int(d), float(q)) for d, q in zip(best if ids is None else ids[best], p)]
 
     def _sample(self, logits: DT, rows: list[tuple[int, Request, list[int]]]):
         """Sample logit row j for rows[j] = (j, request, extra), where extra are tokens that precede

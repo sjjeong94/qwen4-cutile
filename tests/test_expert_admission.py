@@ -6,17 +6,17 @@ from qwen4_cutile.model.qwen4 import ExpertStore
 
 
 class ExpertAdmissionTest(unittest.TestCase):
-    def store(self, tokens):
+    def store(self, seqs):
         st = ExpertStore.__new__(ExpertStore)
-        st.step, st.last_miss, st.inflight, st.routes_n = 0, {}, set(), tokens
+        st.step, st.last_miss, st.inflight, st.routes_seqs = 0, {}, set(), seqs
         return st
 
-    def test_few_tokens_admit_every_miss(self):
-        st = self.store(ExpertStore.FILTER_TOKENS - 1)
+    def test_few_requests_admit_every_miss(self):
+        st = self.store(ExpertStore.FILTER_SEQS - 1)
         self.assertEqual(st._admit([(0, 1), (2, 3)]), [(0, 1), (2, 3)])
 
-    def test_many_tokens_admit_the_second_miss_within_the_window(self):
-        st = self.store(ExpertStore.FILTER_TOKENS)
+    def test_many_requests_admit_the_second_miss_within_the_window(self):
+        st = self.store(ExpertStore.FILTER_SEQS)
         a, b = (0, 1), (2, 3)
         self.assertEqual(st._admit([a, b]), [])
         self.assertEqual(st._admit([a]), [a])

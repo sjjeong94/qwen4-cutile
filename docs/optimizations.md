@@ -47,6 +47,8 @@ Three resources limit speed, and each optimization targets one of them:
 |---|---|---|
 | [int8 dense, int4 expert weights](#1-weight-placement-and-quantization) | everything | makes the model fit |
 | [Expert GEMMs read misses from host memory](#reading-misses-in-place) | decode | step 21.6 -> 18.1 ms |
+| [Expert GEMMs store the misses they read](#storing-misses-on-the-way) | decode | with the next row, 1 request: 85 -> 99 tok/s; 8 requests: 130 -> 138 |
+| [Draft only what is likely](#how-many-drafts) | 1 request | see above; sampling at temperature 1: 79 -> 96 tok/s |
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
 | [CUDA graphs](#cuda-graphs) | decode | step 18.9 -> 14.5 ms |
 | [MTP speculative decoding](#speculative-decoding-with-mtp) | 1 request | 73 -> 115 tok/s |
@@ -91,17 +93,31 @@ reads the weights straight from pinned host memory over PCIe.
 
 The host therefore does not need to know the routing before a decode step runs: there is no
 synchronization per layer, and a miss gives the same bits as a hit. The routing is copied back
-asynchronously, and the cache is updated between steps on a separate copy stream (`maintain`). A victim
+asynchronously, and the cache is updated between steps (`maintain`; copies use a separate stream). A victim
 leaves the table before its slot is overwritten, and a new expert enters it only when its copy is done,
 so a kernel never sees a half-written slot.
 
+### Storing misses on the way
+
+Code: `moe_fill_plan` and the `KEEP` variants in `kernels/qwen4.py`; `spare` in `ExpertStore`.
+
+A missed expert used to cross PCIe twice: the GEMMs read it in place, and then it was copied in for later
+steps, which slowed down the reads of the next step. One miss cost 0.25 ms, twice the 0.13 ms its bytes
+take. Now the GEMMs also store the tiles they read from host memory in a spare GPU slot.
+
+- Every layer has 4 spare slots (`SPARE`, 160 in all). A small kernel assigns them to the layer's misses on the
+  device, so there is still no synchronization.
+- It records which expert went where. The host reads that back with the routing, enters the experts in the
+  cache, and empties other slots for the next step.
+- Misses beyond the 4th of a layer, and the MTP layer's, are copied in as described below.
+
 ### Admission with several requests
 
-A missed expert has already crossed PCIe once, so copying it into the cache pays off only if it is used
+This is about the misses that found no spare slot. They have crossed PCIe once, so copying one into the cache pays off only if it is used
 again before it is evicted. With many requests most are not, and the copies slow down the next step's
 reads.
 
-A step of 4 or more tokens (`FILTER_TOKENS`) therefore copies in only experts that were also missed in
+A step of 4 or more requests (`FILTER_SEQS`) therefore copies in only experts that were also missed in
 one of the 4 steps before it (`ADMIT_WINDOW`). Smaller steps copy in every miss.
 
 | Requests | All misses | Filtered |
@@ -111,7 +127,7 @@ one of the 4 steps before it (`ADMIT_WINDOW`). Smaller steps copy in every miss.
 | 16 | 145 tok/s | 173 tok/s |
 | 16, same prompts repeated | 294 tok/s | 385 tok/s |
 
-New prompts from mixed topics, except in the last row. The first three rows used a window of 8 steps; 4
+Measured before the GEMMs stored misses themselves. New prompts from mixed topics, except in the last row. The first three rows used a window of 8 steps; 4
 was another 2-4% faster with 8 and 16 requests and equal with 4. The last row used 4.
 
 ### Grouping by expert
@@ -143,8 +159,8 @@ single launch.
 
 Code: `mtp_step` and `rollback` in `model/qwen4.py`, `_draft` in `engine/engine.py`.
 
-The checkpoint's multi-token prediction layer drafts up to 2 tokens per step (the second from its own
-output). The main model verifies them together with the last token in one step.
+The checkpoint's multi-token prediction layer drafts up to 3 tokens per step (the second and third from
+its own output). The main model verifies them together with the last token in one step.
 
 - **Every draft is verified**, so MTP changes speed and not the sampled tokens.
 - **Rollback is cheap**: a verify step saves the recurrent states after each token, so rejecting a draft
@@ -157,13 +173,32 @@ output). The main model verifies them together with the last token in one step.
 |---|---|
 | No MTP | 73 |
 | 1 draft | 104 |
-| 2 drafts (default) | 115 |
+| 2 drafts | 115 |
+
+#### How many drafts
+
+Code: `DRAFT_MIN_P` in `engine/engine.py`.
+
+A rejected draft is not free: verifying it costs 4-5 ms, much of it for experts that are not cached. The MTP
+layer knows when it is guessing. With 2 drafts always, pairs it gave a probability below 0.5 were 38% of
+all, and both drafts were right in about 10% of those; above 0.98, in 87%. So a draft is verified only if
+the MTP gives it and the drafts before it together at least 0.3 (first), 0.5 (second) or 0.8 (third).
+
+| 18 new prompts from mixed topics, 150 tokens each | Always 2 drafts, misses copied | Up to 3 drafts, misses stored |
+|---|---|---|
+| One request, greedy | 84-87 tok/s | 99-100 tok/s |
+| One request, temperature 1, top-p 0.95, top-k 20 | 79 tok/s | 96 tok/s |
+| Accepted drafts | 59% | 70% |
+| 8 requests at once (no MTP) | 126-131 tok/s | 135-139 tok/s |
+
+The output tokens were the same in all 18 prompts, greedy and sampled. New prompts miss the cache more than the
+repeated ones behind the 115 tok/s above.
 
 ### Draft head
 
 Code: `engine/draft_head.py`, `_head_for` in `engine/engine.py`.
 
-The LM head over all 248K tokens takes 1.33 ms, and with 2 drafts a step runs it three times. Drafts are
+The LM head over all 248K tokens takes 1.33 ms, and with 2 drafts a step ran it three times. Drafts are
 verified by the full head, so the MTP layer uses a copy with only 65,536 rows (0.38 ms, 138 MB): the
 special tokens, every Hangul token, 12,288 tokens with Chinese characters or kana, and the most common
 Latin, digit and symbol tokens. A token it lacks is never drafted; the output stays the same.

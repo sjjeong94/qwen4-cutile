@@ -34,10 +34,10 @@ def main(argv=None):
     p.add_argument("--no-speculative", action="store_true", help="disable MTP speculative decoding")
     p.add_argument("--spec-max-batch", type=int, default=16,
                    help="speculate only while at most this many requests are running")
-    p.add_argument("--num-spec-tokens", type=int, choices=(1, 2), default=2,
-                   help="MTP drafts per step (the second applies the MTP layer to its own output)")
+    p.add_argument("--num-spec-tokens", type=int, choices=(1, 2, 3), default=3,
+                   help="MTP drafts per step at most; fewer are verified when the MTP is unsure of them")
     p.add_argument("--spec2-max-batch", type=int, default=8,
-                   help="use 2 drafts only while at most this many requests are running")
+                   help="use more than 1 draft only while at most this many requests are running")
     p.add_argument("--weight-dtype", choices=["w8a8", "int8", "bf16"], default="w8a8",
                    help="linear layer weights (int8: weight-only, a scale per output row and 128 inputs; half the memory)")
     p.add_argument("--kv-cache-dtype", choices=["bf16", "fp8"], default="bf16",

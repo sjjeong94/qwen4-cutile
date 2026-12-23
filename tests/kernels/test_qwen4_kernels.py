@@ -212,6 +212,35 @@ class Qwen4KernelTest(unittest.TestCase):
                           256)
             self.assertClose(out.numpy(), ref, 2e-2)
 
+        # decode, storing the experts read from host memory: slots S .. S + NS - 1 of a larger pool are spare
+        NS = 4
+        nt, exp0 = 8, idx[0].astype(np.int32)              # one token's 8 experts
+        big = lambda t: up(np.concatenate([t.numpy(), np.full((t.shape[0] // S * (NS + 1), t.shape[1]), 7, t.numpy().dtype)]),
+                           t.dtype)
+        pgu, pdn = tuple(big(t) for t in pool_gu), tuple(big(t) for t in pool_dn)
+        before = [t.numpy() for t in (*pgu, *pdn)]
+        spare = np.array([S + 2, S, -1, S + 3], np.int32)   # an empty entry is skipped
+        sl, fill = up(slot, "i32"), DT.empty((NS,), "i32")
+        ex = up(np.concatenate([exp0, np.full(8, 99, np.int32)]), "i32")
+        xr = up(np.repeat(x[:1], nt * 16, axis=0))
+        dst = Q.moe_fill_plan(ex, nt, sl, up(spare, "i32"), fill)
+        missing = [int(e) for e in exp0 if slot[e] < 0]
+        want = [int(e) if s_ >= 0 else -1 for e, s_ in zip(missing + [-1] * NS, spare)]
+        np.testing.assert_array_equal(fill.numpy(), want)
+        res = []
+        for d in (None, dst):
+            h1, eo = DT.empty((nt * 16, I), "bf16"), DT.empty((nt * 16, H), "bf16")
+            Q.moe_gate_up(xr, ex, nt, sl, pgu, host_gu, h1, 16, d)
+            Q.moe_down(h1, ex, nt, sl, pdn, host_dn, eo, 16, d)
+            res.append(eo.numpy(raw=True))
+        np.testing.assert_array_equal(*res)
+        for t, b, (_, h) in zip((*pgu, *pdn), before, host):
+            n, h = t.shape[0] // (S + NS + 1), h.numpy()
+            for r, e in enumerate(want):
+                if e >= 0:
+                    b[spare[r] * n : (spare[r] + 1) * n] = h[e * n : (e + 1) * n]
+            np.testing.assert_array_equal(t.numpy(), b)     # those slots hold the experts, the rest is untouched
+
 
 if __name__ == "__main__":
     unittest.main()

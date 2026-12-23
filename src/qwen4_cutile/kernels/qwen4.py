@@ -269,6 +269,24 @@ def _w4(P, ST, t, nt, srow, sn, G, BN):
 
 
 @ct.function
+def _w4_keep(HP, HS, t, nt, srow, sn, P, ST, dt, dsrow, KEEP, G, BN):
+    """_w4 from host memory (HP, HS); KEEP: the tiles are also stored at byte tile (t, dt) and scale row
+    dsrow of the GPU pool (P, ST)."""
+    b = ct.load(HP, (t, nt), shape=(G, BN), order=(1, 0))
+    slo = ct.load(HS, (srow, sn), shape=(1, BN))
+    shi = ct.load(HS, (srow + 1, sn), shape=(1, BN))
+    if KEEP:
+        if dt >= 0:
+            ct.store(P, (t, dt), tile=b, order=(1, 0))
+            ct.store(ST, (dsrow, sn), tile=slo)
+            ct.store(ST, (dsrow + 1, sn), tile=shi)
+    b = b.astype(ct.int32)
+    wlo = ((ct.bitwise_and(b, 15) - 8).astype(ct.float32) * slo).astype(ct.bfloat16)
+    whi = ((ct.bitwise_rshift(b, 4) - 8).astype(ct.float32) * shi).astype(ct.bfloat16)
+    return wlo, whi
+
+
+@ct.function
 def _gate_up_acc(X, P, ST, r, gt, ut, srow0, sg, su, kg, BM, BN, G):
     g = ct.zeros((BM, BN), ct.float32)
     u = ct.zeros((BM, BN), ct.float32)
@@ -283,11 +301,12 @@ def _gate_up_acc(X, P, ST, r, gt, ut, srow0, sg, su, kg, BM, BN, G):
 
 
 @ct.kernel(occupancy=4)
-def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, Y, I: int, BM: ct.Constant[int], BN: ct.Constant[int],
-                    G: ct.Constant[int]):
+def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant[int], BN: ct.Constant[int],
+                    G: ct.Constant[int], KEEP: ct.Constant[bool]):
     """Y[row tile ti] = silu(X @ gate^T) * (X @ up^T) with expert EXP[ti]: from the GPU pool (P, ST)
     at slot SLOT[e], or straight from host memory (HP, HS: this layer's experts) if SLOT[e] < 0.
-    A tile with EXP[ti] < 0 is unused (moe_align_decode) and skipped."""
+    A tile with EXP[ti] < 0 is unused (moe_align_decode) and skipped. KEEP: an expert read from host
+    memory is also stored in GPU slot DST[ti], if that is >= 0 (moe_fill_plan)."""
     bn = ct.bid(0)
     ti = ct.bid(1)
     e = ct.load(EXP, (ti,), shape=())
@@ -299,8 +318,22 @@ def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, Y, I: int, BM: ct.Constant[int]
             g, u = _gate_up_acc(X, P, ST, ti, slot * nt_exp + bn, slot * nt_exp + bn + I // BN, slot * kg, bn,
                                 I // BN + bn, kg, BM, BN, G)
         else:
-            g, u = _gate_up_acc(X, HP, HS, ti, e * nt_exp + bn, e * nt_exp + bn + I // BN, e * kg, bn,
-                                I // BN + bn, kg, BM, BN, G)
+            d = -1
+            if KEEP:
+                d = ct.load(DST, (ti,), shape=())
+            dg = ct.where(d >= 0, d * nt_exp + bn, -1)
+            du = ct.where(d >= 0, d * nt_exp + bn + I // BN, -1)
+            g = ct.zeros((BM, BN), ct.float32)
+            u = ct.zeros((BM, BN), ct.float32)
+            for t in range(kg // 2):
+                xlo = ct.load(X, (ti, 2 * t), shape=(BM, G))
+                xhi = ct.load(X, (ti, 2 * t + 1), shape=(BM, G))
+                glo, ghi = _w4_keep(HP, HS, t, e * nt_exp + bn, e * kg + 2 * t, bn, P, ST, dg, d * kg + 2 * t,
+                                    KEEP, G, BN)
+                g = ct.mma(xhi, ghi, ct.mma(xlo, glo, g))
+                ulo, uhi = _w4_keep(HP, HS, t, e * nt_exp + bn + I // BN, e * kg + 2 * t, I // BN + bn, P, ST, du,
+                                    d * kg + 2 * t, KEEP, G, BN)
+                u = ct.mma(xhi, uhi, ct.mma(xlo, ulo, u))
         gb = g.astype(ct.bfloat16).astype(ct.float32)
         ub = u.astype(ct.bfloat16).astype(ct.float32)
         ct.store(Y, (ti, bn), tile=(gb / (1.0 + ct.exp(-gb)) * ub).astype(Y.dtype))
@@ -317,9 +350,9 @@ def _down_acc(X, P, ST, r, nt, srow0, bn, kg, BM, BN, G):
 
 
 @ct.kernel(occupancy=4)
-def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, Y, N: int, BM: ct.Constant[int], BN: ct.Constant[int],
-                 G: ct.Constant[int]):
-    """Y[row tile ti] = X @ down^T with expert EXP[ti] (GPU slot or host memory, as _moe_gate_up_w4)."""
+def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N: int, BM: ct.Constant[int], BN: ct.Constant[int],
+                 G: ct.Constant[int], KEEP: ct.Constant[bool]):
+    """Y[row tile ti] = X @ down^T with expert EXP[ti] (GPU slot or host memory, KEEP: as _moe_gate_up_w4)."""
     bn = ct.bid(0)
     ti = ct.bid(1)
     e = ct.load(EXP, (ti,), shape=())
@@ -329,7 +362,16 @@ def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, Y, N: int, BM: ct.Constant[int], B
         if slot >= 0:
             acc = _down_acc(X, P, ST, ti, slot * (N // BN) + bn, slot * kg, bn, kg, BM, BN, G)
         else:
-            acc = _down_acc(X, HP, HS, ti, e * (N // BN) + bn, e * kg, bn, kg, BM, BN, G)
+            d = -1
+            if KEEP:
+                d = ct.load(DST, (ti,), shape=())
+            dt = ct.where(d >= 0, d * (N // BN) + bn, -1)
+            acc = ct.zeros((BM, BN), ct.float32)
+            for t in range(kg // 2):
+                wlo, whi = _w4_keep(HP, HS, t, e * (N // BN) + bn, e * kg + 2 * t, bn, P, ST, dt, d * kg + 2 * t,
+                                    KEEP, G, BN)
+                acc = ct.mma(ct.load(X, (ti, 2 * t), shape=(BM, G)), wlo, acc)
+                acc = ct.mma(ct.load(X, (ti, 2 * t + 1), shape=(BM, G)), whi, acc)
         ct.store(Y, (ti, bn), tile=acc.astype(Y.dtype))
 
 
@@ -368,20 +410,48 @@ def moe_align_decode(idx: DeviceTensor, n_pairs: int, rows: DeviceTensor, K: int
     return exp, pos
 
 
-def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM):
+@ct.kernel
+def _moe_fill_plan(EXP, SLOT, SPARE, DST, FILL, n_tiles: int, P: ct.Constant[int], R: ct.Constant[int]):
+    """Where the expert GEMMs store the experts they read from host memory: the r-th uncached expert (in
+    tile order) in spare slot SPARE[r]. DST[ti] = that slot or -1; FILL[r] = the expert stored in spare
+    slot r or -1, for the host. Every tile must have an expert of its own (or -1)."""
+    i = ct.arange(P, dtype=ct.int32)
+    e = ct.load(EXP, (0,), shape=(P,))
+    valid = (i < n_tiles) & (e >= 0)
+    miss = valid & (ct.gather(SLOT, ct.where(valid, e, 0)) < 0)
+    rank = ct.cumsum(ct.where(miss, 1, 0), axis=0) - 1
+    spare = ct.gather(SPARE, ct.where(miss & (rank < R), rank, 0))
+    dst = ct.where(miss & (rank < R), spare, -1)
+    ct.store(DST, (0,), tile=dst)
+    r = ct.arange(R, dtype=ct.int32).reshape((R, 1))
+    mine = (rank.reshape((1, P)) == r) & (dst.reshape((1, P)) >= 0)
+    ct.store(FILL, (0,), tile=ct.sum(ct.where(mine, e.reshape((1, P)) + 1, 0), axis=1) - 1)
+
+
+def moe_fill_plan(exp, n_tiles, slot, spare, fill):
+    """exp [P] expert per tile, slot [E], spare [R] and fill [R] of one layer -> dst [P] for the GEMMs."""
+    dst = DeviceTensor.empty(exp.shape, "i32")
+    launch(_moe_fill_plan, 1, exp, slot, spare, dst, fill, n_tiles, exp.shape[0], spare.shape[0])
+    return dst
+
+
+def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
     """x_rows [A, K] bf16 -> out [A, I] bf16. Row tile ti (BM rows) uses expert exp[ti]; slot [E]:
     its GPU slot or -1. pool = (packed [S * 2I, K / 2] u8, scales [S * K / G4, 2I] f32) on the GPU,
-    host = the same layout for this layer's E experts in host memory (device-readable)."""
+    host = the same layout for this layer's E experts in host memory (device-readable). dst: also store
+    the experts read from there in these slots (moe_fill_plan)."""
     A, I = out.shape
     BN = 64
-    launch(_moe_gate_up_w4, (I // BN, n_tiles), x_rows, exp, slot, *pool, *host, out, I, BM, BN, G4)
+    launch(_moe_gate_up_w4, (I // BN, n_tiles), x_rows, exp, slot, *pool, *host,
+           exp if dst is None else dst, out, I, BM, BN, G4, dst is not None)
 
 
-def moe_down(h_rows, exp, n_tiles, slot, pool, host, out, BM):
+def moe_down(h_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
     """h_rows [A, I] bf16 -> out [A, N] bf16 (pools as moe_gate_up, N = H)."""
     A, N = out.shape
     BN = 64
-    launch(_moe_down_w4, (N // BN, n_tiles), h_rows, exp, slot, *pool, *host, out, N, BM, BN, G4)
+    launch(_moe_down_w4, (N // BN, n_tiles), h_rows, exp, slot, *pool, *host,
+           exp if dst is None else dst, out, N, BM, BN, G4, dst is not None)
 
 
 @ct.kernel

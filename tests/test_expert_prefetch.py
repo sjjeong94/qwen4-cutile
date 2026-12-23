@@ -1,5 +1,5 @@
-"""Copying experts in for a prefill step (ExpertStore.begin_prefill .. end_prefill): who owns each slot and
-what it holds, with fake streams and copies. Host only."""
+"""Copying experts in for a prefill step (ExpertStore.begin_prefill .. end_prefill) and between decode steps
+(maintain): who owns each slot and what it holds, with fake streams and copies. Host only."""
 
 import unittest
 from collections import OrderedDict
@@ -23,6 +23,8 @@ class ExpertPrefetchTest(unittest.TestCase):
         st.slot_of = np.full((self.L, self.E), -1, np.int32)
         st.usage = np.zeros((self.L, self.E), np.float32)
         st.uncopied = {}
+        st.spare = np.full((self.L, ExpertStore.SPARE), -1, np.int32)
+        st.routes_event, st.step, st.last_miss, st.K = None, 0, {}, 2
         st.lru, st.free = OrderedDict(), list(range(self.S))
         st.pending, st.inflight, st.ring, st.staged = [], set(), [], {}
         st.hits = st.misses = 0
@@ -49,7 +51,9 @@ class ExpertPrefetchTest(unittest.TestCase):
         for i, e in zip(*np.nonzero(self.table >= 0)):
             if (i, e) not in st.uncopied:
                 self.assertEqual(self.holds[self.table[i, e]], (i, e))
-        owned = list(st.lru.values()) + st.free + st.ring + [s for _, d in st.staged.values() for s in d.values()]
+        owned = list(st.lru.values()) + st.free + st.spare[st.spare >= 0].tolist() + [
+            s for _, items in st.pending for *_, s in items]
+        owned +=st.ring + [s for _, d in st.staged.values() for s in d.values()]
         self.assertEqual(sorted(owned), list(range(self.S)))
         if whole:
             self.assertEqual((st.ring, st.staged, st.uncopied), ([], {}, {}))
@@ -91,6 +95,39 @@ class ExpertPrefetchTest(unittest.TestCase):
             self.layer(self.L - 1, np.arange(9), np.full(9, 5))
             self.st.end_prefill()
             self.check(whole=True)
+
+    def decode_step(self, rng, tokens, seqs):
+        """A decode step as the device runs it: reads the table, fills spare slots; then the read-back."""
+        st = self.st
+        st.maintain()
+        self.check()
+        used = np.stack([np.concatenate([rng.permutation(self.E)[: st.K] for _ in range(tokens)])
+                         for _ in range(self.L)]).astype(np.int32)
+        fill = np.full_like(st.spare, -1)
+        for i in range(st.main_layers):
+            miss = [e for e in dict.fromkeys(used[i].tolist()) if self.table[i, e] < 0]
+            for r, e in enumerate(miss[: ExpertStore.SPARE]):
+                self.assertFalse((self.table == st.spare[i, r]).any())
+                fill[i, r], self.holds[st.spare[i, r]] = e, (i, e)
+        st.routes_host, st.fill_host = used, fill
+        st.routes_event, st.routes_n, st.routes_seqs = mock.MagicMock(), tokens, seqs
+
+    def test_decode_steps_keep_every_slot(self):
+        """Experts stored by the GEMMs, asynchronous copies that finish later or in between, prefills."""
+        rng, st = np.random.default_rng(2), self.st
+        st.spare = np.array([[st._take_slot() if i < st.main_layers and r < 2 else -1
+                              for r in range(ExpertStore.SPARE)] for i in range(self.L)], np.int32)
+        st._upload()
+        st.copy_stream.record = lambda: mock.MagicMock(is_done=bool(rng.random() < 0.4))
+        with mock.patch.object(ExpertStore, "SPARE", 2):
+            for n in range(300):
+                for ev, _ in st.pending:
+                    ev.is_done |= bool(rng.random() < 0.4)
+                seqs = int(rng.choice([1, 4]))
+                self.decode_step(rng, seqs if seqs > 1 else int(rng.integers(1, 5)), seqs)
+                if n % 20 == 19:
+                    st.maintain()
+                    self.chunk(rng, 100)
 
     def test_a_failed_step_gives_the_slots_back(self):
         rng = np.random.default_rng(1)

@@ -52,8 +52,8 @@ Three resources limit speed, and each optimization targets one of them:
 | [MTP speculative decoding](#speculative-decoding-with-mtp) | 1 request | 73 -> 115 tok/s |
 | [Draft head over 64K tokens](#draft-head) | 1 request | about +5% to +12% for Korean, English, code and math |
 | [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
-| [Copy in only experts read many times](#which-experts-to-copy-in) | prefill | 8K prompt: 8.5-9.1 -> 5.3-5.5 s |
-| [Next layer's experts copied in ahead](#next-layers-experts-ahead) | prefill from 2048 tokens | 8K prompt: 3.7 -> 3.0 s |
+| [Copy each missing expert once, some a layer ahead](#missing-experts) | prefill | 1K prompt: 0.71 -> 0.54 s; 8K prompt: 3.7 -> 3.1 s |
+| [Keep only the experts a prompt uses often](#which-experts-stay-cached) | prefill, decode after it | 8K prompt: 8.5-9.1 -> 5.3-5.5 s; decode after 512 tokens: 84 -> 100 tok/s |
 | [4096-token chunks](#chunk-size) | prefill | 8K prompt: 6.1 -> 5.0 s |
 | [N-gram rows read ahead](#6-host-lookups) | prefill, 1 request | 8K prompt: 5.0 -> 4.3 s; decode +3% to +6% |
 | [Attention over selected keys only](#5-attention-and-long-contexts) | long contexts | 0.17 -> 0.04 ms per layer at 30K tokens |
@@ -207,38 +207,46 @@ A prefill step processes up to 4,096 tokens (`--max-num-batched-tokens`). Larger
 on each expert, so an uncached expert crosses PCIe fewer times per prompt. The costs are about 240 fewer
 expert slots (more workspace) and longer pauses for requests that are decoding.
 
-### Which experts to copy in
+### Missing experts
 
-A chunk uses nearly every expert of every layer. Copying them all in made the LRU thrash: about 11 GB of
-copies per chunk, which also evicted the experts decode needed. Now `ensure` copies in only uncached
-experts with at least 4 row tiles (`COPY_MIN_TILES`); the GEMMs read the others from host memory.
+Code: `begin_prefill`, `ensure`, `prefetch`, `end_prefill` of `ExpertStore`; `_moe` in `model/qwen4.py`.
 
-| 8192-token prompt | Time to first token | Decode right after |
-|---|---|---|
-| Copy all | 8.5-9.1 s | 83 tok/s |
-| At least 4 tiles | 5.3-5.5 s | 108-111 tok/s |
+PCIe decides the speed of a prefill, of short prompts above all: 512 tokens miss about 67 experts per layer,
+4.5 GB in all, which takes 0.36 s at full PCIe speed. A prefill step reads each layer's routing on the
+host, so it knows the missing experts before their GEMMs run.
 
-### Next layer's experts ahead
-
-Code: `begin_prefill`, `prefetch`, `end_prefill` of `ExpertStore`.
-
-A long chunk uses nearly every expert, so a layer's misses are known before its routing: the experts that
-are not cached. While layer i's expert GEMMs run, layer i + 1's uncached experts are copied in on the copy
-stream, up to 128 of them, so much of the PCIe transfer hides behind computation.
-
-- **No memory is set aside.** The copies go into 256 slots borrowed from the cold end of the LRU for the
-  step, two layers' worth. An expert with at least 4 row tiles keeps its slot, as above, without a second copy.
+- **Each missing expert is copied once.** Read in place by the GEMMs, as decode does, it crosses PCIe slower
+  than a copy and once per row tile.
+- **The cached experts' GEMMs run during the copies.** The missing experts follow in groups of 32
+  (`COPY_GROUP`).
+- **Up to 32 experts are copied one layer ahead** (`MAX_AHEAD`), while PCIe would be idle: the next layer's
+  uncached experts that recent prefills used most. One per 16 tokens of the chunk, because a short chunk
+  uses fewer of them: of the top 32, 92% are used at 512 tokens and 66% at 128. A wrong guess delays copies
+  that are needed, so more is not better: with 64 per layer, 1,024 tokens took 0.65 s instead of 0.52 s.
+  The first layers' are copied while the host reads the n-gram rows.
+- **No memory is set aside.** The copies go into 256 slots borrowed from the cold end of the LRU for the step.
 - **The output is the same**, bit for bit: only where the GEMMs read the weights changes.
-- **Only from 2048 tokens** (`PREFETCH_MIN_TOKENS`): a shorter chunk leaves too many of the copies unused.
 
-| Prompt | Time to first token without | With |
-|---|---|---|
-| 1,024 tokens | 0.71 s | 0.85 s (so it is off) |
-| 2,048 tokens | 1.05 s | 0.90 s |
-| 4,096 tokens | 1.74 s | 1.46 s |
-| 8,188 tokens | 3.67 s | 3.02 s |
+### Which experts stay cached
 
-Medians of 3 to 6 runs; code and documentation text, no prefix cache.
+A long chunk uses nearly every expert of every layer. Keeping them all made the LRU thrash, which evicted the
+experts decode needed. An expert stays only if it fills 4 row tiles (`COPY_MIN_TILES`) or at least 5% of
+the chunk's tokens chose it (`KEEP_SHARE`). The second rule is for short prompts, whose experts the answer
+is likely to use as well: decode right after a 512-token prompt went from 84 to 100 tok/s.
+
+| Prompt | Time to first token before | After | Decode right after, before | After |
+|---|---|---|---|---|
+| 64 tokens | 0.24 s | 0.20 s | | |
+| 128 tokens | 0.32 s | 0.28 s | 62 tok/s | 82 tok/s |
+| 256 tokens | 0.34 s | 0.32 s | | |
+| 512 tokens | 0.53 s | 0.44 s | 67 tok/s | 81 tok/s |
+| 1,024 tokens | 0.71 s | 0.54 s | | |
+| 2,048 tokens | 0.94 s | 0.86 s | 60 tok/s | 69 tok/s |
+| 8,188 tokens | 3.25 s | 3.14 s | | |
+
+Medians over 2 to 8 prompts from mixed topics, two runs each; n-gram rows in the page cache, no prefix cache,
+decode over the first 32 tokens. "Before" read missing experts in place, except that chunks from 2,048
+tokens copied all of the next layer's uncached experts ahead (8,188 tokens without that: 3.67 s).
 
 ### Gated DeltaNet in chunks
 
@@ -401,6 +409,6 @@ Candidates for further work, from profiles taken along the way:
   graphs could save up to about 1 ms of a 20 ms step.
 - **Many requests**: expert misses over PCIe. More cache slots help directly, for example by trimming
   the workspace reserve or storing expert scales in bf16 (about 3% more slots).
-- **Prefill**: the expert GEMMs take about half of a chunk. From 2048 tokens much of their PCIe transfer
-  runs beside other work (section 4); shorter prompts still wait for all of it. At 28K tokens of context,
+- **Prefill**: the expert GEMMs take about half of a chunk. Short prompts still wait
+  mostly for PCIe: fewer or smaller misses are what would help them. At 28K tokens of context,
   attention and key selection add about a fifth.

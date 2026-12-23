@@ -47,6 +47,7 @@ Three resources limit speed, and each optimization targets one of them:
 |---|---|---|
 | [int8 dense, int4 expert weights](#1-weight-placement-and-quantization) | everything | makes the model fit |
 | [Expert GEMMs read misses from host memory](#reading-misses-in-place) | decode | step 21.6 -> 18.1 ms |
+| [Less workspace, more expert slots](#trimming-the-workspace) | everything that misses experts | 8 requests: 143 -> 158 tok/s; 1 request: 101 -> 104 |
 | [Expert GEMMs store the misses they read](#storing-misses-on-the-way) | decode | with the next row, 1 request: 85 -> 99 tok/s; 8 requests: 130 -> 138 |
 | [Draft only what is likely](#how-many-drafts) | 1 request | see above; sampling at temperature 1: 79 -> 96 tok/s |
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
@@ -97,6 +98,24 @@ synchronization per layer, and a miss gives the same bits as a hit. The routing 
 asynchronously, and the cache is updated between steps (`maintain`; copies use a separate stream). A victim
 leaves the table before its slot is overwritten, and a new expert enters it only when its copy is done,
 so a kernel never sees a half-written slot.
+
+### Trimming the workspace
+
+GPU memory that is not set aside for something else holds experts, 1.67 MB each. These changes freed 473 MB, for
+5,877 slots instead of 5,594 (+5%), with bit-identical results.
+
+- **Prefill temporaries**: the peak of a 4,096-token chunk fell from 859 to 657 MB. The PLE layers' outputs (192 MB)
+  were still referenced until the end of the step, and the expert GEMMs now write their output over their
+  gathered input rows.
+- **Decode graphs**: at most 32 are kept (`MAX_GRAPHS`), and their attention workspace is in the shared arena.
+  Each took about 11 MB, without a limit: a server that saw many combinations of batch size and context length
+  could run out of memory (estimated, not reproduced). Now all of them take about 80 MB.
+- **Reserve** (`_plan_offload_model`): 0.5 GiB + 150 KB per token of `--max-num-batched-tokens`, instead of
+  0.75 GiB + 200 KB.
+
+After the heaviest mixes tried (a 32K prompt, 16 requests with penalties and logprobs, 16 requests ending one by one
+at three lengths), 306 MB stayed free, about the 0.3 GiB margin (`SERVE_GPU_MARGIN_GB`). Before: 334 MB. The margin
+is for other programs that use the GPU, such as the desktop.
 
 ### Storing misses on the way
 
@@ -458,8 +477,8 @@ Candidates for further work, from profiles taken along the way:
 
 - **One request**: almost all of a step is GPU time. Fewer bytes per token (lower-bit dense weights) or
   better drafts would help most.
-- **Many requests**: expert misses over PCIe. More cache slots help directly, for example by trimming
-  the workspace reserve or storing expert scales in bf16 (about 3% more slots).
+- **Many requests**: expert misses over PCIe. More cache slots help directly: 5% more gave 8 requests
+  10%. Storing expert scales in bf16 would give about 3% more.
 - **Prefill**: the expert GEMMs take about half of a chunk. Short prompts still wait
   mostly for PCIe: fewer or smaller misses are what would help them. At 28K tokens of context,
   attention and key selection add about a fifth.

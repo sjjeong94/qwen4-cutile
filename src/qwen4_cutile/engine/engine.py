@@ -198,7 +198,9 @@ class Engine:
             # a shared pool (requests are preempted when it runs out): one request of the full context,
             # or 2048 tokens for every slot, whichever is more; the rest of the GPU caches experts
             c.num_kv_blocks = -(-max(c.max_model_len, c.max_num_seqs * 2048) // c.block_size)
-        workspace = 0.75 * 2**30 + c.max_num_batched_tokens * 200_000
+        # Activations of a prefill chunk (160 KB per token at the peak, in the DeltaNet layers), and in the
+        # 0.5 GiB: graphs, small buffers, fragmentation. The worst mixes tried left about the margin free.
+        workspace = 0.5 * 2**30 + c.max_num_batched_tokens * 150_000
         margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
         if c.draft_head == "auto":   # a full int4 copy's memory serves better as weight cache (8 requests:
             c.draft_head = "subset"  # 194 vs 183 tok/s without it); the subset takes half of that

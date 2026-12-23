@@ -745,7 +745,7 @@ class _DecodeGraph:
         self.staging, self._bufs = {}, []
         self.emb = self._input("emb", (T, emb.shape[1]))
         self.ngram = {i: self._input(i, (T, a.shape[1])) for i, a in ngram.items()}
-        self.graph = self.plan = self.logits = self.hidden = None
+        self.graph = self.logits = self.hidden = None
 
     def _input(self, key, shape):
         buf, arr, _ = pinned(shape, np.uint16)
@@ -774,6 +774,9 @@ class Qwen4Model:
     # experts grow with requests x tokens (cache misses, expert reads); 2 requests were already
     # slower with it (117 vs 122 tok/s), 8 much slower (157 vs 202)
     spec_max_batch = 1
+    # Captured decode graphs kept, by last use. Each takes 2.5 MB of GPU memory, which the driver keeps for
+    # later graphs when one is closed. 16 requests that finish one by one need 16; a new capture costs 35 ms.
+    MAX_GRAPHS = 32
     takes_reserve = True     # the engine passes the GPU memory to leave free (see __init__)
 
     def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
@@ -1089,7 +1092,7 @@ class Qwen4Model:
         h1 = DT.empty((A, I), "bf16")
         xr = DT.empty((A, H), "bf16")
         elementwise.embedding(rows[:A], h, xr)   # row gather
-        eo = DT.empty((A, H), "bf16")
+        eo = xr            # a tile's inputs are dead once its gate/up GEMM has run: down writes over them
         if decode:
             dst = Q.moe_fill_plan(exp, nt, slot, st.spare_dev[i], st.fill_dev[i]) if i < st.main_layers else None
             Q.moe_gate_up(xr, exp, nt, slot, pool_gu, host_gu, h1, BM, dst)
@@ -1300,6 +1303,7 @@ class Qwen4Model:
             if "ple" in L:
                 gv, conv = self._ple(i, L, batch, cache, hn, ngram[i], bak, snap)
                 Q.hc_update(x, L["attn_hc"]["norm"], hn, eps, nT, Q.ADD, z1=gv, z2=conv, NS=c.hc_count)
+                del gv, conv      # 192 MB in a 4096-token chunk, or they live until the end of the step
             h = self._hc_mix(L["attn_hc"], hn, T, nT, inj)
             if L["kind"] == "full_attention":
                 y = self._attention(i, L, cache, h, batch, plan)
@@ -1344,22 +1348,28 @@ class Qwen4Model:
             self.experts.finish_step(batch.num_tokens, batch.num_seqs)
             return StepResult(logits, h, None, None)
         if g == "seen":
-            g = self._graphs[key] = self._capture(batch, cache, emb, ngram, bak)
+            g = self._capture(batch, cache, emb, ngram, bak)
+        self._graphs.pop(key)
+        self._graphs[key] = g                    # in order of last use
         g.feed(batch, emb, ngram)
         g.graph.launch(dev.stream())
         self.experts.finish_step(batch.num_tokens, batch.num_seqs)
         return StepResult(g.logits, g.hidden, None, None)
 
     def _capture(self, batch, cache, emb, ngram, bak) -> "_DecodeGraph":
+        live = [k for k, g in self._graphs.items() if g != "seen"]
+        if len(live) >= self.MAX_GRAPHS:         # the least recently used one makes room
+            dev.sync()
+            self._graphs.pop(live[0]).graph.close()
         g = _DecodeGraph(batch, emb, ngram)
         g.feed(batch, emb, ngram)
-        plan = g.plan = self._decode_plan(g.batch, batch.block_tables.shape[1])   # kept: the graph uses its workspace
         if self._arena is None:
             self._arena = Arena(int(float(os.environ.get("SERVE_QWEN4_GRAPH_ARENA_MB", "64")) * 2**20))
         dev.sync()
         gb = dev.stream().create_graph_builder()
         gb.begin_building()
         with dev.use_stream(gb.stream), self._arena:
+            plan = self._decode_plan(g.batch, batch.block_tables.shape[1])   # its workspace: in the arena too
             g.logits, g.hidden = self._body(g.batch, cache, g.emb, g.ngram, plan, bak)
         gb.end_building()
         g.graph = gb.complete()

@@ -410,14 +410,15 @@ def delta_rule_chunked(qkv3, ba, A_log, dt_bias, ssm_state, seq_info, out, Hk, H
 
     seq_info: int32 [B, 7] and chunks: int32 [NC, 2] = (first token row, tokens), both from
     chunk_table. snapshot: [rows, Hv, Dk, Dv] for the snapshot rows; snap_round: some sequence has
-    a snapshot offset (with or without a row)."""
+    a snapshot offset (with or without a row). out: None to allocate it [T, Hv, Dk] here, once some of the
+    workspace is free again (the lowest memory peak)."""
     C = C or CHUNK
     assert C == 64, "the blockwise inverse (_tril_inv64) is written for 64-token chunks"
     B = n_seqs or seq_info.shape[0]
     NC = n_chunks or chunks.shape[0]
     NCp = chunks.shape[0]
-    Dv = out.shape[2]
-    assert Dv == Dk
+    Dv = Dk
+    assert out is None or out.shape[2] == Dv
     mid = "bf16" if CHUNK_OUT_BF16 else "f32"
     Wk = DeviceTensor.empty((NCp, Hv, C, Dk), "f32")
     U0 = DeviceTensor.empty((NCp, Hv, C, Dv), "f32")
@@ -429,6 +430,9 @@ def delta_rule_chunked(qkv3, ba, A_log, dt_bias, ssm_state, seq_info, out, Hk, H
            Hk, Hv, Dk, Dv, C, CHUNK_OUT_BF16)
     launch(_delta_rule_chunk_state, (B, Hv, Dv // BV), qkv3, ssm_state, seq_info, chunks, Wk, U0, Gs, Hs,
            ssm_state if snapshot is None else snapshot, Hk, Hv, Dk, BV, C, snapshot is not None or snap_round)
+    del Wk
+    if out is None:
+        out = DeviceTensor.empty((qkv3.shape[0], Hv, Dv), "bf16")
     launch(_delta_rule_chunk_out, (NC, Hv), qkv3, chunks, U0, Am, Gs, Hs, out, scale, Hk, Hv, Dk, C,
            CHUNK_OUT_BF16)
     return out

@@ -101,21 +101,28 @@ so a kernel never sees a half-written slot.
 
 ### Trimming the workspace
 
-GPU memory that is not set aside for something else holds experts, 1.67 MB each. These changes freed 473 MB, for
-5,877 slots instead of 5,594 (+5%), with bit-identical results.
+GPU memory that is not set aside for something else holds experts, 1.67 MB each. These changes freed about 600 MB
+for them, with bit-identical results.
 
-- **Prefill temporaries**: the peak of a 4,096-token chunk fell from 859 to 657 MB. The PLE layers' outputs (192 MB)
-  were still referenced until the end of the step, and the expert GEMMs now write their output over their
-  gathered input rows.
-- **Decode graphs**: at most 32 are kept (`MAX_GRAPHS`), and their attention workspace is in the shared arena.
+- **Prefill temporaries.** A chunk's memory peak was in the MTP pass that follows it, over the same tokens. Buffers
+  are now dropped as soon as the next kernel has read them: the inputs of the MTP pass, the normed residual
+  streams, the outputs of the PLE layers. The expert GEMMs write their output over their gathered input
+  rows. For a 4,096-token chunk the peak fell from 868 to 564 MB in the MTP pass, and from 859 to 529 MB in
+  the main layers.
+- **Decode graphs.** At most 32 are kept (`MAX_GRAPHS`), and their attention workspace is in the shared arena.
   Each took about 11 MB, without a limit: a server that saw many combinations of batch size and context length
   could run out of memory (estimated, not reproduced). Now all of them take about 80 MB.
-- **Reserve** (`_plan_offload_model`): 0.5 GiB + 150 KB per token of `--max-num-batched-tokens`, instead of
-  0.75 GiB + 200 KB.
+- **Reserve** (`_plan_offload_model`): 0.3 GiB + 170 KB per token of `--max-num-batched-tokens`, instead of
+  0.75 GiB + 200 KB. It is fitted to the heaviest mixes tried (a 32K prompt, 16 requests with penalties and logprobs, 16
+  requests ending one by one at three lengths) with chunks of 4,096 and 8,192 tokens. After them about 290 MB
+  stayed free, close to the 0.3 GiB margin (`SERVE_GPU_MARGIN_GB`), which is for other programs that use the GPU.
 
-After the heaviest mixes tried (a 32K prompt, 16 requests with penalties and logprobs, 16 requests ending one by one
-at three lengths), 306 MB stayed free, about the 0.3 GiB margin (`SERVE_GPU_MARGIN_GB`). Before: 334 MB. The margin
-is for other programs that use the GPU, such as the desktop.
+| Step | Slots gained | 8 requests |
+|---|---|---|
+| First (`7231741`) | 283 (+5%) | 143 -> 158 tok/s |
+| Second, at a fixed 6,000 and 6,079 slots | 79 (+1.3%) | 153 -> 158 tok/s |
+
+The number of slots, and with it the speed, also depends on what the desktop uses: 200 MB are 125 slots.
 
 ### Storing misses on the way
 

@@ -1031,10 +1031,10 @@ class Qwen4Model:
         gdn.causal_conv1d(proj[:, :conv_dim], cache.conv[i], L["conv_wt"], batch.tok_info, batch.seq_info,
                           conv_out, n_tokens=nT, n_seqs=nB, backup=bak["conv"][i] if bak else None,
                           snapshot=snap[0].get(i))
-        core = DT.empty((T, Hv, Dv), "bf16")
+        core = None if batch.gdn_decode is None else DT.empty((T, Hv, Dv), "bf16")
         args = (conv_out.view(T, 2 * Hk + Hv, Dk), proj[:, conv_dim + zdim:], L["A_log"], L["dt_bias"], cache.ssm[i])
         if batch.gdn_prefill is not None:
-            gdn.delta_rule_chunked(*args, batch.gdn_prefill, core, Hk, Hv, Dk, batch.gdn_chunks,
+            core = gdn.delta_rule_chunked(*args, batch.gdn_prefill, core, Hk, Hv, Dk, batch.gdn_chunks,
                                    n_seqs=batch.num_gdn_prefill, n_chunks=batch.num_gdn_chunks,
                                    snapshot=snap[1].get(i), snap_round=batch.snap_round)
         if batch.gdn_decode is not None:
@@ -1137,6 +1137,7 @@ class Qwen4Model:
         kp, vp = matmul(emb, P["key"]), matmul(emb, P["value"])
         gv, gvn = DT.empty((T, HC), "f32"), DT.empty((T, HC), "bf16")
         Q.ple_gate(kp, vp, hq, P["norm_key"], P["norm_conv"], gv, gvn, c.rms_norm_eps, nT, c.hc_count)
+        del kp, vp
         conv = DT.empty((T, HC), "bf16")
         gdn.causal_conv1d(gvn, cache.ple_conv[i], P["conv_wt"], batch.tok_info, batch.seq_info, conv,
                           n_tokens=nT, n_seqs=batch.num_seqs, backup=bak["ple"][i] if bak else None,
@@ -1249,19 +1250,30 @@ class Qwen4Model:
         en = DT.empty((T, H), "bf16")
         norm.rmsnorm(e, m["pre_e"], en, eps)
         ye = matmul(en, m["fc_e"])                                   # [T, H] bf16
+        del e, en           # as in _body: after a prefill chunk this pass has the chunk's memory peak
         xh = DT.empty((T, NS * H), "f32")
         elementwise.embedding(hidden_rows, hidden, xh)
         hh = DT.empty((T, NS * H), "bf16")
         Q.hc_update(xh, m["pre_h"], hh, eps, nT, Q.NONE, NS=NS)       # grouped norm only
+        del xh
         x = matmul(hh.view(T * NS, H), m["fc_h"], DT.empty((T * NS, H), "f32")).view(T, NS * H)
+        del hh
         hn = DT.empty((T, NS * H), "bf16")
         Q.hc_update(x, m["attn_hc"]["norm"], hn, eps, nT, Q.INJECT, y=ye, inj=self._ones_inj(T), NS=NS)
+        del ye
         inj = DT.empty((T, 16), "f32")
         h = self._hc_mix(m["attn_hc"], hn, T, nT, inj)
+        del hn
         y = self._attention("mtp", m, cache, h, batch, self._decode_plan(batch))
+        del h
+        hn = DT.empty((T, NS * H), "bf16")
         Q.hc_update(x, m["mlp_hc"]["norm"], hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=NS)
+        del y
         h = self._hc_mix(m["mlp_hc"], hn, T, nT, inj)
+        del hn
         y = self._moe(c.num_hidden_layers, m, h, T, nT)   # the MTP's experts: the store's last layer
+        del h
+        hn = DT.empty((T, NS * H), "bf16")
         Q.hc_update(x, m["mixer"]["norm"], hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=NS)
         h = self._hc_mix(m["mixer"], hn, T, nT, None)
         return StepResult(self._logits(h, batch, head), x, None, None)
@@ -1294,25 +1306,39 @@ class Qwen4Model:
         T, nT, eps = batch.padded_tokens, batch.num_tokens, c.rms_norm_eps
         HC = c.hc_count * c.hidden_size
         x = DT.empty((T, HC), "f32")
-        hn = DT.empty((T, HC), "bf16")
         inj = DT.empty((T, 16), "f32")
-        Q.hc_update(x, self._next_norm(0), hn, eps, nT, Q.INIT, y=e, NS=c.hc_count)
         arena = Arena.current
+        # The normed streams live from one residual update to the next mix. Memory a prefill chunk does not
+        # hold at its peak caches experts, so they (and y, h, ngram) are dropped once used; in a graph one
+        # buffer serves every layer.
+        keep = DT.empty((T, HC), "bf16") if arena else None
+        new_hn = lambda: DT.empty((T, HC), "bf16") if keep is None else keep
+        hn = new_hn()
+        Q.hc_update(x, self._next_norm(0), hn, eps, nT, Q.INIT, y=e, NS=c.hc_count)
+        del e
         for i, L in enumerate(w.layers):
             mark = arena.mark() if arena else 0
             if "ple" in L:
-                gv, conv = self._ple(i, L, batch, cache, hn, ngram[i], bak, snap)
+                gv, conv = self._ple(i, L, batch, cache, hn, ngram.pop(i), bak, snap)
                 Q.hc_update(x, L["attn_hc"]["norm"], hn, eps, nT, Q.ADD, z1=gv, z2=conv, NS=c.hc_count)
                 del gv, conv      # 192 MB in a 4096-token chunk, or they live until the end of the step
             h = self._hc_mix(L["attn_hc"], hn, T, nT, inj)
+            del hn
             if L["kind"] == "full_attention":
                 y = self._attention(i, L, cache, h, batch, plan)
             else:
                 y = self._gdn(i, L, h, batch, cache, bak, snap)
+            del h
+            hn = new_hn()
             Q.hc_update(x, L["mlp_hc"]["norm"], hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=c.hc_count)
+            del y
             h = self._hc_mix(L["mlp_hc"], hn, T, nT, inj)
+            del hn
             y = self._moe(i, L, h, T, nT)
+            del h
+            hn = new_hn()
             Q.hc_update(x, self._next_norm(i + 1), hn, eps, nT, Q.INJECT, y=y, inj=inj, NS=c.hc_count)
+            del y
             if collect:
                 self._collected.append(x.numpy()[:nT])
             if arena:
@@ -1370,7 +1396,7 @@ class Qwen4Model:
         gb.begin_building()
         with dev.use_stream(gb.stream), self._arena:
             plan = self._decode_plan(g.batch, batch.block_tables.shape[1])   # its workspace: in the arena too
-            g.logits, g.hidden = self._body(g.batch, cache, g.emb, g.ngram, plan, bak)
+            g.logits, g.hidden = self._body(g.batch, cache, g.emb, dict(g.ngram), plan, bak)
         gb.end_building()
         g.graph = gb.complete()
         log.info("captured a decode graph for tokens per sequence %s, block table %s (arena %.0f MB used)",

@@ -165,7 +165,8 @@ def measure(model_dir) -> dict:
         add("requests_8", b.requests_8())
     finally:
         b.engine.shutdown()
-    return {"values": values, "tokens": tokens, "samples": b.samples}
+    return {"values": values, "tokens": tokens, "samples": b.samples,
+            "expert_slots": b.engine.model.experts.num_slots}
 
 
 def compare(base: dict, new: dict, tolerance: float) -> tuple[list[str], list[str]]:
@@ -211,6 +212,10 @@ def main():
         base = json.loads(BASELINE.read_text())
         lines, problems = compare(base, result, a.tolerance)
         print(f"\nagainst {base['commit']} on {base['gpu']}:", *lines, sep="\n")
+        slots = [r.get("expert_slots") for r in (base, result)]
+        if None not in slots and slots[0] != slots[1]:
+            print(f"expert slots: {slots[0]} -> {slots[1]}. They depend on the GPU memory other programs use too:"
+                  " 5% more made 8 requests 10% faster")
         print("\n".join(["", *problems]) if problems else "\nno regression")
     elif a.check:
         sys.exit("no baseline: make one with --save-baseline")

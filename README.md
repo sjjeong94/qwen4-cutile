@@ -16,7 +16,7 @@ uv run qwen4-cutile --model models/Qwen4-35B-A3B --port 8000
 
 The first start quantizes the experts into `~/.cache/serve/` (17.1 GB, ~3 min) and
 compiles the kernels (~1.5 min). Later starts take
-~15 s. The host needs ~18 GB of free RAM.
+~20 s. The host needs ~18 GB of free RAM.
 
 ```bash
 curl localhost:8000/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
@@ -40,7 +40,7 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_expert_admission tests.test_expert_prefetch tests.test_draft_head tests.test_decode_graphs tests.test_bench tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling
+uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_expert_admission tests.test_expert_prefetch tests.test_expert_scales tests.test_draft_head tests.test_decode_graphs tests.test_bench tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
 ```
 

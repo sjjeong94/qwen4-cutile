@@ -5,7 +5,7 @@ ForwardBatch in, StepResult out (model/batch.py), as the engine schedules it.
 Where the weights live (113.6 GB of bf16 does not fit a 16 GB GPU):
   * GPU: every dense weight (int8 by default) and an LRU cache of int4 routed experts that fills
     the memory left after the KV cache reserve (ExpertStore).
-  * Pinned host memory: all 10240 routed experts as int4 (17.1 GB; quantized once into a cache on
+  * Pinned host memory: all 10240 routed experts as int4 (16.6 GB; quantized once into a cache on
     disk, see build_expert_cache). The expert GEMMs read an uncached expert straight from there;
     decode's GEMMs store what they read in spare GPU slots for later steps, and prefill copies them in first
     (so each prefill MoE layer syncs once for the routing), some already during the layer before.
@@ -74,6 +74,9 @@ def pinned(shape, dtype, dt_dtype=None):
 
 KEYS = {"gu_p": np.uint8, "gu_s": np.float32, "dn_p": np.uint8, "dn_s": np.float32}
 CACHE_VERSION = 1
+# In memory the scales are bf16, two in an int32 (kernels/qwen4.py pack_scales): 3% smaller experts, so 3% more
+# of them on the GPU. The files keep the f32 scales.
+MEM = {k: (np.uint8, "u8") if k.endswith("_p") else (np.int32, "i32") for k in KEYS}
 
 
 def expert_shapes(cfg: Qwen4Config) -> dict:
@@ -159,14 +162,27 @@ def _read_into(path: Path, dst: np.ndarray, chunk: int = 256 << 20):
             off += n
 
 
+def _read_scales(path: Path, dst: np.ndarray, groups: int):
+    """f32 scales [layers, experts, groups, N] in a file -> dst (pinned), packed as bf16 pairs."""
+    _, E, _, N = dst.shape
+    with open(path, "rb") as f:
+        for i in range(len(dst)):
+            off = f.tell()
+            dst[i] = Q.pack_scales(np.fromfile(f, np.float32, E * groups * N).reshape(E, groups, N))
+            os.posix_fadvise(f.fileno(), off, f.tell() - off, os.POSIX_FADV_DONTNEED)
+
+
 def dequantize_expert(arrays: dict, i: int, e: int):
-    """(gate_up [2I, H], down [H, I]) float32 of layer i's expert e, as the GPU computes with them."""
+    """(gate_up [2I, H], down [H, I]) float32 of layer i's expert e, as the GPU computes with them.
+    arrays: ExpertStore.host (packed bf16 scales) or open_expert_cache (f32 scales, rounded here)."""
     def deq(p, sc):
+        sc = np.asarray(sc)
+        sc = Q.unpack_scales(sc if sc.dtype == np.int32 else Q.pack_scales(sc))
         b = np.asarray(p).astype(np.int16)
         n, k2 = b.shape
         lo = ((b & 15) - 8).reshape(n, k2 // G4, G4)
         hi = ((b >> 4) - 8).reshape(n, k2 // G4, G4)
-        s = np.asarray(sc).T.reshape(n, -1, 1)                 # [N, K/G, 1]
+        s = sc.T.reshape(n, -1, 1)                             # [N, K/G, 1]
         w = np.stack([lo * s[:, 0::2], hi * s[:, 1::2]], axis=2)   # [N, K/2G, 2, G]
         return bf16_to_f32(f32_to_bf16(w.reshape(n, -1).astype(np.float32)))
     a = arrays
@@ -177,8 +193,8 @@ class ExpertStore:
     """Routed experts: int4 (gemm.Q4Weight layout per expert) in pinned host memory, and a GPU cache
     of `num_slots` experts with LRU replacement. Loaded from the int4 cache (build_expert_cache).
 
-    Per expert: gate_up packed [2I, K/2] u8 + scales [K/G, 2I] f32, down packed [H, I/2] u8 + scales
-    [I/G, H] f32 (1.67 MB). The GPU pools stack slots along the first axis (kernels/qwen4.py).
+    Per expert: gate_up packed [2I, K/2] u8 + scale pairs [K/G/2, 2I] i32, down packed [H, I/2] u8 + scale
+    pairs [I/G/2, H] i32 (1.62 MB). The GPU pools stack slots along the first axis (kernels/qwen4.py).
 
     The expert GEMMs look each expert's slot up in a device table (slot_dev [L, E], -1: not cached)
     and read an uncached expert straight from host memory over PCIe. So a step can run without the
@@ -201,22 +217,24 @@ class ExpertStore:
         L = cfg.num_hidden_layers
         self.main_layers = L
         self.L, self.E, self.K = L + mtp, cfg.num_experts, cfg.num_experts_per_tok
-        self.shapes = expert_shapes(cfg)
+        files = expert_shapes(cfg)
+        self.shapes = {k: (a, b) if k.endswith("_p") else (a // 2, b) for k, (a, b) in files.items()}
         d = build_expert_cache(cfg, model_dir, st)
         if mtp:
             build_expert_cache(cfg, model_dir, st, mtp=True)
         t = time.perf_counter()
         self.host, self.host_dt, self._bufs = {}, {}, []
         for k, (a, b) in self.shapes.items():
-            buf, arr, view = pinned((self.L, self.E, a, b), KEYS[k], "u8" if k.endswith("_p") else "f32")
+            buf, arr, view = pinned((self.L, self.E, a, b), *MEM[k])
             self._bufs.append(buf)
-            _read_into(d / f"{k}.bin", arr[:L])
+            read = _read_into if k.endswith("_p") else lambda path, dst: _read_scales(path, dst, files[k][0])
+            read(d / f"{k}.bin", arr[:L])
             if mtp:
-                _read_into(d / f"mtp_{k}.bin", arr[L:])
+                read(d / f"mtp_{k}.bin", arr[L:])
             self.host[k] = arr
             self.host_dt[k] = view.view(self.L * self.E * a, b)
         log.info("int4 experts read into pinned memory in %.1f s", time.perf_counter() - t)
-        self.bytes_per_expert = sum(int(np.prod(s)) * np.dtype(KEYS[k]).itemsize for k, s in self.shapes.items())
+        self.bytes_per_expert = sum(int(np.prod(s)) * np.dtype(MEM[k][0]).itemsize for k, s in self.shapes.items())
         self.num_slots = 0
         self.hits = self.misses = 0
 
@@ -239,7 +257,7 @@ class ExpertStore:
         S = self.num_slots = num_slots
         self.pool = {}
         for k, (a, b) in self.shapes.items():
-            self.pool[k] = DT.empty((S * a, b), "u8" if k.endswith("_p") else "f32")
+            self.pool[k] = DT.empty((S * a, b), MEM[k][1])
         self.slot_of = np.full((self.L, self.E), -1, np.int32)
         self.slot_dev = DT.empty((self.L, self.E), "i32")
         self.ring, self.staged = [], {}       # prefill slots: free ones, and layer -> (copy event, {expert: slot})

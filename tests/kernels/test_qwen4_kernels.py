@@ -173,12 +173,16 @@ class Qwen4KernelTest(unittest.TestCase):
         rows (prefill) and one row tile per (token, choice) (decode), then the weighted combine."""
         from qwen4_cutile.model.qwen4 import pinned
         T, K, I, E, S = 5, 8, 512, 12, 6
-        q_gu = [Q.quantize_w4_mse(up(randn(2 * I, H, scale=0.03))) for _ in range(E)]
-        q_dn = [Q.quantize_w4_mse(up(randn(H, I, scale=0.03))) for _ in range(E)]
+        def quantize(w):      # bf16 scales, as ExpertStore keeps them
+            q = Q.quantize_w4_mse(up(w))
+            return Q4Weight(q.p, up(q.scale.numpy(), "bf16"))
+        q_gu = [quantize(randn(2 * I, H, scale=0.03)) for _ in range(E)]
+        q_dn = [quantize(randn(H, I, scale=0.03)) for _ in range(E)]
         cat = lambda qs, f: np.concatenate([getattr(q, f).numpy() for q in qs])
+        pairs = lambda qs: np.concatenate([Q.pack_scales(q.scale.numpy()) for q in qs])
         host = []
-        for arr, dt in ((cat(q_gu, "p"), "u8"), (cat(q_gu, "scale"), "f32"),
-                        (cat(q_dn, "p"), "u8"), (cat(q_dn, "scale"), "f32")):
+        for arr, dt in ((cat(q_gu, "p"), "u8"), (pairs(q_gu), "i32"),
+                        (cat(q_dn, "p"), "u8"), (pairs(q_dn), "i32")):
             buf, h, d = pinned(arr.shape, arr.dtype, dt)
             h[:] = arr
             host.append((buf, d))
@@ -186,9 +190,9 @@ class Qwen4KernelTest(unittest.TestCase):
         slot[rng.permutation(E)[:S]] = rng.permutation(S)      # S experts cached, in shuffled slots
         inv = {int(s_): e for e, s_ in enumerate(slot) if s_ >= 0}
         pool_gu = (up(np.concatenate([q_gu[inv[s_]].p.numpy() for s_ in range(S)]), "u8"),
-                   up(np.concatenate([q_gu[inv[s_]].scale.numpy() for s_ in range(S)]), "f32"))
+                   up(pairs([q_gu[inv[s_]] for s_ in range(S)]), "i32"))
         pool_dn = (up(np.concatenate([q_dn[inv[s_]].p.numpy() for s_ in range(S)]), "u8"),
-                   up(np.concatenate([q_dn[inv[s_]].scale.numpy() for s_ in range(S)]), "f32"))
+                   up(pairs([q_dn[inv[s_]] for s_ in range(S)]), "i32"))
         host_gu, host_dn = (host[0][1], host[1][1]), (host[2][1], host[3][1])
         x = randn(T, H)
         idx = np.stack([rng.choice(E, K, replace=False) for _ in range(T)])

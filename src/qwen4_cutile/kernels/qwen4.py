@@ -6,7 +6,7 @@ Layouts
   d        [T, R + 16] float32   hn @ [mix down | block inject | 0]^T: R = 256 mix logits, then NS
                                  injection logits (padded to 16 columns)
   experts  int4 like gemm.Q4Weight, one pool per projection with a slot per resident expert:
-           packed bytes [S * N, K / 2] (expert slot s owns rows s * N ..) and scales [S * K / G, N]
+           packed bytes [S * N, K / 2] (expert slot s owns rows s * N ..) and scale pairs [S * K / G / 2, N]
            (slot s owns rows s * K / G ..). gate_up has N = 2 * I (gate rows, then up rows), down N = H.
   moe rows the token rows routed to each expert, gathered into [A, H] with every expert's group
            padded to a multiple of BM rows, so a row tile belongs to one expert; exp [NT] = the expert
@@ -16,9 +16,11 @@ Layouts
 """
 
 import cuda.tile as ct
+import numpy as np
 
 from qwen4_cutile.kernels.gemm import G4, GROUP, Q4Weight, QWeight, _w8_tile, matmul
 from qwen4_cutile.runtime.device import launch
+from qwen4_cutile.runtime.safetensors_io import f32_to_bf16
 from qwen4_cutile.runtime.tensor import DeviceTensor
 
 ZERO = ct.PaddingMode.ZERO
@@ -301,39 +303,69 @@ def _w4(P, ST, t, nt, srow, sn, G, BN):
     return wlo, whi
 
 
+def pack_scales(st: np.ndarray) -> np.ndarray:
+    """f32 scales [..., K / G, N] -> int32 [..., K / G / 2, N]: the bf16 scales of groups 2t (low half) and 2t + 1."""
+    b = f32_to_bf16(st).astype(np.uint32)
+    return (b[..., 0::2, :] | b[..., 1::2, :] << 16).view(np.int32)
+
+
+def unpack_scales(s: np.ndarray) -> np.ndarray:
+    """pack_scales' inverse (f32 values of the bf16 scales)."""
+    u = np.asarray(s).view(np.uint32)
+    return np.stack([u << 16, u & 0xFFFF0000], axis=-2).view(np.float32).reshape(*u.shape[:-2], -1, u.shape[-1])
+
+
 @ct.function
-def _w4_keep(HP, HS, t, nt, srow, sn, P, ST, dt, dsrow, KEEP, G, BN):
-    """_w4 from host memory (HP, HS); KEEP: the tiles are also stored at byte tile (t, dt) and scale row
-    dsrow of the GPU pool (P, ST)."""
-    b = ct.load(HP, (t, nt), shape=(G, BN), order=(1, 0))
-    slo = ct.load(HS, (srow, sn), shape=(1, BN))
-    shi = ct.load(HS, (srow + 1, sn), shape=(1, BN))
-    if KEEP:
-        if dt >= 0:
-            ct.store(P, (t, dt), tile=b, order=(1, 0))
-            ct.store(ST, (dsrow, sn), tile=slo)
-            ct.store(ST, (dsrow + 1, sn), tile=shi)
+def _w4_pair(b, s):
+    """bf16 weight tiles (G, BN) of a byte tile b's two groups. s: their bf16 scales, packed in one word per
+    column (low half: low nibbles; ExpertStore, pack_scales). One 32-bit load for two scales: as separate
+    bf16 rows they made the expert GEMMs slower than f32 scales."""
     b = b.astype(ct.int32)
+    slo = ct.bitcast(ct.bitwise_lshift(s, 16), ct.float32)
+    shi = ct.bitcast(ct.bitwise_and(s, -65536), ct.float32)
     wlo = ((ct.bitwise_and(b, 15) - 8).astype(ct.float32) * slo).astype(ct.bfloat16)
     whi = ((ct.bitwise_rshift(b, 4) - 8).astype(ct.float32) * shi).astype(ct.bfloat16)
     return wlo, whi
 
 
 @ct.function
+def _w4_expert(P, ST, t, nt, srow, sn, G, BN):
+    """_w4_pair of byte tile (t, nt) and scale tile (srow, sn)."""
+    s = ct.load(ST, (srow, sn), shape=(1, BN))
+    return _w4_pair(ct.load(P, (t, nt), shape=(G, BN), order=(1, 0)), s)
+
+
+@ct.function
+def _w4_keep(HP, HS, t, nt, srow, sn, P, ST, dt, dsrow, KEEP, G, BN):
+    """_w4_expert from host memory (HP, HS); KEEP: the tiles are also stored at byte tile (t, dt) and scale row
+    dsrow of the GPU pool (P, ST)."""
+    b = ct.load(HP, (t, nt), shape=(G, BN), order=(1, 0))
+    s = ct.load(HS, (srow, sn), shape=(1, BN))
+    if KEEP:
+        if dt >= 0:
+            ct.store(P, (t, dt), tile=b, order=(1, 0))
+            ct.store(ST, (dsrow, sn), tile=s)
+    return _w4_pair(b, s)
+
+
+@ct.function
 def _gate_up_acc(X, P, ST, r, gt, ut, srow0, sg, su, kg, BM, BN, G):
+    # scales first: the fastest of the load orders tried (with occupancy 3 on the kernel)
     g = ct.zeros((BM, BN), ct.float32)
     u = ct.zeros((BM, BN), ct.float32)
     for t in range(kg // 2):
+        s_g = ct.load(ST, (srow0 + t, sg), shape=(1, BN))
+        s_u = ct.load(ST, (srow0 + t, su), shape=(1, BN))
         xlo = ct.load(X, (r, 2 * t), shape=(BM, G))
         xhi = ct.load(X, (r, 2 * t + 1), shape=(BM, G))
-        glo, ghi = _w4(P, ST, t, gt, srow0 + 2 * t, sg, G, BN)
+        glo, ghi = _w4_pair(ct.load(P, (t, gt), shape=(G, BN), order=(1, 0)), s_g)
         g = ct.mma(xhi, ghi, ct.mma(xlo, glo, g))
-        ulo, uhi = _w4(P, ST, t, ut, srow0 + 2 * t, su, G, BN)
+        ulo, uhi = _w4_pair(ct.load(P, (t, ut), shape=(G, BN), order=(1, 0)), s_u)
         u = ct.mma(xhi, uhi, ct.mma(xlo, ulo, u))
     return g, u
 
 
-@ct.kernel(occupancy=4)
+@ct.kernel(occupancy=3)
 def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant[int], BN: ct.Constant[int],
                     G: ct.Constant[int], KEEP: ct.Constant[bool]):
     """Y[row tile ti] = silu(X @ gate^T) * (X @ up^T) with expert EXP[ti]: from the GPU pool (P, ST)
@@ -348,7 +380,7 @@ def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant
         nt_exp = 2 * I // BN
         kg = ct.num_tiles(X, 1, shape=(BM, G))   # groups per row: K / G
         if slot >= 0:
-            g, u = _gate_up_acc(X, P, ST, ti, slot * nt_exp + bn, slot * nt_exp + bn + I // BN, slot * kg, bn,
+            g, u = _gate_up_acc(X, P, ST, ti, slot * nt_exp + bn, slot * nt_exp + bn + I // BN, slot * (kg // 2), bn,
                                 I // BN + bn, kg, BM, BN, G)
         else:
             d = -1
@@ -361,11 +393,11 @@ def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant
             for t in range(kg // 2):
                 xlo = ct.load(X, (ti, 2 * t), shape=(BM, G))
                 xhi = ct.load(X, (ti, 2 * t + 1), shape=(BM, G))
-                glo, ghi = _w4_keep(HP, HS, t, e * nt_exp + bn, e * kg + 2 * t, bn, P, ST, dg, d * kg + 2 * t,
+                glo, ghi = _w4_keep(HP, HS, t, e * nt_exp + bn, e * (kg // 2) + t, bn, P, ST, dg, d * (kg // 2) + t,
                                     KEEP, G, BN)
                 g = ct.mma(xhi, ghi, ct.mma(xlo, glo, g))
-                ulo, uhi = _w4_keep(HP, HS, t, e * nt_exp + bn + I // BN, e * kg + 2 * t, I // BN + bn, P, ST, du,
-                                    d * kg + 2 * t, KEEP, G, BN)
+                ulo, uhi = _w4_keep(HP, HS, t, e * nt_exp + bn + I // BN, e * (kg // 2) + t, I // BN + bn, P, ST, du,
+                                    d * (kg // 2) + t, KEEP, G, BN)
                 u = ct.mma(xhi, uhi, ct.mma(xlo, ulo, u))
         gb = g.astype(ct.bfloat16).astype(ct.float32)
         ub = u.astype(ct.bfloat16).astype(ct.float32)
@@ -376,12 +408,13 @@ def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant
 def _down_acc(X, P, ST, r, nt, srow0, bn, kg, BM, BN, G):
     acc = ct.zeros((BM, BN), ct.float32)
     for t in range(kg // 2):
-        wlo, whi = _w4(P, ST, t, nt, srow0 + 2 * t, bn, G, BN)
+        wlo, whi = _w4_expert(P, ST, t, nt, srow0 + t, bn, G, BN)
         acc = ct.mma(ct.load(X, (r, 2 * t), shape=(BM, G)), wlo, acc)
         acc = ct.mma(ct.load(X, (r, 2 * t + 1), shape=(BM, G)), whi, acc)
     return acc
 
 
+# occupancy 3 and 2 hang the GPU here with KEEP (cuda-tile 1.8.1), also with f32 scales
 @ct.kernel(occupancy=4)
 def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N: int, BM: ct.Constant[int], BN: ct.Constant[int],
                  G: ct.Constant[int], KEEP: ct.Constant[bool]):
@@ -393,7 +426,7 @@ def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N: int, BM: ct.Constant[in
         slot = ct.load(SLOT, (e,), shape=())
         kg = ct.num_tiles(X, 1, shape=(BM, G))
         if slot >= 0:
-            acc = _down_acc(X, P, ST, ti, slot * (N // BN) + bn, slot * kg, bn, kg, BM, BN, G)
+            acc = _down_acc(X, P, ST, ti, slot * (N // BN) + bn, slot * (kg // 2), bn, kg, BM, BN, G)
         else:
             d = -1
             if KEEP:
@@ -401,7 +434,7 @@ def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N: int, BM: ct.Constant[in
             dt = ct.where(d >= 0, d * (N // BN) + bn, -1)
             acc = ct.zeros((BM, BN), ct.float32)
             for t in range(kg // 2):
-                wlo, whi = _w4_keep(HP, HS, t, e * (N // BN) + bn, e * kg + 2 * t, bn, P, ST, dt, d * kg + 2 * t,
+                wlo, whi = _w4_keep(HP, HS, t, e * (N // BN) + bn, e * (kg // 2) + t, bn, P, ST, dt, d * (kg // 2) + t,
                                     KEEP, G, BN)
                 acc = ct.mma(ct.load(X, (ti, 2 * t), shape=(BM, G)), wlo, acc)
                 acc = ct.mma(ct.load(X, (ti, 2 * t + 1), shape=(BM, G)), whi, acc)
@@ -470,7 +503,7 @@ def moe_fill_plan(exp, n_tiles, slot, spare, fill):
 
 def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
     """x_rows [A, K] bf16 -> out [A, I] bf16. Row tile ti (BM rows) uses expert exp[ti]; slot [E]:
-    its GPU slot or -1. pool = (packed [S * 2I, K / 2] u8, scales [S * K / G4, 2I] f32) on the GPU,
+    its GPU slot or -1. pool = (packed [S * 2I, K / 2] u8, scale pairs [S * K / G4 / 2, 2I] i32) on the GPU,
     host = the same layout for this layer's E experts in host memory (device-readable). dst: also store
     the experts read from there in these slots (moe_fill_plan)."""
     A, I = out.shape

@@ -30,7 +30,7 @@ Qwen4-35B-A3B is 113.6 GB in bf16. The GPU has 16 GB.
 | Part | Read per token | Lives in |
 |---|---|---|
 | Dense weights (attention, DeltaNet, hyper-connections, shared experts, LM head) | all of it, 2.4 GB in int8 | GPU |
-| 10,240 routed experts (40 layers x 256), plus 256 of the MTP layer | 8 per layer, 0.53 GB in int4 | GPU cache + pinned host memory |
+| 10,240 routed experts (40 layers x 256), plus 256 of the MTP layer | 8 per layer, 0.52 GB in int4 | GPU cache + pinned host memory |
 | Hashed n-gram table, 41 GB | 16 rows of 256 bytes | disk (checkpoint file) |
 | Token embedding | 1 row | host (memory-mapped checkpoint) |
 
@@ -48,6 +48,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [int8 dense, int4 expert weights](#1-weight-placement-and-quantization) | everything | makes the model fit |
 | [Expert GEMMs read misses from host memory](#reading-misses-in-place) | decode | step 21.6 -> 18.1 ms |
 | [Less workspace, more expert slots](#trimming-the-workspace) | everything that misses experts | 8 requests: 143 -> 158 tok/s; 1 request: 101 -> 104 |
+| [bf16 expert scales, in pairs](#expert-scales-in-bf16) | everything that misses experts, decode | 8 requests: 180 -> 200 tok/s; 1 request: 103 -> 109 |
 | [Expert GEMMs store the misses they read](#storing-misses-on-the-way) | decode | with the next row, 1 request: 85 -> 99 tok/s; 8 requests: 130 -> 138 |
 | [Draft only what is likely](#how-many-drafts) | 1 request | see above; sampling at temperature 1: 79 -> 96 tok/s |
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
@@ -73,11 +74,11 @@ Code: `kernels/gemm.py`, `kernels/qwen4.py`, `Weights` and `build_expert_cache` 
   The GEMM kernels scale each tile to bf16 just before multiplying, so int8 halves the bytes read and
   the result matches a bf16 GEMM on the dequantized weight. Routers, norms and the n-gram (PLE)
   projections stay bf16.
-- **Experts are int4** (`Q4Weight` layout, 1.67 MB each). Each group's scale minimizes the squared error
+- **Experts are int4** (`Q4Weight` layout, 1.62 MB each). Each group's scale minimizes the squared error
   over 13 clipping ratios, instead of coming from the largest value. That cuts the relative weight error
   from 12.1% to 10.4% at no cost at run time.
 - **The int4 experts are cached on disk** (17 GB). The first start quantizes them in about 3 minutes;
-  later starts only read them into pinned memory, about 15 s in all.
+  later starts only read them into pinned memory, about 16 s in all.
 - **The nibble layout follows the kernel**: one byte tile holds two whole groups, one in the low and one
   in the high nibbles, so unpacking needs no interleaving.
 
@@ -101,7 +102,7 @@ so a kernel never sees a half-written slot.
 
 ### Trimming the workspace
 
-GPU memory that is not set aside for something else holds experts, 1.67 MB each. These changes freed about 600 MB
+GPU memory that is not set aside for something else holds experts, 1.62 MB each (1.67 at the time). These changes freed about 600 MB
 for them, with bit-identical results.
 
 - **Prefill temporaries.** A chunk's memory peak was in the MTP pass that follows it, over the same tokens. Buffers
@@ -123,6 +124,29 @@ for them, with bit-identical results.
 | Second, at a fixed 6,000 and 6,079 slots | 79 (+1.3%) | 153 -> 158 tok/s |
 
 The number of slots, and with it the speed, also depends on what the desktop uses: 200 MB are 125 slots.
+
+### Expert scales in bf16
+
+In memory an expert's scales are bf16 instead of f32 (`pack_scales`), which makes it 3% smaller: 195 more slots.
+The files on disk keep f32, and the scales are rounded while they are read (1 s more at start).
+
+- **Quality.** Over 32,768 tokens of English, Korean and code the loss changed by +0.0012 +- 0.0013 (of 1.23), which
+  cannot be told from 0. The KL divergence from f32 scales is 0.014 over 4,096 tokens; reading the same text in
+  chunks of 192 instead of 256 already gives 0.009. The rounding error is at most 0.4% of a weight, next to about
+  10% from int4. Outputs are not bit-identical to those with f32 scales.
+- **Layout.** Loading the scales as bf16 rows made the 64-row gate/up GEMM of prefill 35% slower (3.6 -> 4.9 ms for
+  256 tiles). So the scales of a byte tile's two groups share one 32-bit word: one load instead of two.
+- **Load order and `occupancy`.** With the scales loaded first and `occupancy=3` instead of 4, the gate/up GEMM of a
+  decode step takes 21 instead of 27 us, and none of the tile sizes got slower. The down GEMM keeps 4: with 3 or 2 its
+  variant that also stores misses **hangs the GPU** (cuda-tile 1.8.1, with f32 scales too).
+
+| | `main` before | bf16 pairs |
+|---|---|---|
+| Expert slots | 6,437, 6,449 | 6,632, 6,644 |
+| 1 request, greedy | 103.5, 103.4 tok/s | 107.9, 110.2 tok/s |
+| 8 requests | 179.8, 180.1 tok/s | 200.2, 200.8 tok/s |
+
+At a fixed 6,336 slots, 8 requests went from 173 to 182 tok/s, so about half of the gain is the kernels'.
 
 ### Storing misses on the way
 
@@ -496,7 +520,7 @@ Candidates for further work, from profiles taken along the way:
 - **One request**: almost all of a step is GPU time. Fewer bytes per token (lower-bit dense weights) or
   better drafts would help most.
 - **Many requests**: expert misses over PCIe. More cache slots help directly: 5% more gave 8 requests
-  10%. Storing expert scales in bf16 would give about 3% more.
+  10%.
 - **Prefill**: the expert GEMMs take about half of a chunk. Short prompts still wait
   mostly for PCIe: fewer or smaller misses are what would help them. At 28K tokens of context,
   attention and key selection add about a fifth.

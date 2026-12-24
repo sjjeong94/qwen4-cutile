@@ -28,10 +28,9 @@ def _embedding_w8(ids, E, ST, Out, BH: ct.Constant[int], G: ct.Constant[int]):
     ct.store(Out, (t, c), tile=row.astype(Out.dtype))
 
 
-def embedding(ids: DeviceTensor, table, out: DeviceTensor):
+def embedding(ids: DeviceTensor, table, out: DeviceTensor, BH: int = 512):
     """out[t] = table[ids[t]]; table is a DeviceTensor or an int8 gemm.QWeight (rows dequantized)."""
     T, H = out.shape
-    BH = 512
     if hasattr(table, "scale"):
         from qwen4_cutile.kernels.gemm import GROUP
         launch(_embedding_w8, (T, ct.cdiv(H, BH)), ids, table.q, table.scale, out, BH, GROUP)

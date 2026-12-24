@@ -27,8 +27,9 @@ def cos_rows(a, b):
 class Qwen4PrefixTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from qwen4_cutile.engine.engine import EngineConfig
         from qwen4_cutile.model.qwen4 import Qwen4Model
-        cls.model = Qwen4Model(MODEL, reserve_bytes=3 * 2**30)
+        cls.model = Qwen4Model(MODEL, weight_dtype=EngineConfig.weight_dtype, reserve_bytes=3 * 2**30)
 
     @classmethod
     def tearDownClass(cls):

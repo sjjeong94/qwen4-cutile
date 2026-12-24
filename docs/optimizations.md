@@ -60,6 +60,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [More blocks for the hyper-connection kernels](#hyper-connection-kernels) | decode | 16.1 -> 15.3 ms per one-token step |
 | [Copy each missing expert once, some a layer ahead](#missing-experts) | prefill | 1K prompt: 0.71 -> 0.54 s; 8K prompt: 3.7 -> 3.1 s |
 | [Keep only the experts a prompt uses often](#which-experts-stay-cached) | prefill, decode after it | 8K prompt: 8.5-9.1 -> 5.3-5.5 s; decode after 512 tokens: 84 -> 100 tok/s |
+| [int8 activations](#int8-activations) | prefill | 8K prompt: 2.8 -> 2.0 s |
 | [4096-token chunks](#chunk-size) | prefill | 8K prompt: 6.1 -> 5.0 s |
 | [N-gram rows read ahead](#6-host-lookups) | prefill, 1 request | 8K prompt: 5.0 -> 4.3 s; decode +3% to +6% |
 | [Attention over selected keys only](#5-attention-and-long-contexts) | long contexts | 0.17 -> 0.04 ms per layer at 30K tokens |
@@ -73,7 +74,7 @@ Three resources limit speed, and each optimization targets one of them:
 Code: `kernels/gemm.py`, `kernels/qwen4.py`, `Weights` and `build_expert_cache` in `model/qwen4.py`.
 
 - **Dense weights are int8** (`QWeight`): symmetric, one scale per output row and group of 128 inputs.
-  The GEMM kernels scale each tile to bf16 just before multiplying, so int8 halves the bytes read and
+  In decode the GEMM kernels scale each tile to bf16 just before multiplying, so int8 halves the bytes read and
   the result matches a bf16 GEMM on the dequantized weight. Routers, norms and the n-gram (PLE)
   projections stay bf16.
 - **Experts are int4** (`Q4Weight` layout, 1.62 MB each). Each group's scale minimizes the squared error
@@ -372,6 +373,50 @@ A prefill step processes up to 4,096 tokens (`--max-num-batched-tokens`). Larger
 on each expert, so an uncached expert crosses PCIe fewer times per prompt. The costs are about 240 fewer
 expert slots (more workspace) and longer pauses for requests that are decoding.
 
+### Int8 activations
+
+Code: `A8_ROWS` and `quantize_act` in `kernels/gemm.py`, `_moe_gate_up_a8w4` and `_moe_down_a8w4` in `kernels/qwen4.py`.
+
+The GPU's tensor cores multiply int8 several times faster than bf16. A prefill GEMM works on many tokens per weight and is
+bound by the multiplication, so prefill steps round the activations to int8 as well: one scale per row and group of
+128 values. Weights stay as they are. Decode steps are bound by reading the weights and keep bf16 activations.
+
+- **Quantized once.** A layer's input is quantized per token, before its rows are gathered for the experts (8 per
+  token). The gate/up GEMM writes int8 directly for the down GEMM. No more memory than before (529 MiB per 4,096-token
+  chunk).
+- **Every prefill step, however short.** int8 only for more than 256 tokens was as fast, but then the few tokens left
+  after a prefix cache hit were computed in another way than in the whole prompt, and answers could depend on the cache.
+  Now they are bit-identical, as with bf16.
+- **One layer keeps bf16 activations**: the up projection of the hyper-connections. It caused 4/5 of the KL divergence of
+  all layers together (0.0022 of 0.0029 in English, 0.0061 of 0.0073 in Korean, with the same expert choices). bf16
+  there costs 0.01 s of the 2 s for 8,192 tokens.
+
+| | `--weight-dtype int8` | `w8a8` (default) |
+|---|---|---|
+| Gate/up GEMM, 256 tiles of 64 rows | 3.67 ms | 1.05 ms |
+| 128-token prompt | 0.136 s | 0.112 s |
+| 1,024 tokens | 0.44 s | 0.38 s |
+| 8,192 tokens | 2.80 s | 1.99 s |
+
+(Prefill step only, n-gram rows in the page cache.)
+
+**Quality.** The model predicts text as well as before, but not bit-identically: the distributions move about 1.5 times
+as much as by computing the prompt in chunks of 512 instead of 1,024 tokens. Prompts of 20K tokens, 2,560 positions each:
+
+| Against `int8` | Loss (NLL) | KL divergence | Same top token | KL of the other chunk size |
+|---|---|---|---|---|
+| English | 1.033 (-0.004 +- 0.003) | 0.010 | 96.6% | 0.007 |
+| Code | 0.816 (+0.000 +- 0.004) | 0.011 | 97.1% | 0.008 |
+| Korean | 2.733 (-0.001 +- 0.007) | 0.029 | 92.4% | 0.020 |
+
+Of 240 numbers hidden in [long documents](#similar-facts-in-long-documents) (72K to 104K tokens) it finds 215, with
+`int8` 209: 10 fixed, 4 broken.
+
+4-bit activations (NVFP4: E2M1 values, a scale per 16) make the gate/up GEMM twice as fast again, 0.49 ms, but cost
+quality: KL 0.026 in English, 0.023 in code and 0.100 in Korean, where int8 had 0.010, 0.010 and 0.027 (a smaller test of
+an earlier version, 1,280 positions each). The idea of quantized activations in prefill is from [Basalt](https://github.com/jesdga95/basalt), which uses that
+format.
+
 ### Missing experts
 
 Code: `begin_prefill`, `ensure`, `prefetch`, `end_prefill` of `ExpertStore`; `_moe` in `model/qwen4.py`.
@@ -654,8 +699,7 @@ The defaults favor quality and one to a few requests.
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
 | `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality [close to bf16](#contexts-beyond-the-gpu) in English, Korean and code; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
 
-`--weight-dtype w8a8` is the default, but the Qwen4 kernels have no int8 activations yet: it runs as
-`int8`.
+`--weight-dtype w8a8` is the default. `int8` keeps [bf16 activations](#int8-activations) in prefill.
 
 ### Dense weights in int4
 
@@ -695,6 +739,6 @@ Candidates for further work, from profiles taken along the way:
   better drafts would help most.
 - **Many requests**: expert misses over PCIe. More cache slots help directly: 5% more gave 8 requests
   10%.
-- **Prefill**: the expert GEMMs take about half of a chunk. Short prompts still wait
+- **Prefill**: the GEMMs take about half of a chunk's GPU time, attention an eighth. Short prompts still wait
   mostly for PCIe: fewer or smaller misses are what would help them. At 28K tokens of context,
   attention and key selection add about a fifth.

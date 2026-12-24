@@ -18,7 +18,7 @@ Layouts
 import cuda.tile as ct
 import numpy as np
 
-from qwen4_cutile.kernels.gemm import G4, GROUP, Q4Weight, QWeight, _w8_tile, matmul
+from qwen4_cutile.kernels.gemm import G4, GROUP, Q4Weight, QAct, QWeight, _w8_tile, matmul, q8
 from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.safetensors_io import f32_to_bf16
 from qwen4_cutile.runtime.tensor import DeviceTensor
@@ -190,7 +190,7 @@ def matmul_hc_mix(m: DeviceTensor, w, hn: DeviceTensor, out: DeviceTensor, n_tok
     """hc_mix of the up projection u = m @ w^T. With up to 16 rows and an int8 weight both are one kernel with
     the same result: 11.8 us vs 11.5 + 6.9."""
     T, H = out.shape
-    if T <= 16 and isinstance(w, QWeight) and not w.a8:
+    if T <= 16 and isinstance(w, QWeight):
         launch(_matmul_w8_hc_mix, H // 32, m, w.q, w.scale, hn, out, H, NS, 16, 32)
     else:
         hc_mix(matmul(m, w, DeviceTensor.empty((T, NS * H), "f32")), hn, out, n_tokens, NS)
@@ -501,21 +501,87 @@ def moe_fill_plan(exp, n_tiles, slot, spare, fill):
     return dst
 
 
+# The same GEMMs with int8 activations (gemm.QAct), for prefill: the tensor cores multiply int8 several times
+# faster than bf16, and a row tile of many tokens is bound by that and not by reading the weights.
+@ct.function
+def _a8w4_acc(XQ, SX, P, ST, r, nt, srow, sn, t, BM, BN, acc):
+    """acc + the two groups of K tile t: byte tile (t, nt), scale pairs at row srow + t, column tile sn."""
+    b = ct.load(P, (t, nt), shape=(G4, BN), order=(1, 0)).astype(ct.int32)
+    s = ct.load(ST, (srow + t, sn), shape=(1, BN))
+    zero = ct.zeros((BM, BN), ct.int32)
+    lo = ct.mma(ct.load(XQ, (r, 2 * t), shape=(BM, G4)), (ct.bitwise_and(b, 15) - 8).astype(ct.int8), zero)
+    hi = ct.mma(ct.load(XQ, (r, 2 * t + 1), shape=(BM, G4)), (ct.bitwise_rshift(b, 4) - 8).astype(ct.int8), zero)
+    slo = ct.load(SX, (r, 2 * t), shape=(BM, 1)) * ct.bitcast(ct.bitwise_lshift(s, 16), ct.float32)
+    shi = ct.load(SX, (r, 2 * t + 1), shape=(BM, 1)) * ct.bitcast(ct.bitwise_and(s, -65536), ct.float32)
+    return acc + lo.astype(ct.float32) * slo + hi.astype(ct.float32) * shi
+
+
+@ct.kernel(occupancy=2)
+def _moe_gate_up_a8w4(XQ, SX, EXP, SLOT, P, ST, HP, HS, YQ, YS, I: int, BM: ct.Constant[int], BN: ct.Constant[int]):
+    """_moe_gate_up_w4 with int8 activations in and out (YQ, YS: a column tile is one group)."""
+    bn = ct.bid(0)
+    ti = ct.bid(1)
+    e = ct.load(EXP, (ti,), shape=())
+    slot = ct.load(SLOT, (e,), shape=())
+    up = I // BN
+    kt = ct.num_tiles(XQ, 1, shape=(BM, 2 * G4))
+    g = ct.zeros((BM, BN), ct.float32)
+    u = ct.zeros((BM, BN), ct.float32)
+    if slot >= 0:
+        for t in range(kt):
+            g = _a8w4_acc(XQ, SX, P, ST, ti, slot * 2 * up + bn, slot * kt, bn, t, BM, BN, g)
+            u = _a8w4_acc(XQ, SX, P, ST, ti, slot * 2 * up + up + bn, slot * kt, up + bn, t, BM, BN, u)
+    else:
+        for t in range(kt):
+            g = _a8w4_acc(XQ, SX, HP, HS, ti, e * 2 * up + bn, e * kt, bn, t, BM, BN, g)
+            u = _a8w4_acc(XQ, SX, HP, HS, ti, e * 2 * up + up + bn, e * kt, up + bn, t, BM, BN, u)
+    q, s = q8(g / (1.0 + ct.exp(-g)) * u)
+    ct.store(YQ, (ti, bn), tile=q.astype(ct.int8))
+    ct.store(YS, (ti, bn), tile=s)
+
+
+@ct.kernel(occupancy=2)
+def _moe_down_a8w4(XQ, SX, EXP, SLOT, P, ST, HP, HS, Y, N: int, BM: ct.Constant[int], BN: ct.Constant[int]):
+    bn = ct.bid(0)
+    ti = ct.bid(1)
+    e = ct.load(EXP, (ti,), shape=())
+    slot = ct.load(SLOT, (e,), shape=())
+    kt = ct.num_tiles(XQ, 1, shape=(BM, 2 * G4))
+    acc = ct.zeros((BM, BN), ct.float32)
+    if slot >= 0:
+        for t in range(kt):
+            acc = _a8w4_acc(XQ, SX, P, ST, ti, slot * (N // BN) + bn, slot * kt, bn, t, BM, BN, acc)
+    else:
+        for t in range(kt):
+            acc = _a8w4_acc(XQ, SX, HP, HS, ti, e * (N // BN) + bn, e * kt, bn, t, BM, BN, acc)
+    ct.store(Y, (ti, bn), tile=acc.astype(Y.dtype))
+
+
 def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
     """x_rows [A, K] bf16 -> out [A, I] bf16. Row tile ti (BM rows) uses expert exp[ti]; slot [E]:
     its GPU slot or -1. pool = (packed [S * 2I, K / 2] u8, scale pairs [S * K / G4 / 2, 2I] i32) on the GPU,
     host = the same layout for this layer's E experts in host memory (device-readable). dst: also store
-    the experts read from there in these slots (moe_fill_plan)."""
+    the experts read from there in these slots (moe_fill_plan). x_rows and out may both be QActs instead
+    (int8 activations; without dst)."""
     A, I = out.shape
+    if isinstance(x_rows, QAct):
+        assert dst is None
+        launch(_moe_gate_up_a8w4, (I // GROUP, n_tiles), x_rows.q, x_rows.sx, exp, slot, *pool, *host, out.q, out.sx, I,
+               BM, GROUP)
+        return
     BN = 64
     launch(_moe_gate_up_w4, (I // BN, n_tiles), x_rows, exp, slot, *pool, *host,
            exp if dst is None else dst, out, I, BM, BN, G4, dst is not None)
 
 
 def moe_down(h_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
-    """h_rows [A, I] bf16 -> out [A, N] bf16 (pools as moe_gate_up, N = H)."""
+    """h_rows [A, I] bf16 or QAct -> out [A, N] bf16 (pools as moe_gate_up, N = H)."""
     A, N = out.shape
     BN = 64
+    if isinstance(h_rows, QAct):
+        assert dst is None
+        launch(_moe_down_a8w4, (N // BN, n_tiles), h_rows.q, h_rows.sx, exp, slot, *pool, *host, out, N, BM, BN)
+        return
     launch(_moe_down_w4, (N // BN, n_tiles), h_rows, exp, slot, *pool, *host,
            exp if dst is None else dst, out, N, BM, BN, G4, dst is not None)
 

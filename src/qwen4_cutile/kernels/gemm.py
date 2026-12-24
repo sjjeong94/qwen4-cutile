@@ -60,7 +60,7 @@ def matmul_silu_mul(x: "DeviceTensor | QAct", w_gate_up: "DeviceTensor | QWeight
     x may be a QAct for a W8A8 weight; qout (W8A8 weight only): return out as a QAct instead."""
     M, K = x.shape
     I = w_gate_up.shape[0] // 2
-    if isinstance(w_gate_up, QWeight) and w_gate_up.a8:
+    if isinstance(w_gate_up, QWeight) and w_gate_up.a8 and (M > A8_ROWS or isinstance(x, QAct)):
         a = quantize_act(x)
         BM, BN, G = _a8_tiles(M, fused=True)
         if qout:
@@ -245,6 +245,9 @@ class QAct:
     def shape(self):
         return self.q.shape
 
+    def __getitem__(self, rows: slice) -> "QAct":
+        return QAct(self.q[rows], self.sx[rows])
+
 
 def quantize_act(x: "DeviceTensor | QAct") -> QAct:
     """x [M, K] bf16 -> QAct (already quantized activations pass through)."""
@@ -311,22 +314,20 @@ def _matmul_nt_silu_mul_a8(XQ, SX, W, ST, Y, YQ, YS, I: int, BM: ct.Constant[int
 
 
 A8_TILES = None   # (BM, BN, G) override for sweeps
+# Rows above which a W8A8 weight's GEMMs quantize the activations: every prefill step and no decode step, where
+# reading the weights is what takes the time. A higher limit would compute the rest of a prompt after a prefix
+# cache hit in another way than the whole prompt. (The tile sizes do not matter: the int8 products are exact.)
+A8_ROWS = 16
 
 
-def _a8_tiles(M, fused=False, N=None):
-    if A8_TILES:
-        return A8_TILES
-    if M <= 16:   # decode
-        return 16, 64, 1
-    if M <= 32:
-        return 32, (64 if fused else 128), 4
-    return 64, (64 if fused else 128), 4
+def _a8_tiles(M, fused=False):
+    return A8_TILES or ((32 if M <= 32 else 64), (64 if fused else 128), 4)
 
 
 @dataclass
 class QWeight:
     """int8 weight [N, K] with float32 scales ST [K / GROUP, N]: W[n, k] ~= q[n, k] * ST[k // GROUP, n].
-    a8: GEMMs with it quantize the activations too (W8A8, see quantize_act)."""
+    a8: GEMMs of more than A8_ROWS rows quantize the activations too (W8A8, see quantize_act)."""
     q: DeviceTensor
     scale: DeviceTensor
     a8: bool = False
@@ -477,9 +478,9 @@ def matmul(x: "DeviceTensor | QAct", w: "DeviceTensor | QWeight | Q4Weight", out
     N = w.shape[0]
     if out is None:
         out = DeviceTensor.empty((M, N), "bf16")
-    if isinstance(w, QWeight) and w.a8:
+    if isinstance(w, QWeight) and w.a8 and (M > A8_ROWS or isinstance(x, QAct)):
         a = quantize_act(x)
-        BM, BN, G = _a8_tiles(M, N=N)
+        BM, BN, G = _a8_tiles(M)
         launch(_matmul_nt_a8, (ct.cdiv(N, BN) * ct.cdiv(M, BM), 1, 1), a.q, a.sx, w.q, w.scale, out, BM, BN, G)
         return out
     assert not isinstance(x, QAct), "quantized activations need a W8A8 weight"

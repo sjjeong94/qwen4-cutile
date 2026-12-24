@@ -26,7 +26,7 @@ group (kernels/indexer.py). Below that every key is selected, so the indexer onl
 Prefix caching (engine/prefix_cache.py): snapshots hold the GDN conv and recurrent state and the PLE
 conv state; the n-gram context is rebuilt from the prompt (Qwen4Cache.load_host_state).
 
-Not yet: vision and W8A8 activations (w8a8 runs as int8).
+Not yet: vision.
 """
 
 import copy
@@ -46,7 +46,7 @@ from cuda.core import Buffer, LegacyPinnedMemoryResource
 from qwen4_cutile.kernels import attention, elementwise, gdn, indexer, norm
 from qwen4_cutile.kernels import qwen4 as Q
 from qwen4_cutile.kernels.common import pad16
-from qwen4_cutile.kernels.gemm import G4, Q4Weight, QWeight, matmul, matmul_silu_mul
+from qwen4_cutile.kernels.gemm import A8_ROWS, G4, GROUP, Q4Weight, QAct, QWeight, matmul, matmul_silu_mul, quantize_act
 from qwen4_cutile.model.config import Qwen4Config
 from qwen4_cutile.model.batch import PREFILL_BQ, ForwardBatch, StepResult, select_rows
 from qwen4_cutile.runtime import device as dev
@@ -589,13 +589,14 @@ class ExpertStore:
 class Weights:
     def __init__(self, cfg: Qwen4Config, model_dir, weight_dtype: str = "int8", keep_bf16=(), int4=(),
                  load_mtp: bool = False):
-        """weight_dtype: dense layers in int8 (weight-only, bf16 activations) or bf16. "w8a8" runs as
-        int8 (the Qwen4 kernels take no int8 activations yet). Routers, norms and the PLE projections
+        """weight_dtype: dense layers in int8 (weight-only, bf16 activations), "w8a8" (int8, and int8
+        activations in prefill steps: gemm.A8_ROWS) or bf16. Routers, norms and the PLE projections
         stay bf16."""
         assert weight_dtype in ("bf16", "int8", "w8a8"), weight_dtype
         st = self.st = SafetensorsDir(model_dir)
         keep_bf16 = set(keep_bf16) | set(filter(None, os.environ.get("SERVE_QWEN4_KEEP_BF16", "").split(",")))
-        q8 = QWeight.quantize if weight_dtype != "bf16" else (lambda w: w)
+        a8 = weight_dtype == "w8a8"
+        q8 = (lambda w: QWeight.quantize(w, a8)) if weight_dtype != "bf16" else (lambda w: w)
 
         # int4: groups in int4 (MSE scales, like the experts) instead of int8
         int4 = set(int4) | set(filter(None, os.environ.get("SERVE_QWEN4_DENSE_INT4", "").split(",")))
@@ -621,8 +622,11 @@ class Weights:
         def hc(p, combine=True):
             names = [p + "input_mix_weight_down.weight"] + ([p + "block_inject_weight.weight"] if combine else [])
             qh = quant_for("hc")
-            return {"norm": up(p + "hc_norm.weight"), "dc": qh(cat(names, DC if combine else None)),
-                    "up": qh(up(p + "input_mix_weight_up.weight"))}
+            hcw = {"norm": up(p + "hc_norm.weight"), "dc": qh(cat(names, DC if combine else None)),
+                   "up": qh(up(p + "input_mix_weight_up.weight"))}
+            if isinstance(hcw["up"], QWeight):
+                hcw["up"].a8 = False    # its int8 activations caused 4/5 of the KL divergence of all layers'
+            return hcw
 
         H = cfg.hidden_size
         self.rows = RowReader()
@@ -671,6 +675,8 @@ class Weights:
             m.update(pre_e=up("mtp.pre_fc_norm_embedding.weight"), pre_h=up("mtp.pre_fc_norm_hidden.weight"),
                      fc_e=q8(up("mtp.fc_embedding.weight")), fc_h=q8(up("mtp.fc_hidden.weight")),
                      mixer=hc("mtp.hyper_connection_mixer.", combine=False))
+            if a8:
+                m["fc_h"].a8 = False     # 4 rows per token: more than A8_ROWS in decode as well
         dev.sync()
 
     @staticmethod
@@ -956,6 +962,7 @@ class Qwen4Model:
         self.cfg = c = cfg or Qwen4Config.from_model_dir(model_dir)
         t = time.perf_counter()
         self.w = Weights(c, model_dir, weight_dtype, load_mtp=load_mtp)
+        self.a8 = weight_dtype == "w8a8"
         log.info("dense weights loaded in %.1f s", time.perf_counter() - t)
         self.experts = ExpertStore(c, model_dir, self.w.st, mtp=load_mtp)
         dev.trim()
@@ -1245,7 +1252,10 @@ class Qwen4Model:
         idx = st.routes_dev[i].view(T, K) if decode else DT.empty((T, K), "i32")
         wt = DT.empty((T, K), "f32")
         Q.router_topk(logits, idx, wt, nT, E)
-        ys = matmul(matmul_silu_mul(h, L["sh_gate_up"]), L["sh_down"])   # shared expert
+        a8 = self.a8 and T > A8_ROWS          # int8 activations, quantized once for all the experts
+        hq = quantize_act(h) if a8 else None
+        gu = L["sh_gate_up"]
+        ys = matmul(matmul_silu_mul(hq if a8 and getattr(gu, "a8", False) else h, gu), L["sh_down"])   # shared expert
         slot, pool_gu, pool_dn, host_gu, host_dn = st.layer(i)
         if decode:
             BM = 16
@@ -1280,10 +1290,18 @@ class Qwen4Model:
             p = np.zeros((T, K), np.int32)
             p.reshape(-1)[order] = rowpos
             rows, pos = DT.from_numpy(r, sync=False), DT.from_numpy(p, sync=False)
-        h1 = DT.empty((A, I), "bf16")
-        xr = DT.empty((A, H), "bf16")
-        elementwise.embedding(rows[:A], h, xr)   # row gather
-        eo = xr            # a tile's inputs are dead once its gate/up GEMM has run: down writes over them
+        # a tile's inputs are dead once its gate/up GEMM has run: down writes over them
+        eo = DT.empty((A, H), "bf16")
+        if a8:
+            # the int8 rows lie in the second half of eo: rows a .. b of the output end at byte 2 * b * H, the
+            # inputs from row b on start at (A + b) * H, and the groups below go from the first row to the last
+            h1 = QAct.empty(A, I)
+            xr = QAct(DT(eo.buf, eo.ptr + A * H, (A, H), (H, 1), "i8"), DT.empty((A, H // GROUP), "f32"))
+            elementwise.embedding(rows[:A], hq.q, xr.q)
+            elementwise.embedding(rows[:A], hq.sx, xr.sx, BH=H // GROUP)
+        else:
+            h1, xr = DT.empty((A, I), "bf16"), eo
+            elementwise.embedding(rows[:A], h, xr)   # row gather
         if decode:
             dst = Q.moe_fill_plan(exp, nt, slot, st.spare_dev[i], st.fill_dev[i]) if i < st.main_layers else None
             Q.moe_gate_up(xr, exp, nt, slot, pool_gu, host_gu, h1, BM, dst)

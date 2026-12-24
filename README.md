@@ -34,6 +34,7 @@ prefix caching, 32K context by default (tested up to 128K with
 ## Performance (RTX 5060 Ti 16 GB)
 
 - Single-stream decode: ~115 tok/s with MTP, ~73 without
+- Time to first token: 0.4 s for 1,000 tokens, 2.0 s for 8,000
 - Second turn over a 30K-token document: 0.22 s to first token, because of prefix caching
 
 How it gets there, the settings that trade quality or latency for speed, and what did not work:

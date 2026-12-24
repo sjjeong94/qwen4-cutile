@@ -46,7 +46,8 @@ def main(argv=None):
     p.add_argument("--spec2-max-batch", type=int, default=8,
                    help="use more than 1 draft only while at most this many requests are running")
     p.add_argument("--weight-dtype", choices=["w8a8", "int8", "bf16"], default="w8a8",
-                   help="linear layer weights (int8: weight-only, a scale per output row and 128 inputs; half the memory)")
+                   help="linear layers (int8: weights with a scale per output row and 128 inputs, half the memory; "
+                        "w8a8: also int8 activations in prefill, which makes it faster)")
     p.add_argument("--kv-cache-dtype", choices=["bf16", "fp8"], default="bf16",
                    help="full-attention KV cache storage (fp8: e4m3, twice the tokens)")
     p.add_argument("--gdn-state-dtype", choices=["bf16", "f32"], default="bf16",

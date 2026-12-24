@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from qwen4_cutile.kernels import qwen4 as Q
-from qwen4_cutile.kernels.gemm import G4, Q4Weight, QWeight, matmul
+from qwen4_cutile.kernels.gemm import A8_ROWS, G4, GROUP, Q4Weight, QAct, QWeight, matmul, matmul_silu_mul, quantize_act
 from qwen4_cutile.model import qwen4_reference as R
 from qwen4_cutile.runtime.safetensors_io import bf16_to_f32, f32_to_bf16
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
@@ -21,6 +21,13 @@ def bf(x):
 
 def randn(*shape, scale=1.0):
     return bf(rng.standard_normal(shape).astype(np.float32) * scale)
+
+
+def fake8(x):
+    """x after a round trip through int8 activations (gemm.quantize_act)."""
+    g = np.asarray(x, np.float32).reshape(*x.shape[:-1], -1, GROUP)
+    m = np.maximum(np.abs(g).max(-1, keepdims=True), 1e-30)
+    return (np.clip(np.floor(g * (127 / m) + 0.5), -127, 127) * (m / 127)).reshape(x.shape)
 
 
 def up(x, dtype="bf16"):
@@ -123,6 +130,18 @@ class Qwen4KernelTest(unittest.TestCase):
             ref = g / (1 + np.exp(-g)) * gu[:, 512:]
             self.assertClose(matmul_silu_mul(xg, wg).numpy(), ref, 2e-2)
 
+    def test_w8a8(self):
+        """A W8A8 weight quantizes the activations of more than A8_ROWS rows, and only those."""
+        w, gu = QWeight.quantize(up(randn(272, H, scale=0.03)), True), QWeight.quantize(up(randn(1024, H, scale=0.03)), True)
+        W, GU = w.dequantize_host(), gu.dequantize_host()
+        for M in (A8_ROWS, A8_ROWS + 16):
+            x = randn(M, H)
+            xr = fake8(x) if M > A8_ROWS else x
+            out = matmul(up(x), w, DT.empty((M, 272), "f32")).numpy()
+            self.assertClose(out, xr @ W.T, 1e-4 if M > A8_ROWS else 1e-2)
+            g = xr @ GU.T
+            self.assertClose(matmul_silu_mul(up(x), gu).numpy(), R.silu(g[:, :512]) * g[:, 512:], 2e-2)
+
     def test_moe_align_decode(self):
         """Pairs grouped by expert in order of first use, one BM-row tile each, unused tiles -1."""
         K, BM, T = 8, 16, 16
@@ -170,7 +189,8 @@ class Qwen4KernelTest(unittest.TestCase):
 
     def test_moe(self):
         """int4 expert GEMMs, experts from GPU slots or (not cached) from pinned host memory, grouped
-        rows (prefill) and one row tile per (token, choice) (decode), then the weighted combine."""
+        rows (prefill, also with int8 activations) and one row tile per (token, choice) (decode), then the
+        weighted combine."""
         from qwen4_cutile.model.qwen4 import pinned
         T, K, I, E, S = 5, 8, 512, 12, 6
         def quantize(w):      # bf16 scales, as ExpertStore keeps them
@@ -199,16 +219,16 @@ class Qwen4KernelTest(unittest.TestCase):
         wt = rng.random((T, K)).astype(np.float32)
         ys = randn(T, H)
         L = rng.standard_normal((T, 272)).astype(np.float32)
-        ref = np.zeros((T, H), np.float32)
-        for t in range(T):
-            for k in range(K):
-                e = idx[t, k]
-                g = x[t] @ q_gu[e].dequantize_host().T
-                hh = bf(R.silu(bf(g[:I])) * bf(g[I:]))
-                ref[t] += wt[t, k] * (hh @ q_dn[e].dequantize_host().T)
-        ref += R.sigmoid(L[:, 256:257]) * ys
+        refs = {}
+        for a8, act in ((False, bf), (True, fake8)):
+            ref = refs[a8] = R.sigmoid(L[:, 256:257]) * ys
+            for t in range(T):
+                for k in range(K):
+                    e = idx[t, k]
+                    g = act(x[t]) @ q_gu[e].dequantize_host().T
+                    ref[t] += wt[t, k] * (act(R.silu(g[:I]) * g[I:]) @ q_dn[e].dequantize_host().T)
         layouts = []
-        for BM in (16, 32):    # grouped: each expert's rows together, padded to BM
+        for BM in (16, 32, 64):    # grouped: each expert's rows together, padded to BM
             rows, exp, pos = [], [], np.zeros((T, K), np.int32)
             for e in np.unique(idx):
                 r0 = len(rows)
@@ -217,21 +237,24 @@ class Qwen4KernelTest(unittest.TestCase):
                     rows.append(t)
                 rows += [0] * (-len(rows) % BM)
                 exp += [e] * ((len(rows) - r0) // BM)
-            layouts.append((BM, rows, exp, pos))
+            layouts.append((BM, rows, exp, pos, False))
+        layouts.append((64, rows, exp, pos, True))
         layouts.append((16, np.repeat(np.arange(T * K) // K, 16), idx.reshape(-1),   # one tile per pair
-                        (np.arange(T * K) * 16).reshape(T, K)))
-        for BM, rows, exp, pos in layouts:
+                        (np.arange(T * K) * 16).reshape(T, K), False))
+        for BM, rows, exp, pos, a8 in layouts:
             A = len(rows)
             ex = up(np.concatenate([np.asarray(exp, np.int32), np.zeros(-len(exp) % 16, np.int32)]), "i32")
             sl = up(slot, "i32")
-            h1 = DT.empty((A, I), "bf16")
-            Q.moe_gate_up(up(x[rows]), ex, len(exp), sl, pool_gu, host_gu, h1, BM)
+            h1, xr = DT.empty((A, I), "bf16"), up(x[rows])
+            if a8:
+                h1, xr = QAct.empty(A, I), quantize_act(xr)
+            Q.moe_gate_up(xr, ex, len(exp), sl, pool_gu, host_gu, h1, BM)
             eo = DT.empty((A, H), "bf16")
             Q.moe_down(h1, ex, len(exp), sl, pool_dn, host_dn, eo, BM)
             out = DT.empty((T, H), "bf16")
             Q.moe_combine(eo, up(np.asarray(pos, np.int32), "i32"), up(wt, "f32"), up(ys), up(L, "f32"), out, T,
                           256)
-            self.assertClose(out.numpy(), ref, 2e-2)
+            self.assertClose(out.numpy(), refs[a8], 1e-2 if a8 else 2e-2)
 
         # decode, storing the experts read from host memory: slots S .. S + NS - 1 of a larger pool are spare
         NS = 4

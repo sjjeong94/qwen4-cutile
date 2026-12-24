@@ -500,6 +500,11 @@ Keeping the blocks on the host costs 11% of the time to the first token and 14% 
 (fp8 in both places, same output tokens). The misses are mostly numbers of a similarly named object; at 97K tokens
 bf16 on the GPU misses some as well (131 of 144 found, fp8 133).
 
+fp8 against bf16, both on the GPU, in Korean (an encyclopedia and novels): 101 and 102 of 120 numbers found in
+documents of 72K tokens. The likelihood of the next token is the same within the error at 28K and 64K tokens
+(2.863 +- 0.006 and 2.867 at 64K), and the distributions differ about as much as those of bf16 with prompt chunks of
+2,048 instead of 4,096 tokens (KL 0.020 and 0.019).
+
 Other requests run in between, see [Long prompts next to other requests](#long-prompts-next-to-other-requests).
 
 The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, cached
@@ -622,7 +627,7 @@ The defaults favor quality and one to a few requests.
 | `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
 | `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
-| `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality close to bf16 in English and code, not tested in other languages; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
+| `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality [close to bf16](#contexts-beyond-the-gpu) in English, Korean and code; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
 
 `--weight-dtype w8a8` is the default, but the Qwen4 kernels have no int8 activations yet: it runs as
 `int8`.

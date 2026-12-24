@@ -41,7 +41,8 @@ class BlockPool:
     def __len__(self):
         return len(self.free)
 
-    def alloc(self, n: int) -> list[int]:
+    def alloc(self, n: int, long: bool = False) -> list[int]:
+        """long: for a request too long for the GPU's part of the blocks (TieredPool)."""
         assert n <= len(self.free)
         out = [self.free.popleft() for _ in range(n)]
         for b in out:
@@ -59,6 +60,9 @@ class BlockPool:
             if self.ref[b] == 0:
                 self.free.append(b)
 
+    def lend_idle(self):
+        """(LendingPool)"""
+
 
 class LendingPool(BlockPool):
     """A BlockPool that lends its unused blocks to the model's expert cache (ExpertStore.lend, reclaim). Lent
@@ -73,7 +77,7 @@ class LendingPool(BlockPool):
     def __len__(self):
         return len(self.free) + self.lent
 
-    def alloc(self, n: int) -> list[int]:
+    def alloc(self, n: int, long: bool = False) -> list[int]:
         assert n <= len(self)
         if n > len(self.free):
             back = min(n - len(self.free) + self.KEEP, self.lent)
@@ -87,6 +91,42 @@ class LendingPool(BlockPool):
             blocks = [self.free.popleft() for _ in range(len(self.free) - self.KEEP)]
             self.store.lend(blocks)
             self.lent += len(blocks)
+
+
+class TieredPool:
+    """Blocks on the GPU (`gpu`: a pool of its own, ids from 0) and then blocks in host memory (HostTier). A request
+    gets GPU blocks while there are any; a long one gets host blocks from its start, since the few that would fit
+    on the GPU save it little time and are worth more to short requests and the expert cache."""
+
+    def __init__(self, gpu: BlockPool, host_blocks: int):
+        self.gpu, self.host, self.first = gpu, BlockPool(host_blocks), len(gpu.ref)
+
+    @property
+    def free(self):
+        return self.gpu.free        # (the warm-up's blocks)
+
+    def __len__(self):
+        return len(self.gpu) + len(self.host)
+
+    def alloc(self, n: int, long: bool = False) -> list[int]:
+        assert n <= len(self)
+        near = max(0, n - len(self.host)) if long else min(n, len(self.gpu))
+        if n > near:        # lowest ids first: staging copies ranges
+            self.host.free = deque(sorted(self.host.free))
+        return self.gpu.alloc(near) + [b + self.first for b in self.host.alloc(n - near)]
+
+    def _each(self, blocks, f):
+        getattr(self.gpu, f)([b for b in blocks if b < self.first])
+        getattr(self.host, f)([b - self.first for b in blocks if b >= self.first])
+
+    def incref(self, blocks):
+        self._each(blocks, "incref")
+
+    def decref(self, blocks):
+        self._each(blocks, "decref")
+
+    def lend_idle(self):
+        self.gpu.lend_idle()
 
 
 @dataclass

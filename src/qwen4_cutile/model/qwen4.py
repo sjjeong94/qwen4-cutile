@@ -48,7 +48,7 @@ from qwen4_cutile.kernels import qwen4 as Q
 from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.kernels.gemm import G4, Q4Weight, QWeight, matmul, matmul_silu_mul
 from qwen4_cutile.model.config import Qwen4Config
-from qwen4_cutile.model.batch import PREFILL_BQ, SELECT_ROWS, ForwardBatch, StepResult
+from qwen4_cutile.model.batch import PREFILL_BQ, ForwardBatch, StepResult, select_rows
 from qwen4_cutile.runtime import device as dev
 from qwen4_cutile.runtime.safetensors_io import SafetensorsDir, bf16_to_f32, f32_to_bf16
 from qwen4_cutile.runtime.tensor import DTYPES, Arena, _contig_strides
@@ -731,12 +731,75 @@ class RowReader:
 KV_STORAGE = {"bf16": "bf16", "fp8": "u8"}
 
 
+class HostTier:
+    """KV blocks in pinned host memory, for contexts that do not fit on the GPU: fp8 keys and values and the
+    indexer's raw keys. Its group keys stay on the GPU (Qwen4Cache.ig has all blocks), as every token is scored
+    against all of them.
+
+    Kernels write the blocks and decode attention reads them in place, over PCIe: 2,048 selected keys per layer,
+    0.3 ms. Prefill attention reads a block for many queries, so each layer's blocks are first copied to the same
+    places of a staging buffer on the GPU (`stage`), which holds one layer."""
+    DTYPE = "fp8"
+    MERGE = 4        # blocks not needed that are copied along rather than starting another copy
+    HOST_FREE = 1.5 * 2**30      # host memory to leave available
+
+    def __init__(self, cache: "Qwen4Cache", cfg: Qwen4Config, blocks: int, mtp: bool):
+        self.first, self.blocks = cache.num_blocks, blocks
+        arrays = [a for a in Qwen4Cache._block_arrays(cfg, cache.block_size, mtp, self.DTYPE) if a[0] != "ig"]
+        need = blocks * sum(math.prod(shape) * DTYPES[dt][0] for _, _, shape, dt in arrays)
+        with open("/proc/meminfo") as f:
+            free = next(int(l.split()[1]) * 1024 for l in f if l.startswith("MemAvailable"))
+        if need > free - self.HOST_FREE:
+            raise MemoryError(f"the KV cache's host part needs {need / 1e9:.1f} GB of RAM for {blocks * cache.block_size} "
+                              f"tokens, and {max(0, free - self.HOST_FREE) / 1e9:.1f} GB can be used: lower "
+                              "--max-model-len")
+        self.k, self.v, self.ik, self._bufs = {}, {}, {}, []
+        for name, i, shape, dtype in arrays:
+            buf, arr, view = pinned((blocks,) + shape, DTYPES[dtype][2], dtype)
+            arr[:] = 0       # (positions the MTP skipped are read)
+            self._bufs.append(buf)
+            getattr(self, name)[i] = view
+        shape, dtype = next(iter(self.k.values())).shape, next(iter(self.k.values())).dtype
+        self.staging = DT.empty(shape, dtype), DT.empty(shape, dtype)
+        log.info("KV blocks in host memory: %d x %d = %d tokens (%.2f GB)", blocks, cache.block_size,
+                 blocks * cache.block_size, need / 1e9)
+
+    @staticmethod
+    def gpu_bytes(cfg: Qwen4Config, block_size: int, mtp: bool, blocks: int) -> int:
+        """What the tier takes on the GPU: group keys and the staging buffer."""
+        size = {}
+        for name, _, shape, dt in Qwen4Cache._block_arrays(cfg, block_size, mtp, HostTier.DTYPE):
+            size.setdefault(name, []).append(math.prod(shape) * DTYPES[dt][0])
+        return blocks * (sum(size["ig"]) + size["k"][0] + size["v"][0])
+
+    def runs(self, blocks) -> list[tuple[int, int]]:
+        """[start, end) ranges of the tier's blocks among `blocks` (cache block ids)."""
+        out = []
+        for b in sorted(b - self.first for b in blocks if b >= self.first):
+            if out and b - out[-1][1] <= self.MERGE:
+                out[-1][1] = b + 1
+            else:
+                out.append([b, b + 1])
+        return [tuple(r) for r in out]
+
+    def stage(self, i, runs):
+        """Layer i's blocks to the staging buffer, after the kernels launched before (they may write them)."""
+        for src, dst in zip((self.k[i], self.v[i]), self.staging):
+            n = src.nbytes // self.blocks
+            for a, b in runs:
+                Buffer.from_handle(dst.ptr + a * n, (b - a) * n).copy_from(
+                    Buffer.from_handle(src.ptr + a * n, (b - a) * n), stream=dev.stream())
+        return self.staging
+
+
 class Qwen4Cache:
     """Paged KV for the attention layers; per slot: DeltaNet conv + recurrent state, PLE conv state."""
 
     def __init__(self, cfg: Qwen4Config, num_slots: int, num_blocks: int, block_size: int = 64, mtp: bool = False,
-                 ssm_dtype: str = "bf16", kv_dtype: str = "bf16", experts: ExpertStore | None = None):
-        """experts: put the blocks into this store's shared slots (one each, see shared_layout); the blocks may
+                 ssm_dtype: str = "bf16", kv_dtype: str = "bf16", experts: ExpertStore | None = None,
+                 host_blocks: int = 0):
+        """host_blocks: blocks num_blocks .. num_blocks + host_blocks - 1 are in host memory (HostTier).
+        experts: put the blocks into this store's shared slots (one each, see shared_layout); the blocks may
         be used while they are not lent to it."""
         self.num_slots, self.num_blocks, self.block_size = num_slots, num_blocks, block_size
         Hkv, D = cfg.num_key_value_heads, cfg.head_dim
@@ -757,8 +820,9 @@ class Qwen4Cache:
                 t = DT(pool.buf, pool.ptr + experts.first_shared * stride + off, (num_blocks,) + shape,
                        (stride // DTYPES[dtype][0],) + _contig_strides(shape), dtype)
             else:
-                t = DT.zeros((num_blocks,) + shape, dtype)
+                t = DT.zeros((num_blocks + (host_blocks if name == "ig" else 0),) + shape, dtype)
             getattr(self, name)[i] = t
+        self.host = HostTier(self, cfg, host_blocks, mtp) if host_blocks else None
         Hv, Dk, Dv = cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim
         for i in cfg.linear_layers:
             self.conv[i] = DT.zeros((num_slots, cfg.linear_conv_kernel_dim - 1, cfg.linear_conv_dim), "bf16")
@@ -926,7 +990,12 @@ class Qwen4Model:
     def context_workspace(cfg: Qwen4Config, max_model_len: int, max_tokens: int) -> int:
         """Bytes of a step's temporaries that grow with the context: the indexer's scores and mask."""
         groups = -(-max_model_len // cfg.indexer_group)
-        return groups * (4 * min(max_tokens, SELECT_ROWS) + max_tokens)
+        mask, score = select_rows(groups)
+        return groups * (4 * min(max_tokens, score) + min(max_tokens, mask))
+
+    @staticmethod
+    def host_tier_bytes(cfg: Qwen4Config, block_size: int, mtp: bool, blocks: int) -> int:
+        return HostTier.gpu_bytes(cfg, block_size, mtp, blocks)
 
     def _sparse(self, batch: ForwardBatch) -> bool:
         """Does any query of the step have more complete key groups than the indexer budget? (Else
@@ -1099,35 +1168,46 @@ class Qwen4Model:
         T, nT = batch.padded_tokens, batch.num_tokens
         H, Hkv, D = c.num_attention_heads, c.num_key_value_heads, c.head_dim
         Hi, Di = c.indexer_n_heads, c.indexer_head_dim
-        kc, vc = cache.k[i], cache.v[i]
+        kc, vc, tier = cache.k[i], cache.v[i], cache.host
+        host = (tier.k[i], tier.v[i]) if tier else None
         qkv = matmul(h, L["qkv"])
         q = DT.empty((T, H, D), "bf16")
         attention.qk_norm_rope_store(qkv, batch.positions, batch.slot_mapping, L["q_norm"], L["k_norm"],
                                      self.inv_freq, q, kc, vc, c.rms_norm_eps, H, Hkv, D, c.rotary_dim,
-                                     n_tokens=nT, mrope_section=c.mrope_section)
+                                     n_tokens=nT, mrope_section=c.mrope_section, host=host)
         # indexer: its keys are stored at every step, the selection made only past the budget
         qi = DT.empty((T, Hi, Di), "bf16")
         indexer.store_keys(matmul(h, L["idx_qk"]), batch.positions, batch.slot_mapping, L["idx_qn"], L["idx_kn"],
                            self.inv_freq, qi, cache.ik[i], cache.ig[i], c.rms_norm_eps, Hi, Di, c.rotary_dim, nT,
-                           G=c.indexer_group)
-        mask = sel = None
-        if self._sparse(batch):
-            mask, *sel = indexer.select(qi, cache.ig[i], batch.block_tables, batch.tok_seq, nT, c.indexer_budget
-                                  // c.indexer_group, Di, G=c.indexer_group, prefill_tiles=batch.prefill_tiles,
-                                  n_tiles=batch.num_prefill_tiles, decode_info=batch.decode_info,
-                                  n_decode=batch.num_decode, BQ=PREFILL_BQ, parts=batch.select_parts)
+                           G=c.indexer_group, host=tier.ik[i] if tier else None)
         attn = DT.empty((T, H, D), "bf16")
         gate = attention.gate_view(qkv, H, Hkv, D)
-        if batch.prefill_tiles is not None:
-            attention.attention_prefill(q, kc, vc, gate, attn, batch.block_tables, batch.prefill_tiles, D ** -0.5,
-                                        BQ=PREFILL_BQ, n_tiles=batch.num_prefill_tiles, mask=mask,
-                                        mask_group=c.indexer_group)
+        staged = None
+        if tier and batch.prefill_blocks:
+            staged = tier.stage(i, tier.runs(batch.prefill_blocks))
+        prefill = lambda **kw: attention.attention_prefill(
+            q, kc, vc, gate, attn, batch.block_tables, batch.prefill_tiles, D ** -0.5, BQ=PREFILL_BQ,
+            mask_group=c.indexer_group, host=staged or host, **kw)
+        sel = None
+        if self._sparse(batch):
+            budget = c.indexer_budget // c.indexer_group
+            sel = DT.empty((T, budget), "i32"), DT.empty((T,), "i32")
+            for row0, rows, tile0, tiles, parts in batch.mask_parts:
+                mask, *_ = indexer.select(qi, cache.ig[i], batch.block_tables, batch.tok_seq, nT, budget, Di,
+                                          G=c.indexer_group, prefill_tiles=batch.prefill_tiles,
+                                          decode_info=batch.decode_info, BQ=PREFILL_BQ, parts=parts, mask_rows=rows,
+                                          out=sel)
+                if tiles:
+                    prefill(mask=mask, n_tiles=tiles, tile0=tile0, mask_row0=row0)
+                del mask
+        elif batch.prefill_tiles is not None:
+            prefill(n_tiles=batch.num_prefill_tiles)
         if batch.decode_info is not None and sel:   # only the selected keys are read
             attention.attention_decode_sparse(q, kc, vc, gate, attn, batch.block_tables, batch.decode_info, *sel,
-                                              D ** -0.5, batch.num_decode, group=c.indexer_group)
+                                              D ** -0.5, batch.num_decode, group=c.indexer_group, host=host)
         elif batch.decode_info is not None:
             attention.attention_decode(q, kc, vc, gate, attn, batch.block_tables, batch.decode_info, D ** -0.5,
-                                       n_decode=batch.num_decode, splits=plan[0], workspace=plan[1])
+                                       n_decode=batch.num_decode, splits=plan[0], workspace=plan[1], host=host)
         return matmul(attn.view(T, H * D), L["o"])
 
     def _gdn(self, i, L, h, batch: ForwardBatch, cache: Qwen4Cache, bak=None, snap=({}, {}, {})) -> DT:

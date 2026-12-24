@@ -27,7 +27,9 @@ Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`. R
 `uv run qwen4-cutile --help` for the server options.
 
 Supported: text input, streaming, tool calls, reasoning, logprobs, MTP speculative decoding,
-prefix caching, 32K context by default (tested up to 128K with `--max-model-len 131072`). Not supported: images.
+prefix caching, 32K context by default (tested up to 128K with
+`--max-model-len 131072`, and up to 512K with `--kv-offload` as well, see
+[Contexts beyond the GPU](docs/optimizations.md#contexts-beyond-the-gpu)). Not supported: images.
 
 ## Performance (RTX 5060 Ti 16 GB)
 
@@ -40,8 +42,9 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_expert_scales tests.test_draft_head tests.test_decode_graphs tests.test_bench tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling
+uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_decode_graphs tests.test_bench tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
+uv run python -m unittest tests.test_kv_offload      # same output wherever the KV blocks are (~40 s)
 ```
 
 ## Benchmarks

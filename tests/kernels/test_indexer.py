@@ -108,7 +108,7 @@ class IndexerTest(unittest.TestCase):
                 sc = np.where(np.arange(NG) < complete[:, None], sc, -1).astype(np.float32)
                 mask, lst, cnt = DT.zeros((n, NG), "u8"), DT.zeros((n, budget), "i32"), DT.zeros((n,), "i32")
                 dev.launch(indexer._indexer_select, n, up(sc, "f32"), tok, mask, lst, cnt, DT.empty((n, CAP), "i32"),
-                           budget, 0, NG, 1024, G, CAP, 8)
+                           budget, 0, 0, NG, 1024, G, CAP, 8)
                 mask, lst, cnt = mask.numpy(), lst.numpy(), cnt.numpy()
                 for r in range(n):
                     c = complete[r]
@@ -129,15 +129,15 @@ class IndexerTest(unittest.TestCase):
         kg = up(rng.standard_normal((nblk, BS // G, Di)).astype(np.float32))
         got = []
         for rows in (1024, 64, 32):
-            with mock.patch.object(batch, "SELECT_ROWS", rows):
+            with mock.patch.object(batch, "select_rows", lambda groups: (4096, rows)):
                 b = batch.ForwardBatch(seqs, BS)
-            self.assertEqual(sum(p[1] for p in b.select_parts), 148)
-            self.assertLessEqual(max(p[1] for p in b.select_parts), rows)
+            self.assertEqual(sum(p[1] for m in b.mask_parts for p in m[4]), 148)
+            self.assertLessEqual(max(p[1] for m in b.mask_parts for p in m[4]), rows)
             if not got:
                 qi = up(rng.standard_normal((b.padded_tokens, Hi, Di)).astype(np.float32))
             out = indexer.select(qi, kg, b.block_tables, b.tok_seq, 148, 512, Di, prefill_tiles=b.prefill_tiles,
                                  n_tiles=b.num_prefill_tiles, decode_info=b.decode_info, n_decode=b.num_decode,
-                                 parts=b.select_parts)
+                                 parts=[p for m in b.mask_parts for p in m[4]])
             got.append([x.numpy()[:148] for x in out])
         self.assertTrue((got[0][2] == 512).all())
         for other in got[1:]:

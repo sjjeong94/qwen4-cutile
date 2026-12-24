@@ -10,7 +10,13 @@ from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
 
 PREFILL_BQ = attention.PREFILL_BQ
-SELECT_ROWS = 1024   # tokens the indexer scores at a time (4 bytes per token and key group: see select_parts)
+
+
+def select_rows(groups: int) -> tuple[int, int]:
+    """Tokens of a step whose key masks (a byte per group) and whose scores (4 bytes) are held at a time: at most
+    128 MB each, and never more than the 8192 and 1024 used up to 64K and 128K tokens of context."""
+    fit = lambda item, most: max(PREFILL_BQ, min(most, 2**27 // (item * groups)) // PREFILL_BQ * PREFILL_BQ)
+    return fit(1, 8192), fit(4, 1024)
 
 
 @dataclass
@@ -50,6 +56,7 @@ class ForwardBatch:
         gdn_prefill, gdn_decode = [], []
         tiles, decode, logit_rows, logit_meta = [], [], [], []
         self.num_backups = 0
+        self.prefill_blocks = set()   # KV blocks prefill attention reads (for the host tier's staging)
         self.host_backups = {}      # slot -> its first backup row (verifying sequences)
         self.has_snapshot = self.snap_round = False
         max_blocks = pad16(max(len(s.block_table) for s in seqs))
@@ -84,6 +91,7 @@ class ForwardBatch:
                     decode.append((row + j, s.start_pos + j + 1, b))
             else:
                 gdn_prefill.append((s.slot, row, n, *(s.snapshot or ())))
+                self.prefill_blocks.update(s.block_table[: -(-(s.start_pos + n) // block_size)])
                 for o in range(0, n, PREFILL_BQ):
                     tiles.append((b, row + o, min(PREFILL_BQ, n - o), s.start_pos + o))
             logit_rows += range(row + n - s.logit_rows, row + n)
@@ -119,7 +127,7 @@ class ForwardBatch:
         self.gdn_prefill = up(gdn_prefill, 7) if gdn_prefill else None
         self.gdn_chunks = up(chunks, 2) if chunks else None
         self.num_gdn_chunks = len(chunks)
-        self.select_parts = self._select_parts(tiles, decode, row)
+        self.mask_parts = self._mask_parts(tiles, decode, max_blocks * block_size // 4)
         self.gdn_decode = up(gdn_decode, 4) if gdn_decode else None
         self.num_gdn_prefill, self.num_gdn_decode = len(gdn_prefill), len(gdn_decode)
         self.prefill_tiles = up(tiles, 4) if tiles else None
@@ -129,18 +137,27 @@ class ForwardBatch:
         self.block_tables = DT.from_numpy(bt, sync=False)
 
     @staticmethod
-    def _select_parts(tiles, decode, n_rows) -> list[tuple]:
-        """indexer.select's parts: at most SELECT_ROWS rows each, cut between prefill tiles or decode tokens (both
-        lists are in row order, and together they cover every row)."""
+    def _mask_parts(tiles, decode, groups) -> list[tuple]:
+        """How the indexer's selection is split to bound its memory: [(first row, rows, first tile, tiles, parts)],
+        a mask each, with indexer.select's `parts` of it. Cut between prefill tiles or decode tokens (both lists
+        are in row order, and together they cover every row)."""
+        def cut(units, most, row, tile, dec):
+            out, cur = [], [row, 0, tile, 0, dec, 0, 0]     # ..., decode entries, units
+            for _, n, t, d in units:
+                if cur[1] + n > most:
+                    out.append(tuple(cur))
+                    cur = [cur[0] + cur[1], 0, cur[2] + cur[3], 0, cur[4] + cur[5], 0, 0]
+                for at, x in ((1, n), (3, t), (5, d), (6, 1)):
+                    cur[at] += x
+            return out + [tuple(cur)]
+        mask_rows, score_rows = select_rows(groups)
         units = sorted([(q0, n, 1, 0) for _, q0, n, _ in tiles] + [(r, 1, 0, 1) for r, _, _ in decode])
-        assert sum(u[1] for u in units) == n_rows
-        parts, cur = [], [0] * 6      # (first row, rows, first tile, tiles, first decode entry, decode entries)
-        for _, n, t, d in units:
-            if cur[1] + n > SELECT_ROWS:
-                parts.append(tuple(cur))
-                cur = [cur[0] + cur[1], 0, cur[2] + cur[3], 0, cur[4] + cur[5], 0]
-            cur[1], cur[3], cur[5] = cur[1] + n, cur[3] + t, cur[5] + d
-        return parts + [tuple(cur)]
+        parts, done = [], 0
+        for r0, nr, t0, nt, d0, _, nu in cut(units, mask_rows, 0, 0, 0):
+            inner = cut(units[done : done + nu], score_rows, r0, t0, d0)
+            parts.append((r0, nr, t0, nt, [p[:6] for p in inner]))
+            done += nu
+        return parts
 
 
 @dataclass

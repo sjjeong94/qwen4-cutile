@@ -28,6 +28,9 @@ def main(argv=None):
                    help="prefill tokens per step while some request decodes (0: no cap)")
     p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")
     p.add_argument("--num-kv-blocks", type=int, default=None, help="KV cache blocks (default: from free memory)")
+    p.add_argument("--kv-offload", action="store_true",
+                   help="keep the KV cache of long requests in host memory (fp8), for a --max-model-len that does not fit "
+                        "on the GPU: 0.9 GB of RAM per 64K tokens")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--prefix-cache-slots", type=int, default=8,
                    help="DeltaNet state snapshots kept for prefix caching, ~26 MB each with a bf16 state (0 disables)")
@@ -62,7 +65,7 @@ def main(argv=None):
         model_dir=args.model, max_num_seqs=args.max_num_seqs,
         max_num_batched_tokens=args.max_num_batched_tokens, max_model_len=args.max_model_len,
         decode_prefill_tokens=args.decode_prefill_tokens,
-        num_kv_blocks=args.num_kv_blocks, gpu_memory_utilization=args.gpu_memory_utilization,
+        num_kv_blocks=args.num_kv_blocks, kv_offload=args.kv_offload, gpu_memory_utilization=args.gpu_memory_utilization,
         prefix_cache_slots=args.prefix_cache_slots, speculative=not args.no_speculative,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
         spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head,

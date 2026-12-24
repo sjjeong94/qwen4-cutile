@@ -37,6 +37,37 @@ def _kv_store(Cache, index, tile):
         ct.store(Cache, index, tile=tile)
 
 
+# Blocks from NG on lie in a second pair of arrays (KH, VH: the host tier, see Qwen4Cache). HOSTED is a constant:
+# without a host tier the kernels are compiled without the branch.
+@ct.function
+def _kv_tile(Cache, Host, NG, blk, kvh, j, shape, HOSTED: ct.Constant[bool]):
+    if HOSTED:
+        if blk < NG:
+            x = _kv_load(Cache, (blk, kvh, j, 0), shape)
+        else:
+            x = _kv_load(Host, (blk - NG, kvh, j, 0), shape)
+        return x
+    return _kv_load(Cache, (blk, kvh, j, 0), shape)
+
+
+@ct.function
+def _kv_gather(Cache, Host, NG, blk, kvh, off, d, HOSTED: ct.Constant[bool]):
+    if HOSTED:
+        near = blk < NG
+        # (two gathers with masks do not compile, cuda-tile 1.8.1; the masked one saves the PCIe reads)
+        x = ct.gather(Cache, (ct.where(near, blk, 0), kvh, off, d))
+        y = ct.gather(Host, (blk - NG, kvh, off, d), mask=blk >= NG)
+        return ct.where(near, _kv_bf16(x), _kv_bf16(y))
+    return _kv_bf16(ct.gather(Cache, (blk, kvh, off, d)))
+
+
+@ct.function
+def _kv_bf16(x):
+    if x.dtype == ct.uint8:
+        return ct.bitcast(x, ct.float8_e4m3fn).astype(ct.bfloat16)
+    return x
+
+
 @ct.function
 def _norm_rope(QKV, t, rows, NW, invf, p3, eps, D: ct.Constant[int], RD: ct.Constant[int],
                SH: ct.Constant[int], SW: ct.Constant[int]):
@@ -62,9 +93,10 @@ def _norm_rope(QKV, t, rows, NW, invf, p3, eps, D: ct.Constant[int], RD: ct.Cons
 
 
 @ct.kernel
-def _qk_norm_rope_store(QKV, pos, slots, QW, KW, invf, Qout, Kc, Vc, eps: float,
+def _qk_norm_rope_store(QKV, pos, slots, QW, KW, invf, Qout, Kc, Vc, KH, VH, NG: int, eps: float,
                         H: ct.Constant[int], Hkv: ct.Constant[int], D: ct.Constant[int],
-                        RD: ct.Constant[int], BS: ct.Constant[int], SH: ct.Constant[int], SW: ct.Constant[int]):
+                        RD: ct.Constant[int], BS: ct.Constant[int], SH: ct.Constant[int], SW: ct.Constant[int],
+                        HOSTED: ct.Constant[bool]):
     """One block per (token, q heads | k and v heads). q head j is row 2j of qkv (its gate is row
     2j + 1), k heads are rows 2H.., v heads rows 2H + Hkv.."""
     t = ct.bid(0)
@@ -81,35 +113,47 @@ def _qk_norm_rope_store(QKV, pos, slots, QW, KW, invf, Qout, Kc, Vc, eps: float,
         slot = ct.load(slots, (t,), shape=())
         blk = slot // BS
         off = slot % BS
-        _kv_store(Kc, (blk, 0, off, 0), k.reshape((1, Hkv, 1, D)))
         v = ct.load(QKV, (t, (2 * H + Hkv) // Hkv, 0), shape=(1, Hkv, D))
-        _kv_store(Vc, (blk, 0, off, 0), v.reshape((1, Hkv, 1, D)))
+        near = True
+        if HOSTED:
+            near = blk < NG
+            if blk >= NG:
+                _kv_store(KH, (blk - NG, 0, off, 0), k.reshape((1, Hkv, 1, D)))
+                _kv_store(VH, (blk - NG, 0, off, 0), v.reshape((1, Hkv, 1, D)))
+        if near:
+            _kv_store(Kc, (blk, 0, off, 0), k.reshape((1, Hkv, 1, D)))
+            _kv_store(Vc, (blk, 0, off, 0), v.reshape((1, Hkv, 1, D)))
+
+
+def _host(host, k_cache, v_cache):
+    """Kernel arguments (KH, VH, NG) for host = (keys, values) of the blocks beyond the caches' own, or None."""
+    return (*(host or (k_cache, v_cache)), k_cache.shape[0])
 
 
 def qk_norm_rope_store(qkv, positions, slot_mapping, q_norm_w, k_norm_w, inv_freq,
-                       q_out, k_cache, v_cache, eps, H, Hkv, D, rotary_dim, n_tokens=None, mrope_section=(11, 11, 10)):
+                       q_out, k_cache, v_cache, eps, H, Hkv, D, rotary_dim, n_tokens=None, mrope_section=(11, 11, 10), host=None):
     """positions: int32 [T, 3] (t, h, w) rotary positions; slot_mapping: KV cache slot per token."""
     T = qkv.shape[0]
     qkv3 = qkv.view(T, 2 * H + 2 * Hkv, D)
     BS = k_cache.shape[2]
     assert (2 * H + Hkv) % Hkv == 0
     launch(_qk_norm_rope_store, (n_tokens or T, 2), qkv3, positions, slot_mapping, q_norm_w, k_norm_w,
-           inv_freq, q_out, k_cache, v_cache, eps, H, Hkv, D, rotary_dim, BS,
-           3 * mrope_section[1], 3 * mrope_section[2])
+           inv_freq, q_out, k_cache, v_cache, *_host(host, k_cache, v_cache), eps, H, Hkv, D, rotary_dim, BS,
+           3 * mrope_section[1], 3 * mrope_section[2], host is not None)
 
 
 @ct.kernel(occupancy=2)
-def _attn_prefill(Q, Kc, Vc, G, Out, BT, TI, MASK, scale: float,
+def _attn_prefill(Q, Kc, Vc, KH, VH, G, Out, BT, TI, MASK, scale: float, NG: int, t0: int, m0: int,
                   BQ: ct.Constant[int], BS: ct.Constant[int], D: ct.Constant[int],
                   GQA: ct.Constant[int], BK: ct.Constant[int], GATED: ct.Constant[bool], WIN: ct.Constant[int],
-                  SPARSE: ct.Constant[bool], KG: ct.Constant[int]):
-    """One block per (query tile, head). Keys and values are read in BK-row slices of the BS-row cache
+                  SPARSE: ct.Constant[bool], KG: ct.Constant[int], HOSTED: ct.Constant[bool]):
+    """One block per (query tile from t0 on, head). Keys and values are read in BK-row slices of the BS-row cache
     blocks. Small tiles (BQ = BK = 32, D = 256) keep two blocks per SM; tiles run last-first, so the
     longest (latest queries) start first and the short ones fill the tail.
     GATED: multiply by sigmoid(G) (Qwen3.5); WIN: a query at p sees keys in (p - WIN, p].
     SPARSE: also only the keys whose group (KG positions) has MASK[query row, group] set (Qwen4's
-    indexer, kernels/indexer.py); key slices no query of the tile selected are skipped."""
-    ti = ct.num_blocks(0) - 1 - ct.bid(0)
+    indexer, kernels/indexer.py; its rows start at query row m0); key slices no query of the tile selected are skipped."""
+    ti = t0 + ct.num_blocks(0) - 1 - ct.bid(0)
     h = ct.bid(1)
     seq = ct.load(TI, (ti, 0), shape=())
     q0 = ct.load(TI, (ti, 1), shape=())
@@ -125,7 +169,7 @@ def _attn_prefill(Q, Kc, Vc, G, Out, BT, TI, MASK, scale: float,
     l = ct.zeros((BQ, 1), ct.float32)
     acc = ct.zeros((BQ, D), ct.float32)
     R = BS // BK
-    Ms = MASK.slice(0, q0, q0 + qlen) if SPARSE else MASK
+    Ms = MASK.slice(0, q0 - m0, q0 - m0 + qlen) if SPARSE else MASK
     for j in range(ct.maximum(pos0 - WIN + 1, 0) // BK, (pos0 + qlen + BK - 1) // BK):
         kpos = (j * BK + ct.arange(BK, dtype=ct.int32)).reshape((1, BK))
         ok = (kpos <= qpos) & (kpos > qpos - WIN)
@@ -138,14 +182,14 @@ def _attn_prefill(Q, Kc, Vc, G, Out, BT, TI, MASK, scale: float,
             ok = ok & (ct.where(sel, ct.ones((BQ, BK // KG, KG), ct.int32), 0).reshape((BQ, BK)) > 0)
         if go:
             blk = ct.load(BT, (seq, j // R), shape=())
-            k = _kv_load(Kc, (blk, kvh, j % R, 0), (1, 1, BK, D)).reshape((BK, D))
+            k = _kv_tile(Kc, KH, NG, blk, kvh, j % R, (1, 1, BK, D), HOSTED).reshape((BK, D))
             s = ct.mma(q, ct.transpose(k), ct.zeros((BQ, BK), ct.float32)) * scale
             s = ct.where(ok, s, NEG)
             m_new = ct.maximum(m, ct.max(s, axis=1, keepdims=True))
             p = ct.exp(s - m_new)
             alpha = ct.exp(m - m_new)
             l = l * alpha + ct.sum(p, axis=1, keepdims=True)
-            v = _kv_load(Vc, (blk, kvh, j % R, 0), (1, 1, BK, D)).reshape((BK, D))
+            v = _kv_tile(Vc, VH, NG, blk, kvh, j % R, (1, 1, BK, D), HOSTED).reshape((BK, D))
             acc = ct.mma(p.astype(ct.bfloat16), v, acc * alpha)
             m = m_new
 
@@ -159,17 +203,18 @@ def _attn_prefill(Q, Kc, Vc, G, Out, BT, TI, MASK, scale: float,
 
 
 @ct.kernel
-def _attn_decode(Q, Kc, Vc, G, Out, BT, DI, MASK, scale: float,
+def _attn_decode(Q, Kc, Vc, KH, VH, G, Out, BT, DI, MASK, scale: float, NG: int,
                  BS: ct.Constant[int], D: ct.Constant[int], GQA: ct.Constant[int], MQ: ct.Constant[int],
-                 GATED: ct.Constant[bool], WIN: ct.Constant[int], SPARSE: ct.Constant[bool], KG: ct.Constant[int]):
+                 GATED: ct.Constant[bool], WIN: ct.Constant[int], SPARSE: ct.Constant[bool], KG: ct.Constant[int],
+                 HOSTED: ct.Constant[bool]):
     """One query token per sequence; a block handles the GQA group of one KV head."""
     i = ct.bid(0)
     kvh = ct.bid(1)
     t = ct.load(DI, (i, 0), shape=())        # token row in Q
     seqlen = ct.load(DI, (i, 1), shape=())   # kv length incl. this token
     seq = ct.load(DI, (i, 2), shape=())      # row in block table
-    m, l, acc = _decode_partial(Q, Kc, Vc, BT, MASK, t, seqlen, seq, kvh, ct.maximum(seqlen - WIN, 0) // BS,
-                                (seqlen + BS - 1) // BS, scale, BS, D, GQA, MQ, WIN, SPARSE, KG)
+    m, l, acc = _decode_partial(Q, Kc, Vc, KH, VH, NG, BT, MASK, t, seqlen, seq, kvh, ct.maximum(seqlen - WIN, 0) // BS,
+                                (seqlen + BS - 1) // BS, scale, BS, D, GQA, MQ, WIN, SPARSE, KG, HOSTED)
     o = acc / l
     if GATED:
         g = ct.load(G, (t, kvh, 0), shape=(1, GQA, D)).reshape((GQA, D)).astype(ct.float32)
@@ -178,9 +223,9 @@ def _attn_decode(Q, Kc, Vc, G, Out, BT, DI, MASK, scale: float,
 
 
 @ct.function
-def _decode_partial(Q, Kc, Vc, BT, MASK, t, seqlen, seq, kvh, b0, b1, scale,
+def _decode_partial(Q, Kc, Vc, KH, VH, NG, BT, MASK, t, seqlen, seq, kvh, b0, b1, scale,
                     BS: ct.Constant[int], D: ct.Constant[int], GQA: ct.Constant[int], MQ: ct.Constant[int],
-                    WIN: ct.Constant[int], SPARSE: ct.Constant[bool], KG: ct.Constant[int]):
+                    WIN: ct.Constant[int], SPARSE: ct.Constant[bool], KG: ct.Constant[int], HOSTED: ct.Constant[bool]):
     """Online-softmax attention of one GQA group over KV blocks [b0, b1). Returns (m, l, acc).
 
     The GQA group (4 query heads) is zero-padded to MQ rows: an mma with 4 rows runs far below
@@ -202,14 +247,14 @@ def _decode_partial(Q, Kc, Vc, BT, MASK, t, seqlen, seq, kvh, b0, b1, scale,
             go = ct.sum(ct.where(ok, 1, 0)) > 0
         if go:
             blk = ct.load(BT, (seq, b), shape=())
-            k = _kv_load(Kc, (blk, kvh, 0, 0), (1, 1, BS, D)).reshape((BS, D))
+            k = _kv_tile(Kc, KH, NG, blk, kvh, 0, (1, 1, BS, D), HOSTED).reshape((BS, D))
             s = ct.mma(q, ct.transpose(k), ct.zeros((MQ, BS), ct.float32)) * scale
             s = ct.where(ok, s, NEG)
             m_new = ct.maximum(m, ct.max(s, axis=1, keepdims=True))
             p = ct.exp(s - m_new)
             alpha = ct.exp(m - m_new)
             l = l * alpha + ct.sum(p, axis=1, keepdims=True)
-            v = _kv_load(Vc, (blk, kvh, 0, 0), (1, 1, BS, D)).reshape((BS, D))
+            v = _kv_tile(Vc, VH, NG, blk, kvh, 0, (1, 1, BS, D), HOSTED).reshape((BS, D))
             acc = ct.mma(p.astype(ct.bfloat16), v, acc * alpha)
             m = m_new
     if MQ > GQA:
@@ -220,10 +265,10 @@ def _decode_partial(Q, Kc, Vc, BT, MASK, t, seqlen, seq, kvh, b0, b1, scale,
 
 
 @ct.kernel
-def _attn_decode_split(Q, Kc, Vc, BT, DI, MASK, Mo, Lo, Oo, scale: float, split_blocks: int,
+def _attn_decode_split(Q, Kc, Vc, KH, VH, BT, DI, MASK, Mo, Lo, Oo, scale: float, split_blocks: int, NG: int,
                        BS: ct.Constant[int], D: ct.Constant[int], GQA: ct.Constant[int],
                        MQ: ct.Constant[int], WIN: ct.Constant[int], SPARSE: ct.Constant[bool],
-                       KG: ct.Constant[int]):
+                       KG: ct.Constant[int], HOSTED: ct.Constant[bool]):
     """Flash-decoding pass 1: partial attention over KV blocks [w + s*split_blocks, w + (s+1)*split_blocks),
     w the first block in the window."""
     i = ct.bid(0)
@@ -234,8 +279,8 @@ def _attn_decode_split(Q, Kc, Vc, BT, DI, MASK, Mo, Lo, Oo, scale: float, split_
     seq = ct.load(DI, (i, 2), shape=())
     b0 = ct.maximum(seqlen - WIN, 0) // BS + sp * split_blocks
     b1 = ct.minimum(b0 + split_blocks, (seqlen + BS - 1) // BS)
-    m, l, acc = _decode_partial(Q, Kc, Vc, BT, MASK, t, seqlen, seq, kvh, b0, b1, scale, BS, D, GQA, MQ, WIN,
-                                SPARSE, KG)
+    m, l, acc = _decode_partial(Q, Kc, Vc, KH, VH, NG, BT, MASK, t, seqlen, seq, kvh, b0, b1, scale, BS, D, GQA, MQ, WIN,
+                                SPARSE, KG, HOSTED)
     ct.store(Mo, (i, kvh, sp, 0), tile=m.reshape((1, 1, 1, GQA)))
     ct.store(Lo, (i, kvh, sp, 0), tile=l.reshape((1, 1, 1, GQA)))
     ct.store(Oo, (i, kvh, sp, 0, 0), tile=acc.reshape((1, 1, 1, GQA, D)))
@@ -275,18 +320,15 @@ def _attn_decode_combine(Mo, Lo, Oo, G, DI, Out, n_splits: int, split_blocks: in
 
 
 @ct.function
-def _sparse_keys(q, Kc, Vc, BT, seq, kvh, kp, ok, m, l, acc, scale, BS: ct.Constant[int], D: ct.Constant[int],
-                 MQ: ct.Constant[int], CK: ct.Constant[int]):
+def _sparse_keys(q, Kc, Vc, KH, VH, NG, BT, seq, kvh, kp, ok, m, l, acc, scale, BS: ct.Constant[int], D: ct.Constant[int],
+                 MQ: ct.Constant[int], CK: ct.Constant[int], HOSTED: ct.Constant[bool]):
     """Online-softmax step over CK keys at arbitrary positions kp [CK] (ok: which are real)."""
     kpc = ct.where(ok, kp, 0).reshape((CK, 1))
     blk = ct.gather(BT, (seq, kpc // BS))
     off = kpc % BS
     d = ct.arange(D, dtype=ct.int32).reshape((1, D))
-    k = ct.gather(Kc, (blk, kvh, off, d))
-    v = ct.gather(Vc, (blk, kvh, off, d))
-    if Kc.dtype == ct.uint8:
-        k = ct.bitcast(k, ct.float8_e4m3fn).astype(ct.bfloat16)
-        v = ct.bitcast(v, ct.float8_e4m3fn).astype(ct.bfloat16)
+    k = _kv_gather(Kc, KH, NG, blk, kvh, off, d, HOSTED)
+    v = _kv_gather(Vc, VH, NG, blk, kvh, off, d, HOSTED)
     s = ct.mma(q, ct.transpose(k), ct.zeros((MQ, CK), ct.float32)) * scale
     s = ct.where(ok.reshape((1, CK)), s, NEG)
     m_new = ct.maximum(m, ct.max(s, axis=1, keepdims=True))
@@ -298,9 +340,9 @@ def _sparse_keys(q, Kc, Vc, BT, seq, kvh, kp, ok, m, l, acc, scale, BS: ct.Const
 
 
 @ct.kernel
-def _attn_decode_sparse(Q, Kc, Vc, BT, DI, LIST, CNT, Mo, Lo, Oo, scale: float, per: int,
+def _attn_decode_sparse(Q, Kc, Vc, KH, VH, BT, DI, LIST, CNT, Mo, Lo, Oo, scale: float, per: int, NG: int,
                         BS: ct.Constant[int], D: ct.Constant[int], GQA: ct.Constant[int], MQ: ct.Constant[int],
-                        KG: ct.Constant[int], CK: ct.Constant[int]):
+                        KG: ct.Constant[int], CK: ct.Constant[int], HOSTED: ct.Constant[bool]):
     """Flash-decoding pass 1 over the keys Qwen4's indexer selected: the groups LIST[t, :CNT[t]] (KG
     positions each) and the token's own incomplete group. Chunk j < nlist holds CK / KG listed groups,
     chunk nlist the incomplete group; split s takes chunks [s * per, (s + 1) * per). Gathers only
@@ -333,7 +375,8 @@ def _attn_decode_sparse(Q, Kc, Vc, BT, DI, LIST, CNT, Mo, Lo, Oo, scale: float, 
         else:
             kp = complete * KG + ct.arange(CK, dtype=ct.int32)
             ok = kp < seqlen
-        m, l, acc = _sparse_keys(q, Kc, Vc, BT, seq, kvh, kp, ok, m, l, acc, scale, BS, D, MQ, CK)
+        m, l, acc = _sparse_keys(q, Kc, Vc, KH, VH, NG, BT, seq, kvh, kp, ok, m, l, acc, scale, BS, D, MQ, CK,
+                                 HOSTED)
     if MQ > GQA:
         m = ct.extract(m, (0, 0), shape=(GQA, 1))
         l = ct.extract(l, (0, 0), shape=(GQA, 1))
@@ -344,9 +387,9 @@ def _attn_decode_sparse(Q, Kc, Vc, BT, DI, LIST, CNT, Mo, Lo, Oo, scale: float, 
 
 
 def attention_decode_sparse(q, k_cache, v_cache, gate, out, block_tables, decode_info, lst, cnt, scale, n_decode,
-                            group=4, CK=64):
-    """Decode attention over the indexer's selection (lst, cnt from indexer.select); splits chosen
-    here, the workspace allocated here (graph capture keeps it in the arena)."""
+                            group=4, CK=64, host=None):
+    """Decode attention over the indexer's selection (lst, cnt from indexer.select; host: as in
+    attention_prefill, but read once, so host memory will do); splits chosen here, the workspace allocated here (graph capture keeps it in the arena)."""
     T, H, D = q.shape
     Hkv, BS = k_cache.shape[1], k_cache.shape[2]
     GQA = H // Hkv
@@ -355,8 +398,9 @@ def attention_decode_sparse(q, k_cache, v_cache, gate, out, block_tables, decode
     Bp, Sp = n_decode + (-n_decode) % 16, n_splits + (-n_splits) % 16
     Mo, Lo = DeviceTensor.empty((Bp, Hkv, Sp, GQA), "f32"), DeviceTensor.empty((Bp, Hkv, Sp, GQA), "f32")
     Oo = DeviceTensor.empty((Bp, Hkv, Sp, GQA, D), "f32")
-    launch(_attn_decode_sparse, (n_decode, Hkv, n_splits), q, k_cache, v_cache, block_tables, decode_info, lst, cnt,
-           Mo, Lo, Oo, scale, per, BS, D, GQA, DECODE_MQ, group, CK)
+    KH, VH, NG = _host(host, k_cache, v_cache)
+    launch(_attn_decode_sparse, (n_decode, Hkv, n_splits), q, k_cache, v_cache, KH, VH, block_tables, decode_info,
+           lst, cnt, Mo, Lo, Oo, scale, per, NG, BS, D, GQA, DECODE_MQ, group, CK, host is not None)
     launch(_attn_decode_combine, (n_decode, Hkv), Mo, Lo, Oo, q if gate is None else gate, decode_info, out,
            n_splits, per, BS, D, GQA, gate is not None, NO_WINDOW, True)
 
@@ -384,25 +428,29 @@ PREFILL_BQ = 32   # query rows per prefill tile (callers build tile_info with th
 
 
 def attention_prefill(q, k_cache, v_cache, gate, out, block_tables, tile_info, scale, BQ=PREFILL_BQ, n_tiles=None,
-                      BK=32, window=None, mask=None, mask_group=4):
+                      BK=32, window=None, mask=None, mask_group=4, host=None, tile0=0, mask_row0=0):
     """tile_info: int32 [NT, 4] = (seq_row, q_start, q_len<=BQ, pos_of_first_q).
     gate: [T, H, D] output gates (sigmoid) or None; window: sliding window length or None;
-    mask: u8 [T, groups] key groups (of mask_group positions) each query may see, or None (all)."""
+    mask: u8 [T, groups] key groups (of mask_group positions) each query may see, or None (all).
+    tile0, mask_row0: compute n_tiles tiles from tile0 on; the mask's first row is query row mask_row0.
+    host: (keys, values) of the blocks beyond the caches' own; read many times, so they should be on the GPU."""
     T, H, D = q.shape
     Hkv, BS = k_cache.shape[1], k_cache.shape[2]
     assert BS % BK == 0
-    launch(_attn_prefill, (n_tiles or tile_info.shape[0], H), q, k_cache, v_cache, q if gate is None else gate,
-           out, block_tables, tile_info, q if mask is None else mask, scale, BQ, BS, D, H // Hkv, BK, gate is not None,
-           window or NO_WINDOW, mask is not None, mask_group)
+    KH, VH, NG = _host(host, k_cache, v_cache)
+    launch(_attn_prefill, (n_tiles or tile_info.shape[0], H), q, k_cache, v_cache, KH, VH,
+           q if gate is None else gate, out, block_tables, tile_info, q if mask is None else mask, scale, NG, tile0,
+           mask_row0, BQ, BS, D, H // Hkv, BK, gate is not None, window or NO_WINDOW, mask is not None, mask_group,
+           host is not None)
 
 
 def attention_decode(q, k_cache, v_cache, gate, out, block_tables, decode_info, scale, n_decode=None,
-                     splits=(1, 0), workspace=None, window=None, mask=None, mask_group=4):
+                     splits=(1, 0), workspace=None, window=None, mask=None, mask_group=4, host=None):
     """decode_info: int32 [B, 3] = (q_token_row, kv_len, seq_row).
 
     splits = (n_splits, blocks_per_split); with n_splits > 1 the KV range is split across blocks
     (flash-decoding) using `workspace` = (M [Bp, Hkv, Sp, G], L same, O [Bp, Hkv, Sp, G, D]) f32.
-    mask: as in attention_prefill.
+    mask: as in attention_prefill; host: as in attention_decode_sparse.
     """
     T, H, D = q.shape
     Hkv, BS = k_cache.shape[1], k_cache.shape[2]
@@ -411,13 +459,14 @@ def attention_decode(q, k_cache, v_cache, gate, out, block_tables, decode_info, 
     win = window or NO_WINDOW
     g = q if gate is None else gate
     mk, sp = (q, False) if mask is None else (mask, True)
+    KH, VH, NG = _host(host, k_cache, v_cache)
     if n_splits <= 1:
-        launch(_attn_decode, (n, Hkv), q, k_cache, v_cache, g, out,
-               block_tables, decode_info, mk, scale, BS, D, H // Hkv, DECODE_MQ, gate is not None, win, sp,
-               mask_group)
+        launch(_attn_decode, (n, Hkv), q, k_cache, v_cache, KH, VH, g, out,
+               block_tables, decode_info, mk, scale, NG, BS, D, H // Hkv, DECODE_MQ, gate is not None, win, sp,
+               mask_group, host is not None)
         return
     Mo, Lo, Oo = workspace
-    launch(_attn_decode_split, (n, Hkv, n_splits), q, k_cache, v_cache, block_tables, decode_info, mk,
-           Mo, Lo, Oo, scale, per, BS, D, H // Hkv, DECODE_MQ, win, sp, mask_group)
+    launch(_attn_decode_split, (n, Hkv, n_splits), q, k_cache, v_cache, KH, VH, block_tables, decode_info, mk,
+           Mo, Lo, Oo, scale, per, NG, BS, D, H // Hkv, DECODE_MQ, win, sp, mask_group, host is not None)
     launch(_attn_decode_combine, (n, Hkv), Mo, Lo, Oo, g, decode_info, out, n_splits, per,
            BS, D, H // Hkv, gate is not None, win, False)

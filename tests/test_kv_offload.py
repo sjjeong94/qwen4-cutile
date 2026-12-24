@@ -1,0 +1,62 @@
+"""--kv-offload with the real model: a request's output does not depend on where its KV blocks are (GPU, host memory,
+or some in each). fp8 in both places, so that the values are the same. Skipped without the checkpoint."""
+import os
+import threading
+import unittest
+
+from qwen4_cutile.engine.engine import Engine, EngineConfig
+from qwen4_cutile.engine.request import Request, SamplingParams
+from qwen4_cutile.runtime import device as dev
+
+MODEL = os.environ.get("SERVE_QWEN4_MODEL", os.path.join(os.path.dirname(__file__), "..", "models", "Qwen4-35B-A3B"))
+SOURCE = os.path.join(os.path.dirname(__file__), "..", "src", "qwen4_cutile", "model", "qwen4.py")
+
+
+@unittest.skipUnless(os.path.isdir(MODEL), "no checkpoint")
+class KvOffloadTest(unittest.TestCase):
+    def test_same_tokens_wherever_the_blocks_are(self):
+        engine = Engine(EngineConfig(MODEL, max_model_len=16384, num_kv_blocks=128, kv_cache_dtype="fp8",
+                                     kv_offload=True, prefix_cache_slots=0))
+        engine.start()
+        pool, first = engine.pool, engine.config.num_kv_blocks
+        with open(SOURCE) as f:
+            ids = engine.tokenizer.encode(f.read()).ids
+        alloc, used = pool.alloc, set()
+
+        def run(n, place):
+            """place: blocks of the request that go to the GPU (the rest: host memory)."""
+            used.clear()
+
+            def put(k, long=False):
+                near = min(k, max(0, place - len(used)))
+                got = pool.gpu.alloc(near) + [b + first for b in pool.host.alloc(k - near)]
+                used.update(got)
+                return got
+            pool.alloc = put
+            out, done, errors = [], threading.Event(), []
+
+            def cb(o):
+                out.extend(o.token_ids)
+                if o.error:
+                    errors.append(o.error)
+                if o.finished:
+                    done.set()
+            engine.add_request(Request(ids[:n], SamplingParams(temperature=0.0, max_tokens=40, ignore_eos=True), cb))
+            self.assertTrue(done.wait(120))
+            self.assertEqual(errors, [])
+            return out, sum(b < first for b in used), sum(b >= first for b in used)
+
+        for n in (500, 6000):          # without and with the indexer's selection; the latter in two prefill chunks
+            gpu, host, both = run(n, 10**6), run(n, 0), run(n, n // 128)
+            self.assertEqual((gpu[2], host[1]), (0, 0))
+            self.assertTrue(both[1] and both[2])
+            self.assertEqual(len(gpu[0]), 40)
+            self.assertEqual(gpu[0], host[0])
+            self.assertEqual(gpu[0], both[0])
+        pool.alloc = alloc
+        self.assertEqual(len(pool), first + engine.config.num_host_kv_blocks)     # all given back
+        dev.sync()
+
+
+if __name__ == "__main__":
+    unittest.main()

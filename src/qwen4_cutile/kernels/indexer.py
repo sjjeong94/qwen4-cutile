@@ -41,9 +41,10 @@ def _rope(x, p, invf, R: ct.Constant[int], D: ct.Constant[int], RD: ct.Constant[
 
 
 @ct.kernel
-def _indexer_store(IQK, POS, SLOTS, QW, invf, Qi, IK, eps: float, Hi: ct.Constant[int], Di: ct.Constant[int],
-                   RD: ct.Constant[int], BS: ct.Constant[int]):
-    """One block per token: qi = rope(rmsnorm(q)) for every head; the raw key into the paged cache."""
+def _indexer_store(IQK, POS, SLOTS, QW, invf, Qi, IK, IKH, eps: float, NG: int, Hi: ct.Constant[int],
+                   Di: ct.Constant[int], RD: ct.Constant[int], BS: ct.Constant[int], HOSTED: ct.Constant[bool]):
+    """One block per token: qi = rope(rmsnorm(q)) for every head; the raw key into the paged
+    cache (HOSTED: blocks from NG on are in IKH, as in kernels/attention.py)."""
     t = ct.bid(0)
     p = ct.load(POS, (t, 0), shape=())
     q = ct.load(IQK, (t, 0), shape=(1, Hi * Di)).reshape((Hi, Di)).astype(ct.float32)
@@ -53,12 +54,19 @@ def _indexer_store(IQK, POS, SLOTS, QW, invf, Qi, IK, eps: float, Hi: ct.Constan
     ct.store(Qi, (t, 0, 0), tile=_rope(q, p, invf, Hi, Di, RD).reshape((1, Hi, Di)).astype(Qi.dtype))
     slot = ct.load(SLOTS, (t,), shape=())
     k = ct.load(IQK, (t, Hi), shape=(1, Di))   # column tile Hi of width Di: the raw key
-    ct.store(IK, (slot // BS, slot % BS, 0), tile=k.reshape((1, 1, Di)))
+    blk = slot // BS
+    near = True
+    if HOSTED:
+        near = blk < NG
+        if blk >= NG:
+            ct.store(IKH, (blk - NG, slot % BS, 0), tile=k.reshape((1, 1, Di)))
+    if near:
+        ct.store(IK, (blk, slot % BS, 0), tile=k.reshape((1, 1, Di)))
 
 
 @ct.kernel
-def _indexer_group(POS, SLOTS, IK, KW, invf, KG, eps: float, Di: ct.Constant[int], RD: ct.Constant[int],
-                   BS: ct.Constant[int], G: ct.Constant[int]):
+def _indexer_group(POS, SLOTS, IK, IKH, KW, invf, KG, eps: float, NG: int, Di: ct.Constant[int],
+                   RD: ct.Constant[int], BS: ct.Constant[int], G: ct.Constant[int], HOSTED: ct.Constant[bool]):
     """One block per token; the token that completes a group (position % G == G - 1) writes its key:
     rope(rmsnorm(mean of the group's G raw keys)) at the group's first position. A group's positions
     share a cache block (BS % G == 0)."""
@@ -67,7 +75,14 @@ def _indexer_group(POS, SLOTS, IK, KW, invf, KG, eps: float, Di: ct.Constant[int
     if p % G == G - 1:
         slot = ct.load(SLOTS, (t,), shape=())
         blk, off = slot // BS, slot % BS
-        k = ct.load(IK, (blk, off // G, 0), shape=(1, G, Di)).reshape((G, Di)).astype(ct.float32)
+        if HOSTED:
+            if blk < NG:
+                raw = ct.load(IK, (blk, off // G, 0), shape=(1, G, Di))
+            else:
+                raw = ct.load(IKH, (blk - NG, off // G, 0), shape=(1, G, Di))
+        else:
+            raw = ct.load(IK, (blk, off // G, 0), shape=(1, G, Di))
+        k = raw.reshape((G, Di)).astype(ct.float32)
         k = ct.sum(k, axis=0, keepdims=True) * (1.0 / G)
         w = ct.load(KW, (0,), shape=(Di,)).astype(ct.float32).reshape((1, Di))
         k = k * ct.rsqrt(ct.sum(k * k, axis=1, keepdims=True) / Di + eps) * (1.0 + w)
@@ -143,9 +158,9 @@ def _score_bits(SC, r, c, complete, BC: ct.Constant[int]):
 
 
 @ct.kernel
-def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, NG: int, BC: ct.Constant[int],
+def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, m0: int, NG: int, BC: ct.Constant[int],
                     G: ct.Constant[int], CAP: ct.Constant[int], W: ct.Constant[int]):
-    """One block per token t = r0 + block (row `block` of SC and CAND): mask[g] = 1 for the selected complete
+    """One block per token t = r0 + block (row `block` of SC and CAND, row t - m0 of MASK): mask[g] = 1 for the selected complete
     groups and every group from the token's own incomplete one on (attention masks positions after the token
     itself); the selected complete groups also as a list (LIST[t, :CNT[t]], ascending) for decode attention.
 
@@ -164,7 +179,7 @@ def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, NG: in
     if complete <= budget:
         ones = ct.full((1, BC), 1, ct.uint8)
         for c in range(nt):
-            ct.store(MASK, (t, c), tile=ones)
+            ct.store(MASK, (t - m0, c), tile=ones)
         for c in range(nc):
             g = c * BC + one
             ct.scatter(LIST, (t, g), g, mask=g < complete)
@@ -209,8 +224,8 @@ def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, NG: in
             eq = bits == lo
             sel = (bits > lo) | (eq & (ct.cumsum(ct.where(eq, 1, 0), axis=1) <= need))
             for c in range(nt):
-                ct.store(MASK, (t, c), tile=ct.where(c * BC + one >= complete, 1, 0).astype(ct.uint8))
-            ct.scatter(MASK, (t, g), ct.full((1, CAP), 1, ct.uint8), mask=sel)
+                ct.store(MASK, (t - m0, c), tile=ct.where(c * BC + one >= complete, 1, 0).astype(ct.uint8))
+            ct.scatter(MASK, (t - m0, g), ct.full((1, CAP), 1, ct.uint8), mask=sel)
             ct.scatter(LIST, (t, ct.cumsum(ct.where(sel, 1, 0), axis=1) - 1), g, mask=sel)
         else:              # more than CAP groups score within one bit pattern of the threshold: ties at lo
             gt = 0
@@ -224,7 +239,7 @@ def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, NG: in
                 eq = ct.where(bits == lo, 1, 0)
                 sel = (bits > lo) | ((eq > 0) & (ct.cumsum(eq, axis=1) + seen <= need))
                 g = c * BC + one
-                ct.store(MASK, (t, c), tile=ct.where(sel | (g >= complete), 1, 0).astype(ct.uint8))
+                ct.store(MASK, (t - m0, c), tile=ct.where(sel | (g >= complete), 1, 0).astype(ct.uint8))
                 si = ct.where(sel, 1, 0)
                 ct.scatter(LIST, (t, ct.cumsum(si, axis=1) + nsel - 1), g, mask=sel)
                 seen = seen + ct.sum(eq)
@@ -232,23 +247,28 @@ def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, NG: in
 
 
 def store_keys(iqk, positions, slot_mapping, q_norm, k_norm, inv_freq, qi, raw_keys, group_keys, eps, Hi, Di, RD,
-               n_tokens, G=4):
-    """Normed + rotated queries into qi; raw keys into the cache; the key of every group a token completes."""
+               n_tokens, G=4, host=None):
+    """Normed + rotated queries into qi; raw keys into the cache; the key of every group a token
+    completes. host: raw keys of the blocks beyond raw_keys' own (group_keys has all blocks), or None."""
     BS = raw_keys.shape[1]
-    launch(_indexer_store, n_tokens, iqk, positions, slot_mapping, q_norm, inv_freq, qi, raw_keys, eps, Hi, Di, RD,
-           BS)
-    launch(_indexer_group, n_tokens, positions, slot_mapping, raw_keys, k_norm, inv_freq, group_keys, eps, Di, RD,
-           BS, G)
+    tier = (raw_keys if host is None else host, eps, raw_keys.shape[0])
+    launch(_indexer_store, n_tokens, iqk, positions, slot_mapping, q_norm, inv_freq, qi, raw_keys, *tier, Hi, Di, RD,
+           BS, host is not None)
+    launch(_indexer_group, n_tokens, positions, slot_mapping, raw_keys, tier[0], k_norm, inv_freq, group_keys, *tier[1:],
+           Di, RD, BS, G, host is not None)
 
 
 def select(qi, group_keys, block_tables, tok, n_tokens, budget, Di, G=4, prefill_tiles=None, n_tiles=0,
-           decode_info=None, n_decode=0, BQ=32, BPB=8, BC=1024, CAP=1024, W=8, parts=None):
+           decode_info=None, n_decode=0, BQ=32, BPB=8, BC=1024, CAP=1024, W=8, parts=None,
+           mask_rows=None, out=None):
     """-> (mask [T, NG] u8 (NG: groups of the block table's width), list [T, budget] i32, count [T] i32):
     see the module docstring and _indexer_select.
     Every token is a row of a prefill tile (prefill_tiles: attention's tile_info, BQ rows) or of
     decode_info (column 0: its row).
     parts: row ranges to select for one after the other, which bounds the memory of the scores (default: all
-    rows at once): (first row, rows, first tile, tiles, first decode entry, decode entries) each."""
+    rows at once): (first row, rows, first tile, tiles, first decode entry, decode entries) each.
+    mask_rows: rows of the mask, of which the first is the first part's first row (default: T); out: (list, count)
+    to write to, for a step whose rows are selected in several calls."""
     T, Hi, _ = qi.shape
     nblk = block_tables.shape[1]
     GB = group_keys.shape[1]
@@ -258,9 +278,9 @@ def select(qi, group_keys, block_tables, tok, n_tokens, budget, Di, G=4, prefill
     rows = pad16(max(p[1] for p in parts))
     sc = DeviceTensor.empty((rows, NG), "f32")
     cand = DeviceTensor.empty((rows, CAP), "i32")
-    mask = DeviceTensor.empty((T, NG), "u8")
-    lst = DeviceTensor.empty((T, budget), "i32")
-    cnt = DeviceTensor.empty((T,), "i32")
+    mask = DeviceTensor.empty((pad16(mask_rows or T), NG), "u8")
+    lst, cnt = out or (DeviceTensor.empty((T, budget), "i32"), DeviceTensor.empty((T,), "i32"))
+    m0 = parts[0][0]
     for r0, nr, t0, nt, d0, nd in parts:
         if nt:
             launch(_indexer_scores_tiles, (nt, nblk // 4), qi, group_keys, block_tables, prefill_tiles, sc,
@@ -268,5 +288,5 @@ def select(qi, group_keys, block_tables, tok, n_tokens, budget, Di, G=4, prefill
         if nd:
             launch(_indexer_scores, (nd, -(-nblk // BPB)), qi, group_keys, block_tables, tok, decode_info, sc,
                    Di ** -0.5, nblk, d0, r0, Hi, Di, GB, 16, BPB, G)
-        launch(_indexer_select, nr, sc, tok, mask, lst, cnt, cand, budget, r0, NG, BC, G, CAP, W)
+        launch(_indexer_select, nr, sc, tok, mask, lst, cnt, cand, budget, r0, m0, NG, BC, G, CAP, W)
     return mask, lst, cnt

@@ -448,7 +448,7 @@ In long prompts, two kernels spent most of their time on the selection rather th
   and searched alone: about 4 passes. Same groups, ties included; if ties leave more, it works as before.
 - **The mask in `_attn_prefill`** was gathered per (query, key) and took 45% of the kernel. Now a tile loads its 32 x 8
   group flags at once and repeats each for the group's 4 keys. Attention over a 28K prompt: 2.36 -> 1.90 s.
-- **Scores of 1,024 tokens at a time** (`select_parts` in `model/batch.py`), as fast as 4,096 at once with a
+- **Scores of 1,024 tokens at a time** (`mask_parts` in `model/batch.py`), as fast as 4,096 at once with a
   quarter of the memory: 134 MB instead of 537 MB at 128K tokens. The memory plan now counts what grows
   with `--max-model-len`.
 
@@ -468,6 +468,40 @@ text was found at every length.
 Two results against larger changes. Leaving out the softmax's exponentials altogether, which is what
 FlashAttention-4 speeds up on data center GPUs, makes this kernel 0.6% faster. FlashAttention-4 itself (4.0.0b45)
 takes 11.8 ms for 2,048 queries over 26K keys without a mask, this kernel 12.5 ms.
+
+### Contexts beyond the GPU
+
+Code: `HostTier` in `model/qwen4.py`, `TieredPool` in `engine/prefix_cache.py`. Off by default.
+
+With `--kv-offload`, requests longer than half of the GPU's KV blocks (16K of 32K tokens) keep their keys and
+values in pinned host memory, in fp8. Shorter ones stay on the GPU in bf16 as before, and go to the host only when
+the GPU's blocks run out.
+
+- **Decode reads the host blocks in place.** It needs 2,048 selected keys per layer, 1 MB over PCIe.
+- **Prefill copies a layer's blocks to a staging buffer** on the GPU before its attention, since a chunk's queries
+  together select most of the groups. The buffer holds one layer: 0.54 GB at 512K tokens.
+- **The indexer's group keys stay on the GPU** (0.37 GB at 512K tokens): every token is scored against all of them.
+- **Masks and scores of at most 128 MB each**: longer contexts take fewer tokens at a time.
+
+Measured with documents of this length in which 40 numbers were hidden, asked for one by one:
+
+| | 250K tokens (`--max-model-len 262144`) | 510K tokens (`524288`) |
+|---|---|---|
+| Time to first token | 202 s | 579 s |
+| Asked again (prefix cache) | 0.4 s | 0.7 s |
+| Decode | 50 tok/s | 42 tok/s |
+| Numbers found | 36 of 40 | 36 of 40 |
+| Host memory for KV | 3.7 GB | 7.4 GB |
+| Expert slots (7,099 by default) | 6,367 | 6,088 |
+
+(Times and speeds were measured with 165 more expert slots, before 0.25 GiB more was set aside for safety.)
+
+Keeping the blocks on the host costs 11% of the time to the first token and 14% of the decode speed at 126K tokens
+(fp8 in both places, same output tokens). The misses are mostly numbers of a similarly named object; at 97K tokens
+bf16 on the GPU misses some as well (131 of 144 found, fp8 133).
+
+**Short requests wait for a long prompt.** The oldest prompt gets the whole token budget of each step, so short
+requests that arrive during a 480K prompt start only after it: up to 9 minutes. Once it is computed they run normally.
 
 The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, cached
 prefixes are evicted first, then the youngest request is preempted and prefilled again later.
@@ -557,10 +591,11 @@ The defaults favor quality and one to a few requests.
 | `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
 | `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
 | `--max-model-len 131072` | prompts of up to 128K tokens | 77 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
+| `--kv-offload --max-model-len 524288` | prompts of up to 512K tokens | 7.4 GB more RAM (25 GB in all), ~10 minutes to the first token at 510K tokens; [see above](#contexts-beyond-the-gpu) |
 | `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
 | `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
-| `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality not validated for this model; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
+| `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality close to bf16 in English and code, not tested in other languages; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
 
 `--weight-dtype w8a8` is the default, but the Qwen4 kernels have no int8 activations yet: it runs as
 `int8`.

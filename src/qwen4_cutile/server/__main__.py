@@ -26,14 +26,16 @@ def main(argv=None):
                    help="token budget per step (prefill chunk size; smaller: shorter decode stalls, slower prefill)")
     p.add_argument("--decode-prefill-tokens", type=int, default=0,
                    help="prefill tokens per step while some request decodes (0: no cap)")
-    p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")
+    p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens (less KV memory only together with --max-num-seqs, "
+                        "which keeps 2048 tokens each; or set --num-kv-blocks)")
     p.add_argument("--num-kv-blocks", type=int, default=None, help="KV cache blocks (default: from free memory)")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--prefix-cache-slots", type=int, default=8,
                    help="DeltaNet state snapshots kept for prefix caching, ~26 MB each with a bf16 state (0 disables)")
     p.add_argument("--no-speculative", action="store_true", help="disable MTP speculative decoding")
     p.add_argument("--spec-max-batch", type=int, default=16,
-                   help="speculate only while at most this many requests are running")
+                   help="speculate only while at most this many requests are running (the model may set a lower limit: "
+                        "2 for Qwen4)")
     p.add_argument("--num-spec-tokens", type=int, choices=(1, 2, 3), default=3,
                    help="MTP drafts per step at most; fewer are verified when the MTP is unsure of them")
     p.add_argument("--spec2-max-batch", type=int, default=8,

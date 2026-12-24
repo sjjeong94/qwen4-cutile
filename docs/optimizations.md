@@ -53,7 +53,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [Draft only what is likely](#how-many-drafts) | 1 request | see above; sampling at temperature 1: 79 -> 96 tok/s |
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
 | [CUDA graphs](#cuda-graphs) | decode | step 18.9 -> 14.5 ms |
-| [MTP speculative decoding](#speculative-decoding-with-mtp) | 1 request | 73 -> 115 tok/s |
+| [MTP speculative decoding](#speculative-decoding-with-mtp) | 1 or 2 requests | 1 request: 73 -> 115 tok/s; 2 requests: 114 -> 147 |
 | [Draft head over 64K tokens](#draft-head) | 1 request | about +5% to +12% for Korean, English, code and math |
 | [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
 | [More blocks for the hyper-connection kernels](#hyper-connection-kernels) | decode | 16.1 -> 15.3 ms per one-token step |
@@ -216,8 +216,8 @@ its own output). The main model verifies them together with the last token in on
 - **Every draft is verified**, so MTP changes speed and not the sampled tokens.
 - **Rollback is cheap**: a verify step saves the recurrent states after each token, so rejecting a draft
   is a copy and not a recomputation.
-- **Only while one request runs** (`spec_max_batch = 1`): with more requests, the extra tokens touch
-  more distinct experts, and the misses cost more than the drafts save.
+- **Only while one or two requests run** (`spec_max_batch = 2`): with more requests, the extra tokens touch
+  more distinct experts, and the misses cost more than the drafts save ([below](#mtp-with-several-requests)).
 - The MTP layer's experts share the expert cache, so they leave it when MTP is not used.
 
 | One request, greedy | tok/s |
@@ -244,6 +244,23 @@ the MTP gives it and the drafts before it together at least 0.3 (first), 0.5 (se
 
 The output tokens were the same in all 18 prompts, greedy and sampled. New prompts miss the cache more than the
 repeated ones behind the 115 tok/s above.
+
+#### MTP with several requests
+
+An earlier measurement had 2 requests slower with MTP. That was before the GEMMs stored misses, drafts were
+chosen by their probability, and the cache had today's size. Now 2 requests gain as much as one does:
+
+| tok/s, decode only | No MTP | Limit 2 | Limit 3 |
+|---|---|---|---|
+| 2 requests, greedy, 12 new prompts | 114 | 147 | 148 |
+| 2 requests, temperature 1, top-p 0.95, top-k 20 | 116 | 142 | 141 |
+| 2 requests, 400 tokens each | 120 | 161 | 161 |
+| 3 requests | 156 | 156 | 160 |
+| 8 requests | 217 | 211 | 207 |
+
+The output tokens were the same in all 44 answers of each column. "No MTP" is a limit of 1, so it applies from 2
+requests on. Raising the limit costs expert slots also when MTP is not used: a verify step backs up the recurrent
+states, 3 x 32 MB per request. With a limit of 4, 4 requests were slower than without MTP (168 vs 176 tok/s).
 
 ### Draft head
 
@@ -472,7 +489,7 @@ The defaults favor quality and one to a few requests.
 | `SERVE_QWEN4_DENSE_INT4=gdn,attn,shared,head` | throughput with many requests matters most | quality, see below |
 | `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
 | `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
-| `--max-model-len 8192` | long contexts are not needed; the KV memory becomes expert cache | shorter context |
+| `--num-kv-blocks 128` | 8,192 tokens are enough for all running requests together; the KV memory becomes 395 expert slots (8 requests: 216 -> 240 tok/s, 1 request: 110 -> 114) | context of 8,192 tokens; requests are preempted when it runs out |
 | `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
 | `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
@@ -507,11 +524,9 @@ Korean and code text:
 | Fusing the hyper-connection act, up GEMM and mix into one kernel | the kernel got faster, the whole step 0.3 ms slower; without the act it pays off ([above](#hyper-connection-kernels)) |
 | Broadcasting the token row in the expert GEMM instead of gathering rows | 1.8 -> 2.1 ms |
 | Reading decode n-gram rows on background threads | decode about 5% slower, probably from competing for the GIL |
-| MTP with 2 or more requests | slower than plain decoding (8 requests: 157 vs 202 tok/s) |
+| MTP with 4 or more requests | slower than plain decoding (4 requests: 168 vs 176 tok/s) |
 | MTP passes as CUDA graphs | same bits, but only 0.17 ms (0.9%) per step: launching from Python (1.1 ms per step) mostly overlaps the GPU's work |
 | An int4 copy of the whole LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
-
-The MTP measurements predate the admission filter and have not been repeated since.
 
 ## Where time goes now
 

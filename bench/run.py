@@ -8,6 +8,7 @@ Measures, greedy unless noted:
   decode      one request with MTP, prompts new to the expert cache
   sampled     the same at temperature 1.0, top-p 0.95, top-k 20, with a seed
   requests_8  8 requests at once, prefill included
+  requests_2  2 requests at once with MTP, decode only
 
 Prompts and their order are fixed, so the expert cache goes through the same states on every run. Results
 go to bench/results/<commit>.json. --check: exit with status 1 if a speed is more than 10% (--tolerance) below
@@ -145,6 +146,16 @@ class Bench:
             tokens += out
         return float(np.median(speeds[1:])), tokens
 
+    def requests_2(self):
+        for _ in range(2):                       # captures most graphs: one per pair of draft counts
+            self.run([self.chat(q) for q in ("Count from 1 to 50.", "Tell me a joke.")], 60)
+        n = seconds = 0
+        tokens = []
+        for i in range(0, len(QUESTIONS), 2):
+            out, first, total = self.run([self.chat(q) for q in QUESTIONS[i : i + 2]], 120)
+            n, seconds, tokens = n + sum(map(len, out)) - 2, seconds + total - first, tokens + out
+        return n / seconds, tokens
+
 
 def measure(model_dir) -> dict:
     b = Bench(model_dir)
@@ -163,6 +174,7 @@ def measure(model_dir) -> dict:
         for n, count in LENGTHS:
             add(f"ttft_{n}", b.ttft(texts, n, count, rng))
         add("requests_8", b.requests_8())
+        add("requests_2", b.requests_2())
     finally:
         b.engine.shutdown()
     return {"values": values, "tokens": tokens, "samples": b.samples,

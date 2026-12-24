@@ -788,10 +788,11 @@ class _DecodeGraph:
 
 
 class Qwen4Model:
-    # MTP only while one request runs: verifying k tokens per request makes the step's distinct
-    # experts grow with requests x tokens (cache misses, expert reads); 2 requests were already
-    # slower with it (117 vs 122 tok/s), 8 much slower (157 vs 202)
-    spec_max_batch = 1
+    # MTP only while at most this many requests run: verifying k tokens per request makes the step's
+    # distinct experts grow with requests x tokens (cache misses, expert reads). 2 requests: 114 -> 147
+    # tok/s with it, 3: 156 -> 160, 4: 176 -> 168. Each one more takes 61 expert slots for the backups of
+    # the recurrent states, which cost 8 requests 2-3%.
+    spec_max_batch = 2
     # Captured decode graphs kept, by last use. Each takes 2.5 MB of GPU memory, which the driver keeps for
     # later graphs when one is closed. 16 requests that finish one by one need 16; a new capture costs 35 ms.
     MAX_GRAPHS = 32

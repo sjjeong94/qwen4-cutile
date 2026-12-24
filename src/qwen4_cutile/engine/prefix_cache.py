@@ -60,6 +60,35 @@ class BlockPool:
                 self.free.append(b)
 
 
+class LendingPool(BlockPool):
+    """A BlockPool that lends its unused blocks to the model's expert cache (ExpertStore.lend, reclaim). Lent
+    blocks count as free: alloc takes them back."""
+    KEEP = 8        # blocks kept when lending, and taken back beyond what is needed, so that most allocations
+    LEND_FROM = 24  # need no reclaim (it uploads the slot table); lend only from this many free ones on
+
+    def __init__(self, num_blocks: int, store):
+        super().__init__(num_blocks)
+        self.store, self.lent = store, 0
+
+    def __len__(self):
+        return len(self.free) + self.lent
+
+    def alloc(self, n: int) -> list[int]:
+        assert n <= len(self)
+        if n > len(self.free):
+            back = min(n - len(self.free) + self.KEEP, self.lent)
+            self.free.extend(self.store.reclaim(back))
+            self.lent -= back
+        return super().alloc(n)
+
+    def lend_idle(self):
+        """Between steps."""
+        if len(self.free) >= self.LEND_FROM:
+            blocks = [self.free.popleft() for _ in range(len(self.free) - self.KEEP)]
+            self.store.lend(blocks)
+            self.lent += len(blocks)
+
+
 @dataclass
 class Entry:
     pos: int            # tokens covered (multiple of block size)

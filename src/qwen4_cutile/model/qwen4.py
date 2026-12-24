@@ -34,6 +34,7 @@ import ctypes
 import json
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import math
 import os
 import time
 from collections import OrderedDict
@@ -50,7 +51,7 @@ from qwen4_cutile.model.config import Qwen4Config
 from qwen4_cutile.model.batch import PREFILL_BQ, ForwardBatch, StepResult
 from qwen4_cutile.runtime import device as dev
 from qwen4_cutile.runtime.safetensors_io import SafetensorsDir, bf16_to_f32, f32_to_bf16
-from qwen4_cutile.runtime.tensor import Arena, _contig_strides
+from qwen4_cutile.runtime.tensor import DTYPES, Arena, _contig_strides
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
 
 log = logging.getLogger("qwen4_cutile.qwen4")
@@ -210,6 +211,7 @@ class ExpertStore:
     FILTER_SEQS = 4   # a step of at least this many requests copies in only the experts
     ADMIT_WINDOW = 4  # that were also missed in one of this many steps before it (see _admit)
     SPARE = 4         # empty slots per layer, which decode's expert GEMMs fill themselves (see allocate)
+    first_shared = 1 << 30   # slots from this one on share their memory with KV blocks (see lend)
 
     def __init__(self, cfg: Qwen4Config, model_dir, st: SafetensorsDir | None = None, mtp: bool = False):
         """mtp: the MTP layer's experts too, as layer num_hidden_layers (they share the GPU cache, so
@@ -251,10 +253,12 @@ class ExpertStore:
             b.close()
         self._bufs = []
 
-    def allocate(self, num_slots: int, max_tokens: int = 16):
+    def allocate(self, num_slots: int, max_tokens: int = 16, shared: int = 0):
         """GPU pools for num_slots experts, filled evenly across layers (the LRU takes over from there).
-        max_tokens: the most tokens of a step that runs without syncing (routing buffer rows)."""
+        max_tokens: the most tokens of a step that runs without syncing (routing buffer rows).
+        shared: the last slots, whose memory the KV cache uses too. They are the KV cache's until lend()."""
         S = self.num_slots = num_slots
+        self.shared, self.first_shared = shared, S - shared
         self.pool = {}
         for k, (a, b) in self.shapes.items():
             self.pool[k] = DT.empty((S * a, b), MEM[k][1])
@@ -266,8 +270,8 @@ class ExpertStore:
         self.usage = np.zeros((self.L, self.E), np.float32)      # how often recent prefill chunks used it
         self.lru: OrderedDict[tuple[int, int], int] = OrderedDict()
         self.step, self.last_miss = 0, {}     # decode steps counted, and the last one that missed an expert
-        self.free = list(range(S - 1, -1, -1))
-        per = S // self.L
+        self.free = list(range(self.first_shared - 1, -1, -1))
+        per = self.first_shared // self.L
         for e in range(min(per, self.E)):
             for i in range(self.L):
                 s = self.free.pop()
@@ -296,6 +300,9 @@ class ExpertStore:
         dev.sync()
 
     # ---- helpers
+    def slot_bytes(self, k: str) -> int:
+        return self.shapes[k][0] * self.shapes[k][1] * np.dtype(MEM[k][0]).itemsize
+
     def layer(self, i: int):
         """(slot table row, gate_up pool, down pool, gate_up host, down host) for the GEMMs of layer i."""
         E, sh, h = self.E, self.shapes, self.host_dt
@@ -313,13 +320,50 @@ class ExpertStore:
         self.slot_of[i, e] = s
         self.lru[(i, e)] = s
 
-    def _take_slot(self, keep=()):
-        """A free slot, or the least recently used one (not in `keep`), taken out of the table."""
-        if self.free:
-            return self.free.pop()
-        victim = next((key for key in self.lru if key not in keep), None) or next(iter(self.lru))
+    def _take_slot(self, keep=(), own=False):
+        """A free slot, or the least recently used one (not in `keep`), taken out of the table.
+        own: not one shared with the KV cache."""
+        ok = (lambda s: s < self.first_shared) if own else (lambda s: True)
+        n = next((n for n in range(len(self.free) - 1, -1, -1) if ok(self.free[n])), None)
+        if n is not None:
+            return self.free.pop(n)
+        victim = (next((key for key, s in self.lru.items() if key not in keep and ok(s)), None)
+                  or next(key for key, s in self.lru.items() if ok(s)))
         self.slot_of[victim] = -1
         return self.lru.pop(victim)
+
+    # ---- slots shared with the KV cache
+    # KV block b and slot first_shared + b are the same memory (Qwen4Cache), so KV blocks no request uses hold
+    # experts. Both calls come between steps, when no prefill ring is out. The spare slots are never shared:
+    # the last step's GEMMs may have stored an expert there that only the next maintain() learns about.
+    def lend(self, blocks):
+        """The KV cache does not use these blocks now: cache experts there. Copies into them wait for the
+        kernels launched before (maintain, begin_prefill), which may still read the KV."""
+        self.free += [self.first_shared + b for b in blocks]
+
+    def reclaim(self, n: int) -> list[int]:
+        """n lent blocks back for the KV cache, zeroed: empty ones first, then those of the least recently
+        used experts (host memory has every expert, so nothing is saved)."""
+        assert not self.ring and not self.staged
+        F = self.first_shared
+        self._apply_done()
+        if sum(s >= F for s in self.free) + sum(s >= F for s in self.lru.values()) < n:
+            self._apply_done(wait=True)            # the others are being copied into
+        slots = [s for s in self.free if s >= F][:n]
+        taken = set(slots)
+        self.free = [s for s in self.free if s not in taken]
+        for key in [key for key, s in self.lru.items() if s >= F][: n - len(slots)]:
+            self.slot_of[key] = -1
+            slots.append(self.lru.pop(key))
+        assert len(slots) == n, (len(slots), n)
+        self._upload()       # on the compute stream: after the kernels that read these experts, before KV writes
+        for s in slots:
+            self._zero(s)    # the MTP's KV has positions that are read but were never written: no NaNs there
+        return [s - F for s in slots]
+
+    def _zero(self, s: int):
+        for t, (a, b) in zip(self.pool.values(), self.shapes.values()):
+            t[s * a : (s + 1) * a].zero_()
 
     def _upload(self):
         self.slot_dev.copy_from_host(self.slot_of, sync=False)   # staged: the host copy may change after
@@ -516,7 +560,7 @@ class ExpertStore:
             changed = self._apply_done()
             for (i, e), r in filled.items():
                 s = self.spare[i, r]
-                self.spare[i, r] = self._take_slot(keep=used)
+                self.spare[i, r] = self._take_slot(keep=used, own=True)
                 if (i, e) in self.inflight or self.slot_of[i, e] >= 0:   # an older miss's copy: keep that one
                     self.free.append(int(s))
                 else:
@@ -691,18 +735,30 @@ class Qwen4Cache:
     """Paged KV for the attention layers; per slot: DeltaNet conv + recurrent state, PLE conv state."""
 
     def __init__(self, cfg: Qwen4Config, num_slots: int, num_blocks: int, block_size: int = 64, mtp: bool = False,
-                 ssm_dtype: str = "bf16", kv_dtype: str = "bf16"):
+                 ssm_dtype: str = "bf16", kv_dtype: str = "bf16", experts: ExpertStore | None = None):
+        """experts: put the blocks into this store's shared slots (one each, see shared_layout); the blocks may
+        be used while they are not lent to it."""
         self.num_slots, self.num_blocks, self.block_size = num_slots, num_blocks, block_size
         Hkv, D = cfg.num_key_value_heads, cfg.head_dim
         self.k, self.v, self.conv, self.ssm, self.ple_conv = {}, {}, {}, {}, {}
         self.ik, self.ig = {}, {}   # indexer: raw keys per position, normed + rotated key per group
         self.ple_ids = {}   # (layer, slot) -> last ngram_size - 1 tokens (host)
         self.ngram_ctx, self.eos = cfg.ngram_size - 1, cfg.eos_token_id
-        for i in list(cfg.full_layers) + (["mtp"] if mtp else []):
-            self.k[i] = DT.zeros((num_blocks, Hkv, block_size, D), KV_STORAGE[kv_dtype])
-            self.v[i] = DT.zeros((num_blocks, Hkv, block_size, D), KV_STORAGE[kv_dtype])
-            self.ik[i] = DT.zeros((num_blocks, block_size, cfg.indexer_head_dim), "bf16")
-            self.ig[i] = DT.zeros((num_blocks, block_size // cfg.indexer_group, cfg.indexer_head_dim), "bf16")
+        place = {}
+        if experts is not None:
+            assert num_blocks <= experts.shared
+            place, _ = self.shared_layout(cfg, block_size, mtp, kv_dtype)
+            for s in range(experts.first_shared, experts.num_slots):
+                experts._zero(s)
+        for name, i, shape, dtype in self._block_arrays(cfg, block_size, mtp, kv_dtype):
+            if (name, i) in place:
+                region, off = place[name, i]
+                pool, stride = experts.pool[region], experts.slot_bytes(region)
+                t = DT(pool.buf, pool.ptr + experts.first_shared * stride + off, (num_blocks,) + shape,
+                       (stride // DTYPES[dtype][0],) + _contig_strides(shape), dtype)
+            else:
+                t = DT.zeros((num_blocks,) + shape, dtype)
+            getattr(self, name)[i] = t
         Hv, Dk, Dv = cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim
         for i in cfg.linear_layers:
             self.conv[i] = DT.zeros((num_slots, cfg.linear_conv_kernel_dim - 1, cfg.linear_conv_dim), "bf16")
@@ -710,6 +766,35 @@ class Qwen4Cache:
         for i in cfg.ple_layers:
             self.ple_conv[i] = DT.zeros((num_slots, Qwen4Cache._ple_state_rows(cfg), cfg.hc_count * cfg.hidden_size),
                                         "bf16")
+
+    @staticmethod
+    def _block_arrays(cfg: Qwen4Config, block_size: int, mtp: bool, kv_dtype: str) -> list:
+        """What a KV block consists of: (attribute, layer, shape per block, dtype)."""
+        kv = (cfg.num_key_value_heads, block_size, cfg.head_dim), KV_STORAGE[kv_dtype]
+        idx = lambda rows: ((rows, cfg.indexer_head_dim), "bf16")
+        return [(name, i, *a) for i in list(cfg.full_layers) + (["mtp"] if mtp else [])
+                for name, a in (("k", kv), ("v", kv), ("ik", idx(block_size)),
+                                ("ig", idx(block_size // cfg.indexer_group)))]
+
+    @staticmethod
+    def shared_layout(cfg: Qwen4Config, block_size: int, mtp: bool = False, kv_dtype: str = "bf16"):
+        """Where a KV block's arrays go in an expert slot, whose parts lie in four pools: {(attribute, layer):
+        (pool, byte offset)}, and the bytes per block that do not fit (they get memory of their own). With bf16 KV,
+        64 tokens per block and the MTP, only the group keys (45 KB) are left over and the slot is full to the
+        byte. None if a block would fill less than 90% of a slot (fp8 KV: half)."""
+        left = {k: a * b if k.endswith("_p") else a // 2 * b * 4 for k, (a, b) in expert_shapes(cfg).items()}
+        size, used, place, rest = dict(left), 0, {}, 0
+        arrays = [(math.prod(shape) * DTYPES[dt][0], name, i)
+                  for name, i, shape, dt in Qwen4Cache._block_arrays(cfg, block_size, mtp, kv_dtype)]
+        for n, name, i in sorted(arrays, key=lambda a: -a[0]):
+            pool = next((k for k in left if left[k] >= n), None)
+            if pool is None:
+                rest += n
+                continue
+            place[name, i] = pool, size[pool] - left[pool]
+            left[pool] -= n
+            used += n
+        return (place, rest) if used >= 0.9 * sum(size.values()) else None
 
     @staticmethod
     def _ple_state_rows(cfg):
@@ -799,9 +884,10 @@ class Qwen4Model:
     takes_reserve = True     # the engine passes the GPU memory to leave free (see __init__)
 
     def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
-                 weight_dtype: str = "int8", reserve_bytes: int | None = None):
+                 weight_dtype: str = "int8", reserve_bytes: int | None = None, shared_slots: int = 0):
         """reserve_bytes: GPU memory to leave free for the KV cache, state slots and activations after
-        the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB."""
+        the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB.
+        shared_slots: expert slots whose memory is also KV blocks (Qwen4Cache's experts=)."""
         dev.init()
         self.cfg = c = cfg or Qwen4Config.from_model_dir(model_dir)
         t = time.perf_counter()
@@ -814,7 +900,7 @@ class Qwen4Model:
         from cuda.bindings import driver
         _, free, _ = driver.cuMemGetInfo()
         slots = int((free - reserve_bytes) // self.experts.bytes_per_expert)
-        self.experts.allocate(slots)
+        self.experts.allocate(slots, shared=shared_slots)
         self._pairs = {}
         self.use_graphs = os.environ.get("SERVE_QWEN4_GRAPHS", "1") != "0"
         self._graphs, self._arena, self._graph_cache = {}, None, None

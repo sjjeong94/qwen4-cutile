@@ -30,8 +30,10 @@ class ExpertPrefetchTest(unittest.TestCase):
         st.hits = st.misses = 0
         st.copy_stream = mock.MagicMock()
         self.holds, self.copies, self.table = {}, 0, st.slot_of.copy()
+        self.kv = []             # shared slots the KV cache has now
 
         def copy(i, e, s, stream):
+            self.assertNotIn(s, self.kv, "overwrote KV")
             if stream is st.copy_stream:   # copies on the compute stream are ordered with the table's upload
                 # (its own entry may be there already: the GEMMs that read it wait for the copy)
                 self.assertLessEqual(set(zip(*np.nonzero(self.table == s))), {(i, e)}, "overwrote a slot in use")
@@ -53,7 +55,7 @@ class ExpertPrefetchTest(unittest.TestCase):
                 self.assertEqual(self.holds[self.table[i, e]], (i, e))
         owned = list(st.lru.values()) + st.free + st.spare[st.spare >= 0].tolist() + [
             s for _, items in st.pending for *_, s in items]
-        owned +=st.ring + [s for _, d in st.staged.values() for s in d.values()]
+        owned += self.kv + st.ring + [s for _, d in st.staged.values() for s in d.values()]
         self.assertEqual(sorted(owned), list(range(self.S)))
         if whole:
             self.assertEqual((st.ring, st.staged, st.uncopied), ([], {}, {}))
@@ -128,6 +130,49 @@ class ExpertPrefetchTest(unittest.TestCase):
                 if n % 20 == 19:
                     st.maintain()
                     self.chunk(rng, 100)
+
+    def test_slots_shared_with_the_kv_cache(self):
+        """Blocks lent and taken back between random decode and prefill steps, up to all of them."""
+        rng, st, n_shared = np.random.default_rng(3), self.st, 16
+        st.first_shared = self.S - n_shared
+        for key in [key for key, s in st.lru.items() if s >= st.first_shared]:
+            st.slot_of[key] = -1
+            del st.lru[key]
+        st.free = [s for s in st.free if s < st.first_shared]
+        self.kv = list(range(st.first_shared, self.S))
+        st.spare = np.array([[st._take_slot(own=True) if i < st.main_layers and r < 2 else -1
+                              for r in range(ExpertStore.SPARE)] for i in range(self.L)], np.int32)
+        st._upload()
+
+        def zero(s):
+            self.assertFalse((self.table == s).any(), "zeroed before the table was uploaded")
+            self.assertNotIn(s, [x for _, items in st.pending for *_, x in items])
+            self.holds[s] = None
+        st._zero = zero
+        st.copy_stream.record = lambda: mock.MagicMock(is_done=bool(rng.random() < 0.4))
+        cached = 0
+        with mock.patch.object(ExpertStore, "SPARE", 2):
+            for n in range(400):
+                for ev, _ in st.pending[:-1]:     # (this store is small: copies end within two steps)
+                    ev.is_done = True
+                if self.kv and rng.random() < 0.5:
+                    k = int(rng.integers(1, len(self.kv) + 1))
+                    given, self.kv = self.kv[:k], self.kv[k:]
+                    st.lend([s - st.first_shared for s in given])
+                lent = n_shared - len(self.kv)
+                if lent and rng.random() < 0.5:
+                    k = lent if rng.random() < 0.3 else int(rng.integers(1, lent + 1))
+                    back = st.reclaim(k)
+                    self.assertEqual(len(set(back)), k)
+                    self.kv += [b + st.first_shared for b in back]
+                self.check()
+                self.decode_step(rng, int(rng.integers(1, 3)), int(rng.choice([1, 4])))
+                self.assertTrue((st.spare < st.first_shared).all())
+                cached += sum(s >= st.first_shared for s in st.lru.values())
+                if n % 20 == 19:
+                    st.maintain()
+                    self.chunk(rng, 100)
+        self.assertGreater(cached, 400)      # lent slots do hold experts
 
     def test_a_failed_step_gives_the_slots_back(self):
         rng = np.random.default_rng(1)

@@ -26,8 +26,7 @@ def main(argv=None):
                    help="token budget per step (prefill chunk size; smaller: shorter decode stalls, slower prefill)")
     p.add_argument("--decode-prefill-tokens", type=int, default=0,
                    help="prefill tokens per step while some request decodes (0: no cap)")
-    p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens (less KV memory only together with --max-num-seqs, "
-                        "which keeps 2048 tokens each; or set --num-kv-blocks)")
+    p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")
     p.add_argument("--num-kv-blocks", type=int, default=None, help="KV cache blocks (default: from free memory)")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--prefix-cache-slots", type=int, default=8,

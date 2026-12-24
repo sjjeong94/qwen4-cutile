@@ -17,7 +17,7 @@ from tokenizers import Tokenizer
 from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
 from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, select_tokens, take_rows
 from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
-from qwen4_cutile.engine.prefix_cache import BlockPool, PrefixCache
+from qwen4_cutile.engine.prefix_cache import BlockPool, LendingPool, PrefixCache
 from qwen4_cutile.engine.request import Output, Request, Status
 from qwen4_cutile.kernels import gemm, sampling
 from qwen4_cutile.kernels.common import pad16
@@ -146,7 +146,7 @@ class Engine:
         t = time.perf_counter()
         extra = {}
         if getattr(self.model_cls, "takes_reserve", False):
-            extra["reserve_bytes"] = self._plan_offload_model()
+            extra["reserve_bytes"], extra["shared_slots"] = self._plan_offload_model()
         self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
                                     weight_dtype=c.weight_dtype, **extra)
         c.speculative = c.speculative and self.model.has_mtp
@@ -160,7 +160,8 @@ class Engine:
         max_blocks_needed = c.max_num_seqs * -(-c.max_model_len // c.block_size)
         c.num_kv_blocks = min(c.num_kv_blocks, max_blocks_needed)
         self.cache = self.cache_cls(mc, c.max_num_seqs, c.num_kv_blocks, c.block_size, mtp=c.speculative,
-                                ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype)
+                                ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype,
+                                **({"experts": self.model.experts} if extra.get("shared_slots") else {}))
         log.info("model loaded in %.1fs; %d slots (%.2f GB), %d KV blocks x %d = %d tokens (%.2f GB)",
                  time.perf_counter() - t, c.max_num_seqs, c.max_num_seqs * slot_bytes / 1e9,
                  c.num_kv_blocks, c.block_size, c.num_kv_blocks * c.block_size,
@@ -175,17 +176,21 @@ class Engine:
                         ", ".join(kv_room_hints(c)))
             c.max_model_len = fitted
         self.free_slots = deque(range(c.max_num_seqs))
-        self.pool = BlockPool(c.num_kv_blocks)
+        lending = bool(extra.get("shared_slots"))
+        self.pool = LendingPool(c.num_kv_blocks, self.model.experts) if lending else BlockPool(c.num_kv_blocks)
         self.prefix = (PrefixCache(mc, self.cache, self.pool, c.prefix_cache_slots, c.block_size)
                        if c.prefix_cache_slots > 0 else None)
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self._warmup()
+        if lending:     # only now: the warm-up uses free blocks without allocating them
+            self.pool.lend_idle()
 
-    def _plan_offload_model(self) -> int:
+    def _plan_offload_model(self) -> tuple[int, int]:
         """For a model that keeps weights in host memory and caches what it can on the GPU (Qwen4):
         fix the KV cache and state slots up front, and return the GPU memory the model must leave
-        free for them and the activations; it fills the rest with its weight cache."""
+        free for them and the activations; it fills the rest with its weight cache. Second result: the
+        slots of that cache that KV blocks share (one each; 0: the KV cache has its own memory)."""
         c, mc = self.config, self.model_cfg
         c.max_model_len = min(c.max_model_len, self.model_cls.context_limit(mc))
         cap = getattr(self.model_cls, "spec_max_batch", None)   # where speculation stops paying off
@@ -198,6 +203,10 @@ class Engine:
             # a shared pool (requests are preempted when it runs out): one request of the full context,
             # or 2048 tokens for every slot, whichever is more; the rest of the GPU caches experts
             c.num_kv_blocks = -(-max(c.max_model_len, c.max_num_seqs * 2048) // c.block_size)
+        c.num_kv_blocks = min(c.num_kv_blocks, c.max_num_seqs * -(-c.max_model_len // c.block_size))
+        layout = self.cache_cls.shared_layout(mc, c.block_size, c.speculative, c.kv_cache_dtype)
+        if layout is not None:
+            block_bytes = layout[1]     # what does not fit into the shared slot
         # Activations of a prefill chunk (its peak is in the MTP pass over it), and in the 0.3 GiB: graphs, small
         # buffers, fragmentation. Fitted to the worst mixes tried with chunks of 1024, 4096 and 8192 tokens:
         # about the margin stays free.
@@ -213,7 +222,7 @@ class Engine:
             elif c.draft_head == "subset":   # at most: rows as in the model's head
                 spec += SUBSET_TOKENS * mc.hidden_size * (2 if c.weight_dtype == "bf16" else 1.04)
         return int(margin + workspace + (c.max_num_seqs + c.prefix_cache_slots) * slot_bytes
-                   + c.num_kv_blocks * block_bytes + spec)
+                   + c.num_kv_blocks * block_bytes + spec), c.num_kv_blocks if layout is not None else 0
 
     def _kv_budget(self, slot_bytes: int) -> float:
         """Bytes of free GPU memory the KV cache may take."""
@@ -492,6 +501,8 @@ class Engine:
         return SeqInput(tokens, start, r.slot, r.blocks, **kw)
 
     def step(self):
+        if isinstance(self.pool, LendingPool):
+            self.pool.lend_idle()
         plan = self._schedule()
         if not plan:
             if self.waiting and not self.running:

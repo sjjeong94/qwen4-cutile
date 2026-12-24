@@ -49,6 +49,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [Expert GEMMs read misses from host memory](#reading-misses-in-place) | decode | step 21.6 -> 18.1 ms |
 | [Less workspace, more expert slots](#trimming-the-workspace) | everything that misses experts | 8 requests: 143 -> 158 tok/s; 1 request: 101 -> 104 |
 | [bf16 expert scales, in pairs](#expert-scales-in-bf16) | everything that misses experts, decode | 8 requests: 180 -> 200 tok/s; 1 request: 103 -> 109 |
+| [Unused KV blocks hold experts](#kv-memory-as-expert-cache) | everything that misses experts | 8 requests: 212 -> 233 tok/s; 2 requests: 148 -> 156 |
 | [Expert GEMMs store the misses they read](#storing-misses-on-the-way) | decode | with the next row, 1 request: 85 -> 99 tok/s; 8 requests: 130 -> 138 |
 | [Draft only what is likely](#how-many-drafts) | 1 request | see above; sampling at temperature 1: 79 -> 96 tok/s |
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
@@ -87,7 +88,8 @@ Code: `kernels/gemm.py`, `kernels/qwen4.py`, `Weights` and `build_expert_cache` 
 Code: `ExpertStore` in `model/qwen4.py`, `moe_gate_up` and `moe_down` in `kernels/qwen4.py`.
 
 All experts sit in pinned host memory. The GPU memory left after the dense weights, KV cache, state
-slots and workspace becomes a cache of about 6,000 experts (57% of them) with LRU replacement.
+slots and workspace becomes a cache of about 7,100 experts (69% of them) with LRU replacement; 512 of them
+give way when the KV cache [needs the memory](#kv-memory-as-expert-cache).
 
 ### Reading misses in place
 
@@ -147,6 +149,39 @@ The files on disk keep f32, and the scales are rounded while they are read (1 s 
 | 8 requests | 179.8, 180.1 tok/s | 200.2, 200.8 tok/s |
 
 At a fixed 6,336 slots, 8 requests went from 173 to 182 tok/s, so about half of the gain is the kernels'.
+
+### KV memory as expert cache
+
+Code: `ExpertStore.lend` and `reclaim`, `Qwen4Cache.shared_layout`, `LendingPool` in `engine/prefix_cache.py`.
+
+The KV cache holds 32K tokens (512 blocks, 0.85 GB), and most of the time nearly all of it is unused. Its blocks
+and 512 of the expert slots are therefore the same memory:
+
+- **One block is one slot.** A slot's four arrays (weights and scales of both matrices) take a block's keys, values
+  and raw indexer keys of all 11 attention layers, to the byte. Only the indexer's group keys (45 KB per block)
+  have memory of their own. The kernels see ordinary arrays with a larger stride between blocks, which cost no
+  speed at 1, 2 and 8 requests and with 28K tokens of context.
+- **Lending.** Between steps, free blocks beyond a few in hand become free expert slots.
+- **Taking back.** When requests need more blocks, empty slots go first, then those of the least recently used
+  experts. They leave the slot table, and the block is zeroed. Host memory has every expert, so nothing is
+  written back. The longest of 43 such calls took 2.8 ms.
+- **No waiting.** Table updates, zeroing and KV writes are ordered on the compute stream, and copies of experts wait
+  for the kernels before them. The slots that the GEMMs fill themselves ([below](#storing-misses-on-the-way)) are
+  never shared ones, because the host learns what they hold only at the next step.
+
+The GPU holds up to 7,099 experts instead of 6,587, and still 6,587 when the KV cache is full. Same output tokens in
+every row:
+
+| tok/s, decode only | Separate memory | Shared |
+|---|---|---|
+| 1 request | 109 | 112 |
+| 2 requests | 148 | 156 |
+| 4 requests | 175 | 181 |
+| 8 requests | 212 | 233 |
+| 8 requests, right after a 32,000-token prompt | 200, 202 | 228, 229 |
+
+A 32,000-token prompt takes as long as before (13.5 s to the first token, 107 tok/s after it). Entries of the
+[prefix cache](#prefix-caching) count as used blocks. fp8 KV would fill only half of a slot and keeps its own memory.
 
 ### Storing misses on the way
 
@@ -489,11 +524,10 @@ The defaults favor quality and one to a few requests.
 | `SERVE_QWEN4_DENSE_INT4=gdn,attn,shared,head` | throughput with many requests matters most | quality, see below |
 | `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
 | `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
-| `--num-kv-blocks 128` | 8,192 tokens are enough for all running requests together; the KV memory becomes 395 expert slots (8 requests: 216 -> 240 tok/s, 1 request: 110 -> 114) | context of 8,192 tokens; requests are preempted when it runs out |
 | `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
 | `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
-| `--kv-cache-dtype fp8` | more KV or expert memory is needed | quality not validated for this model |
+| `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality not validated for this model; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
 
 `--weight-dtype w8a8` is the default, but the Qwen4 kernels have no int8 activations yet: it runs as
 `int8`.

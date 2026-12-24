@@ -37,7 +37,8 @@ prefix caching, 32K context by default (tested up to 128K with
 - Second turn over a 30K-token document: 0.22 s to first token, because of prefix caching
 
 How it gets there, the settings that trade quality or latency for speed, and what did not work:
-[docs/optimizations.md](docs/optimizations.md).
+[docs/optimizations.md](docs/optimizations.md). The GPU runtime APIs in use:
+[docs/runtime.md](docs/runtime.md).
 
 ## Tests
 

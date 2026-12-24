@@ -500,8 +500,7 @@ Keeping the blocks on the host costs 11% of the time to the first token and 14% 
 (fp8 in both places, same output tokens). The misses are mostly numbers of a similarly named object; at 97K tokens
 bf16 on the GPU misses some as well (131 of 144 found, fp8 133).
 
-**Short requests wait for a long prompt.** The oldest prompt gets the whole token budget of each step, so short
-requests that arrive during a 480K prompt start only after it: up to 9 minutes. Once it is computed they run normally.
+Other requests run in between, see [Long prompts next to other requests](#long-prompts-next-to-other-requests).
 
 The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, cached
 prefixes are evicted first, then the youngest request is preempted and prefilled again later.
@@ -538,6 +537,33 @@ Code: `engine/engine.py`, `engine/prefix_cache.py`.
 
 Decodes and prefill chunks of any requests share a step, and new requests join between steps.
 `--decode-prefill-tokens` limits how much prefill a step may contain while others decode.
+
+### Long prompts next to other requests
+
+A prompt of several steps used to take the whole token budget of each step until it was done, and requests that
+came later waited for it: 9 minutes in the worst case with a 480K prompt. Admitting them alone would not have
+helped, as a step with a chunk of 4,096 of its tokens takes about 5 s and gives every other request one token. Now
+(`_schedule` in `engine/engine.py`):
+
+- **Time is shared.** After a step with a chunk of a long prompt, steps without one follow for as long as it took, if
+  there is anything else to compute (`--long-prompt-share`, default 0.5). Alone, a long prompt runs as before.
+- **Several long prompts take turns**: the oldest one, and the one with the least left to compute.
+- **Requests start only if the running prompts keep the KV blocks they will need**, and never displace an older
+  request. A long prompt that finds no slot or blocks because of younger requests is let in before more of those.
+
+Requests that arrive during a long prompt, streamed (150 tokens each):
+
+| | Before | Now |
+|---|---|---|
+| One short request during a 97K prompt: first token | 45 s | 1.7 s |
+| - its last token | 47.5 s | 5.4 s |
+| Six short requests 4 minutes into a 480K prompt: last token | 311 s | 4.6 s |
+| 23K prompt 5 minutes into a 480K prompt: first token | not measured (over 4 minutes) | 37 s |
+| The 97K prompt itself, with 7 short requests (before: 1) | 55 s | 56 s |
+| The 480K prompt itself, with the requests above and 3 more | 548 s (12 short requests) | 573 s |
+
+The cost: a request that decodes for a long time takes half of the time from a long prompt, which can then take up to
+twice as long. A request's output pauses while a chunk is computed, 2 s in the 97K prompt and longer in longer ones.
 
 ### Prefix caching
 
@@ -589,6 +615,7 @@ The defaults favor quality and one to a few requests.
 |---|---|---|
 | `SERVE_QWEN4_DENSE_INT4=gdn,attn,shared,head` | throughput with many requests matters most | quality, see below |
 | `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
+| `--long-prompt-share 0.8` | long prompts matter more than the requests next to them (0.2: the other way round) | those get a fifth of the time while a long prompt is computed |
 | `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
 | `--max-model-len 131072` | prompts of up to 128K tokens | 77 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
 | `--kv-offload --max-model-len 524288` | prompts of up to 512K tokens | 7.4 GB more RAM (25 GB in all), ~10 minutes to the first token at 510K tokens; [see above](#contexts-beyond-the-gpu) |

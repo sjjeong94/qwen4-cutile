@@ -26,6 +26,9 @@ def main(argv=None):
                    help="token budget per step (prefill chunk size; smaller: shorter decode stalls, slower prefill)")
     p.add_argument("--decode-prefill-tokens", type=int, default=0,
                    help="prefill tokens per step while some request decodes (0: no cap)")
+    p.add_argument("--long-prompt-share", type=float, default=0.5,
+                   help="share of the time that prompts longer than a step get while there are other requests "
+                        "(1: a chunk of them in every step)")
     p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")
     p.add_argument("--num-kv-blocks", type=int, default=None, help="KV cache blocks (default: from free memory)")
     p.add_argument("--kv-offload", action="store_true",
@@ -64,7 +67,7 @@ def main(argv=None):
     engine = Engine(EngineConfig(
         model_dir=args.model, max_num_seqs=args.max_num_seqs,
         max_num_batched_tokens=args.max_num_batched_tokens, max_model_len=args.max_model_len,
-        decode_prefill_tokens=args.decode_prefill_tokens,
+        decode_prefill_tokens=args.decode_prefill_tokens, long_prompt_share=args.long_prompt_share,
         num_kv_blocks=args.num_kv_blocks, kv_offload=args.kv_offload, gpu_memory_utilization=args.gpu_memory_utilization,
         prefix_cache_slots=args.prefix_cache_slots, speculative=not args.no_speculative,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,

@@ -44,6 +44,8 @@ class EngineConfig:
                                            # uncached expert fewer times, but stall running decodes for longer
     decode_prefill_tokens: int = 0         # prefill tokens per step while some request decodes (0: no cap):
                                            # bounds the decode stall a long prefill causes
+    long_prompt_share: float = 0.5         # share of the time that prompts of several steps get while there are other
+                                           # requests (1: a chunk of them in every step)
     max_model_len: int = 32768
     block_size: int = 64
     num_kv_blocks: int | None = None       # None: size from free GPU memory
@@ -69,6 +71,8 @@ class EngineConfig:
 class Engine:
     def __init__(self, config: EngineConfig):
         self.config = config
+        if not 0 < config.long_prompt_share <= 1:
+            raise ValueError("long_prompt_share must be above 0 and at most 1")
         self.model_dir = Path(config.model_dir)
         self.model_cfg = load_config(self.model_dir)
         self.model_cls, self.cache_cls = model_classes(self.model_cfg)
@@ -431,17 +435,97 @@ class Engine:
         victim.status = Status.WAITING
         self.waiting.appendleft(victim)
 
+    # State of _schedule for long prompts
+    _long_at = 0.0                      # when the next chunk of one is due
+    _long_step = False                  # does this step have such a chunk?
+    _oldest_next = True                 # whose turn it is, see _long_chunk
+    _blocked: Request | None = None     # the oldest one that found no slot or blocks to start
+
+    def _is_long(self, req: Request) -> bool:
+        """Does req have more to compute than fits into a step?"""
+        return req.num_tokens - req.num_cached > self.config.max_num_batched_tokens
+
+    def _num_active(self) -> int:
+        """Running requests without those in the middle of a long prompt, which do not decode soon."""
+        return sum(not self._is_long(r) for r in self.running)
+
+    def _prompt_blocks(self) -> int:
+        """Blocks the running requests still need for their prompts."""
+        return sum(self._blocks_needed(r, r.num_tokens) for r in self.running)
+
+    def _stuck(self, req: Request) -> bool:
+        """Can a waiting long prompt not start before some older request ends, whatever happens to younger ones?"""
+        c = self.config
+        older = [r for r in self.running if r.arrival < req.arrival]
+        held = len({b for r in older for b in r.blocks}) + sum(self._blocks_needed(r, r.num_tokens) for r in older)
+        return held + len(older) + self._blocks_needed(req, req.num_tokens) > c.num_kv_blocks + c.num_host_kv_blocks
+
+    def _make_room(self, req: Request, n: int, plan: list) -> bool:
+        """Blocks for the next n tokens of a running request, taken from younger ones if necessary."""
+        while not self._grow(req, req.num_cached + n):
+            planned = [p for p, _ in plan]
+            victims = [r for r in self.running if r.arrival > req.arrival and r not in planned]
+            if victims:
+                self._preempt(max(victims, key=lambda r: r.arrival))
+                continue
+            if not (planned and self._is_long(req)):    # (a long prompt may have to wait for this step's requests)
+                self._preempt(req)      # could not even fit itself
+            return False
+        return True
+
+    def _admit(self, req: Request, budget: int) -> int:
+        """Start a waiting request if there are blocks for its prompt, besides those that running prompts will
+        need. Returns the tokens to compute in this step (0: not started)."""
+        bs = self.config.block_size
+        if self.prefix is not None:   # keep a system prompt in use, also when a longer entry is hit
+            self.prefix.touch(req.shared_key)
+        hit = self.prefix.lookup(req.key_ids) if self.prefix is not None else None
+        if hit is not None:  # share the cached prefix's KV blocks (state is copied once admitted)
+            req.blocks = self.prefix.pin(hit)
+            req.num_cached = req.cached_tokens = hit.pos
+        if self.prefix is not None:
+            p = (len(req.prompt_ids) - 1) // bs * bs
+            req.snap_points = [q for q in sorted({req.shared_pos, p}) if q > req.num_cached]
+        n = self._chunk(req, min(req.num_tokens - req.num_cached, budget))
+        # keep a block per running seq for decode growth
+        rest = self._blocks_needed(req, req.num_tokens) - self._blocks_needed(req, req.num_cached + n)
+        reserve = len(self.running) + self._prompt_blocks() + rest
+        if (self._is_long(req) and self._stuck(req)) or not self._grow(req, req.num_cached + n, reserve):
+            self._release(req)       # unpin; the slot was never taken
+            req.cached_tokens = 0
+            return 0
+        self.waiting.remove(req)
+        req.verify = 0
+        req.slot = self.free_slots.popleft()
+        if hit is None:
+            self.cache.reset_slot(req.slot)
+        else:
+            self.prefix.load(hit, req.slot, req.key_ids)
+        req.status = Status.RUNNING
+        self.running.append(req)
+        return n
+
     def _schedule(self) -> list[tuple[Request, int]]:
+        """[(request, tokens)] of the next step: every decode, then prompts in order of arrival.
+
+        A prompt that takes several steps ("long") would hold up everything else: the steps of a 480K prompt
+        take 5 s each, and other requests would get a token in each, or not even start. So after a step with a
+        chunk of a long prompt, steps without one follow for as long as that one took (long_prompt_share), if
+        there is anything else to compute."""
         c = self.config
         budget = c.max_num_batched_tokens
         plan: list[tuple[Request, int]] = []
-        spec_on = c.speculative and len(self.running) <= c.spec_max_batch
-        max_drafts = c.num_spec_tokens if len(self.running) <= c.spec2_max_batch else 1   # bounds backup rows
+        active = self._num_active()
+        spec_on = c.speculative and active <= c.spec_max_batch
+        max_drafts = c.num_spec_tokens if active <= c.spec2_max_batch else 1   # bounds backup rows
         decoding = any(r.num_tokens - r.num_cached == 1 for r in self.running)
         prefill_budget = c.decode_prefill_tokens if decoding and c.decode_prefill_tokens > 0 else budget
-        # 1) running sequences, oldest first: decode (1 token) or continue prefill
+        long_due = time.monotonic() >= self._long_at
+        # a long prompt whose turn it is gets at least half of the step
+        kept = prefill_budget // 2 if long_due and any(map(self._is_long, (*self.running, *self.waiting))) else 0
+        # 1) running sequences, oldest first: decode (1 token) or finish the prompt
         for req in sorted(self.running, key=lambda r: r.arrival):
-            if req not in self.running or budget <= 0:
+            if req not in self.running or budget <= 0 or self._is_long(req):
                 continue
             remaining = req.num_tokens - req.num_cached
             # drafts that fit the budget and leave room for the token sampled after them
@@ -454,57 +538,73 @@ class Engine:
             else:
                 if remaining == 1:
                     n = 1
-                elif prefill_budget <= 0:
+                elif prefill_budget <= kept:
                     continue
                 else:
-                    n = self._chunk(req, min(remaining, budget, prefill_budget))
-            while not self._grow(req, req.num_cached + n):
-                victims = [r for r in self.running if r is not req and r not in [p for p, _ in plan]]
-                if not victims:
-                    break
-                self._preempt(max(victims, key=lambda r: r.arrival))
-            else:
+                    n = self._chunk(req, min(remaining, budget, prefill_budget - kept))
+            if self._make_room(req, n, plan):
                 plan.append((req, n))
                 budget -= n
                 if remaining > 1:
                     prefill_budget -= n
-                continue
-            self._preempt(req)  # could not even fit itself
         # 2) admit waiting requests while slots, blocks and budget allow
-        bs = self.config.block_size
+        full = False
         for req in list(self.waiting):
-            if not self.free_slots or min(budget, prefill_budget) <= 0:
+            if not self.free_slots or min(budget, prefill_budget - kept) <= 0:
                 break
+            if self._is_long(req):
+                if self._blocked is req and not self._stuck(req):
+                    full = True      # it waits for the slot or blocks that younger requests would take
+                    break
+                continue
             if self._shared_pending(req):
                 continue
-            if self.prefix is not None:   # keep a system prompt in use, also when a longer entry is hit
-                self.prefix.touch(req.shared_key)
-            hit = self.prefix.lookup(req.key_ids) if self.prefix is not None else None
-            if hit is not None:  # share the cached prefix's KV blocks (state is copied once admitted)
-                req.blocks = self.prefix.pin(hit)
-                req.num_cached = req.cached_tokens = hit.pos
-            if self.prefix is not None:
-                p = (len(req.prompt_ids) - 1) // bs * bs
-                req.snap_points = [q for q in sorted({req.shared_pos, p}) if q > req.num_cached]
-            n = self._chunk(req, min(req.num_tokens - req.num_cached, budget, prefill_budget))
-            reserve = len(self.running)  # keep a block per running seq for decode growth
-            if not self._grow(req, req.num_cached + n, reserve):
-                self._release(req)       # unpin; the slot was never taken
-                req.cached_tokens = 0
+            n = self._admit(req, min(budget, prefill_budget - kept))
+            if n == 0:
+                full = True
                 break
-            self.waiting.remove(req)
-            req.verify = 0
-            req.slot = self.free_slots.popleft()
-            if hit is None:
-                self.cache.reset_slot(req.slot)
-            else:
-                self.prefix.load(hit, req.slot, req.key_ids)
-            req.status = Status.RUNNING
-            self.running.append(req)
             plan.append((req, n))
             budget -= n
             prefill_budget -= n
+        # 3) a chunk of a long prompt
+        self._long_step = False
+        budget = min(budget, prefill_budget)
+        if budget > 0 and (long_due or not plan):
+            n = self._long_chunk(budget, plan, admit=not full or self._blocked is not None)
+            self._long_step = n > 0
         return plan
+
+    def _long_chunk(self, budget: int, plan: list, admit: bool) -> int:
+        """Add a chunk of one long prompt to the plan (admit: waiting ones may start): in turns of the oldest one,
+        so that it never waits for ever, and of the one with the least left to compute."""
+        left = {}
+        for r in self.running:
+            if self._is_long(r):
+                left[r.id] = r.num_tokens - r.num_cached, r
+        for r in self.waiting if admit and self.free_slots else ():
+            if self._is_long(r) and not self._shared_pending(r):
+                hit = self.prefix.lookup(r.key_ids) if self.prefix is not None else None
+                left[r.id] = r.num_tokens - (hit.pos if hit else 0), r
+        self._blocked = None
+        if not self.free_slots:
+            self._blocked = min(filter(self._is_long, self.waiting), key=lambda r: r.arrival, default=None)
+        while left:
+            oldest = min(left.values(), key=lambda x: x[1].arrival)
+            _, req = oldest if self._oldest_next else min(left.values(), key=lambda x: (x[0], x[1].arrival))
+            del left[req.id]
+            if req in self.waiting:
+                n = self._admit(req, budget)
+                if n == 0 and (self._blocked is None or req.arrival < self._blocked.arrival):
+                    self._blocked = req
+            else:
+                req.verify = 0
+                n = self._chunk(req, budget)
+                n = n if self._make_room(req, n, plan) else 0
+            if n:
+                plan.append((req, n))
+                self._oldest_next = not self._oldest_next
+                return n
+        return 0
 
     # ------------------------------------------------------------ step
 
@@ -514,6 +614,13 @@ class Engine:
         return SeqInput(tokens, start, r.slot, r.blocks, **kw)
 
     def step(self):
+        start = time.monotonic()
+        self._step()
+        if self._long_step:
+            now, share = time.monotonic(), self.config.long_prompt_share
+            self._long_at = now + (now - start) * (1 / share - 1)
+
+    def _step(self):
         self.pool.lend_idle()
         plan = self._schedule()
         if not plan:
@@ -596,7 +703,7 @@ class Engine:
             if rollback:
                 self.model.rollback(self.cache, res, rollback)
         if self.config.speculative:
-            if len(self.running) <= self.config.spec_max_batch:
+            if self._num_active() <= self.config.spec_max_batch:
                 self._draft(plan, res, starts)
             else:   # busy: skip MTP entirely (its KV gets holes there, which only lowers acceptance later)
                 for r, _ in plan:
@@ -658,7 +765,7 @@ class Engine:
         if not need:
             return
         prob = [1.0] * len(need)
-        most = c.num_spec_tokens if len(self.running) <= c.spec2_max_batch else 1
+        most = c.num_spec_tokens if self._num_active() <= c.spec2_max_batch else 1
         for k in range(most):
             self._read_ahead(need)
             nxt = []                 # (request, probability of its drafts, row of the last one's hidden state)

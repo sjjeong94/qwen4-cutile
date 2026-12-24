@@ -507,6 +507,31 @@ documents of 72K tokens. The likelihood of the next token is the same within the
 
 Other requests run in between, see [Long prompts next to other requests](#long-prompts-next-to-other-requests).
 
+### Similar facts in long documents
+
+Asked for one of 60 nearly identical notes ("the access code of the red gate is ...") in a long document, the model
+sometimes answers with the number of another note, nearly always one that shares the color or the object. Four
+documents, two in Korean (72K tokens) and two in English (about 100K), 60 questions each.
+
+It is not the quantization, nor the indexer's selection. Changes against the default (210 of 240 right):
+
+| | Right | Fixed | Broken |
+|---|---|---|---|
+| Experts in bf16 (the checkpoint's) instead of int4 | 213 of 240 | 11 | 8 |
+| All weights in bf16 | 156 of 180 (default: 154) | 8 | 6 |
+| Attention to all keys, without the selection | 212 of 240 | 15 | 13 |
+
+How the question is asked does matter:
+
+| | Right | Fixed | Broken | Tokens per answer (median) |
+|---|---|---|---|---|
+| "Answer with the number only", no reasoning | 209 of 240 | | | 6 |
+| "First copy the sentence that states it word for word", no reasoning | 219 of 240 | 16 | 6 | 27-42 |
+| `"reasoning_effort": "low"` | 224 of 240 | 22 | 7 | 28-116 |
+
+`high` was no better than `low` (106 and 108 of 120, on the two harder documents). Keep one setting per document: its
+text comes first in the prompt, so another setting computes the document again instead of using the prefix cache.
+
 The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, cached
 prefixes are evicted first, then the youngest request is preempted and prefilled again later.
 

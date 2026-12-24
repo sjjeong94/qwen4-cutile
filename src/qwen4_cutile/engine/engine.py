@@ -211,6 +211,8 @@ class Engine:
         # buffers, fragmentation. Fitted to the worst mixes tried with chunks of 1024, 4096 and 8192 tokens:
         # about the margin stays free.
         workspace = 0.3 * 2**30 + c.max_num_batched_tokens * 170_000
+        need = lambda n: self.model_cls.context_workspace(mc, n, c.max_num_batched_tokens)
+        workspace += max(0, need(c.max_model_len) - need(32768))   # (fitted with 32K tokens of context)
         margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
         if c.draft_head == "auto":   # a full int4 copy's memory serves better as weight cache (8 requests:
             c.draft_head = "subset"  # 194 vs 183 tok/s without it); the subset takes half of that
@@ -302,7 +304,6 @@ class Engine:
                                                self.cache, pre.hidden, _padded(list(range(n)), np.int32), head)
                     self._greedy_p(mres.logits, 1, ids)
         self._warmup_sizes(slot)
-        self.model.compile_variants(self.config.max_model_len, self.config.block_size)
         dev.sync()
         self.cache.reset_slot(slot)
         log.info("warmup %.1fs", time.perf_counter() - t)

@@ -10,6 +10,7 @@ from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
 
 PREFILL_BQ = attention.PREFILL_BQ
+SELECT_ROWS = 1024   # tokens the indexer scores at a time (4 bytes per token and key group: see select_parts)
 
 
 @dataclass
@@ -118,6 +119,7 @@ class ForwardBatch:
         self.gdn_prefill = up(gdn_prefill, 7) if gdn_prefill else None
         self.gdn_chunks = up(chunks, 2) if chunks else None
         self.num_gdn_chunks = len(chunks)
+        self.select_parts = self._select_parts(tiles, decode, row)
         self.gdn_decode = up(gdn_decode, 4) if gdn_decode else None
         self.num_gdn_prefill, self.num_gdn_decode = len(gdn_prefill), len(gdn_decode)
         self.prefill_tiles = up(tiles, 4) if tiles else None
@@ -125,6 +127,20 @@ class ForwardBatch:
         self.logit_rows = up(logit_rows) if logit_rows else None
         self.num_logit_rows = len(logit_rows)
         self.block_tables = DT.from_numpy(bt, sync=False)
+
+    @staticmethod
+    def _select_parts(tiles, decode, n_rows) -> list[tuple]:
+        """indexer.select's parts: at most SELECT_ROWS rows each, cut between prefill tiles or decode tokens (both
+        lists are in row order, and together they cover every row)."""
+        units = sorted([(q0, n, 1, 0) for _, q0, n, _ in tiles] + [(r, 1, 0, 1) for r, _, _ in decode])
+        assert sum(u[1] for u in units) == n_rows
+        parts, cur = [], [0] * 6      # (first row, rows, first tile, tiles, first decode entry, decode entries)
+        for _, n, t, d in units:
+            if cur[1] + n > SELECT_ROWS:
+                parts.append(tuple(cur))
+                cur = [cur[0] + cur[1], 0, cur[2] + cur[3], 0, cur[4] + cur[5], 0]
+            cur[1], cur[3], cur[5] = cur[1] + n, cur[3] + t, cur[5] + d
+        return parts + [tuple(cur)]
 
 
 @dataclass

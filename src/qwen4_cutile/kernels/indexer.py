@@ -18,6 +18,7 @@ Layouts
 
 import cuda.tile as ct
 
+from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.tensor import DeviceTensor
 
@@ -76,11 +77,11 @@ def _indexer_group(POS, SLOTS, IK, KW, invf, KG, eps: float, Di: ct.Constant[int
 
 
 @ct.kernel
-def _indexer_scores(Qi, KG, BT, TOK, DI, SC, scale: float, nblk: int, Hi: ct.Constant[int], Di: ct.Constant[int],
+def _indexer_scores(Qi, KG, BT, TOK, DI, SC, scale: float, nblk: int, d0: int, r0: int, Hi: ct.Constant[int], Di: ct.Constant[int],
                     GB: ct.Constant[int], MQ: ct.Constant[int], BPB: ct.Constant[int], G: ct.Constant[int]):
-    """Decode tokens. Block (i, c): token t = DI[i, 0] against the complete groups of cache blocks
+    """Decode tokens. Block (i, c): token t = DI[d0 + i, 0] (row t - r0 of SC) against the complete groups of cache blocks
     [c * BPB, (c + 1) * BPB) of its sequence (GB groups per block); NEG for groups not complete at it."""
-    t = ct.load(DI, (ct.bid(0), 0), shape=())
+    t = ct.load(DI, (d0 + ct.bid(0), 0), shape=())
     c = ct.bid(1)
     seq = ct.load(TOK, (t, 0), shape=())
     p = ct.load(TOK, (t, 1), shape=())
@@ -98,24 +99,24 @@ def _indexer_scores(Qi, KG, BT, TOK, DI, SC, scale: float, nblk: int, Hi: ct.Con
                 s = ct.mma(q, ct.transpose(k), ct.zeros((MQ, GB), ct.float32))
                 s = ct.sum(ct.maximum(ct.extract(s, (0, 0), shape=(Hi, GB)), 0.0), axis=0, keepdims=True) * scale
                 g = g0 + ct.arange(GB, dtype=ct.int32).reshape((1, GB))
-                ct.store(SC, (t, b), tile=ct.where(g < complete, s, NEG))
+                ct.store(SC, (t - r0, b), tile=ct.where(g < complete, s, NEG))
             else:
-                ct.store(SC, (t, b), tile=ct.full((1, GB), NEG, ct.float32))
+                ct.store(SC, (t - r0, b), tile=ct.full((1, GB), NEG, ct.float32))
 
 
 @ct.kernel
-def _indexer_scores_tiles(Qi, KG, BT, TI, SC, scale: float, Hi: ct.Constant[int], Di: ct.Constant[int],
+def _indexer_scores_tiles(Qi, KG, BT, TI, SC, scale: float, t0: int, r0: int, Hi: ct.Constant[int], Di: ct.Constant[int],
                           GB: ct.Constant[int], BQ: ct.Constant[int], G: ct.Constant[int]):
-    """Prefill tiles (rows of one sequence, as attention's tile_info). Block (tile, c): the tile's BQ
-    queries x Hi heads against the groups of cache blocks 4c .. 4c + 3 (4 * GB = 64 groups), one GEMM."""
-    ti = ct.bid(0)
+    """Prefill tiles (rows of one sequence, as attention's tile_info). Block (tile, c): the BQ queries of
+    tile t0 + tile (rows from r0 on of SC) x Hi heads against the groups of cache blocks 4c .. 4c + 3 (4 * GB = 64 groups), one GEMM."""
+    ti = t0 + ct.bid(0)
     c = ct.bid(1)
     seq = ct.load(TI, (ti, 0), shape=())
     q0 = ct.load(TI, (ti, 1), shape=())
     qlen = ct.load(TI, (ti, 2), shape=())
     pos0 = ct.load(TI, (ti, 3), shape=())
     NC = 4 * GB
-    SCs = SC.slice(0, q0, q0 + qlen)
+    SCs = SC.slice(0, q0 - r0, q0 - r0 + qlen)
     if c * NC < (pos0 + qlen) // G:     # some group of the chunk complete at the tile's last query
         Qs = Qi.slice(0, q0, q0 + qlen)
         q = ct.load(Qs, (0, 0, 0), shape=(BQ, Hi, Di), padding_mode=ZERO).reshape((BQ * Hi, Di))
@@ -133,55 +134,101 @@ def _indexer_scores_tiles(Qi, KG, BT, TI, SC, scale: float, Hi: ct.Constant[int]
         ct.store(SCs, (0, c), tile=ct.full((BQ, NC), NEG, ct.float32))
 
 
+@ct.function
+def _score_bits(SC, r, c, complete, BC: ct.Constant[int]):
+    """Scores of groups [c * BC, (c + 1) * BC) of row r as int bits; -1 for groups that are not complete."""
+    g = c * BC + ct.arange(BC, dtype=ct.int32).reshape((1, BC))
+    bits = ct.bitcast(ct.load(SC, (r, c), shape=(1, BC), padding_mode=ZERO), ct.int32)
+    return ct.where(g < complete, bits, -1)
+
+
 @ct.kernel
-def _indexer_select(SC, TOK, MASK, LIST, CNT, budget: int, NT: ct.Constant[int], BC: ct.Constant[int],
-                    G: ct.Constant[int]):
-    """One block per token: mask[g] = 1 for the selected complete groups and every group from the
-    token's own incomplete one on (attention masks positions after the token itself); the selected
-    complete groups also as a list (LIST[t, :CNT[t]], ascending) for decode attention."""
-    t = ct.bid(0)
+def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, NG: int, BC: ct.Constant[int],
+                    G: ct.Constant[int], CAP: ct.Constant[int], W: ct.Constant[int]):
+    """One block per token t = r0 + block (row `block` of SC and CAND): mask[g] = 1 for the selected complete
+    groups and every group from the token's own incomplete one on (attention masks positions after the token
+    itself); the selected complete groups also as a list (LIST[t, :CNT[t]], ascending) for decode attention.
+
+    The budget-th largest score is searched on the scores' bits (scores >= 0 sort like them), W thresholds
+    per pass. It lies within two octaves of the largest score, so the first pass tries quarter octaves below
+    that. Once at most CAP scores are left above the lower bound, they are gathered and searched alone:
+    about 4 passes over the scores instead of the 33 of a plain bisection."""
+    r = ct.bid(0)
+    t = r0 + r
     p = ct.load(TOK, (t, 1), shape=())
     complete = (p + 1) // G
-    ones = ct.full((1, BC), 1, ct.uint8)
     ct.store(CNT, (t,), tile=ct.minimum(complete, budget))
+    nt = (NG + BC - 1) // BC
+    nc = (complete + BC - 1) // BC
+    one = ct.arange(BC, dtype=ct.int32).reshape((1, BC))
     if complete <= budget:
-        for c in range(NT):
+        ones = ct.full((1, BC), 1, ct.uint8)
+        for c in range(nt):
             ct.store(MASK, (t, c), tile=ones)
-            g = c * BC + ct.arange(BC, dtype=ct.int32).reshape((1, BC))
+        for c in range(nc):
+            g = c * BC + one
             ct.scatter(LIST, (t, g), g, mask=g < complete)
     else:
-        # the budget-th largest score: bisection on the int bits (scores >= 0 sort like their bits)
-        lo = 0
-        hi = 0x7F800000
-        for it in range(31):
-            mid = lo + (hi - lo + 1) // 2
-            cnt = 0
-            for c in range(NT):
-                bits = ct.bitcast(ct.load(SC, (t, c), shape=(1, BC)), ct.int32)
-                cnt = cnt + ct.sum(ct.where(bits >= mid, 1, 0))
-            if cnt >= budget:
-                lo = mid
-            else:
-                hi = mid - 1
-        thr = lo
-        gt = 0
-        for c in range(NT):
-            bits = ct.bitcast(ct.load(SC, (t, c), shape=(1, BC)), ct.int32)
-            gt = gt + ct.sum(ct.where(bits > thr, 1, 0))
-        need = budget - gt     # of the groups scoring exactly thr, the first `need`
-        seen = 0
-        nsel = 0
-        for c in range(NT):
-            bits = ct.bitcast(ct.load(SC, (t, c), shape=(1, BC)), ct.int32)
-            eq = ct.where(bits == thr, 1, 0)
-            rank = ct.cumsum(eq, axis=1) + seen
-            g = c * BC + ct.arange(BC, dtype=ct.int32).reshape((1, BC))
-            sel = (bits > thr) | ((eq > 0) & (rank <= need))    # scores of incomplete groups are < 0
-            ct.store(MASK, (t, c), tile=ct.where(sel | (g >= complete), 1, 0).astype(ct.uint8))
-            si = ct.where(sel, 1, 0)
-            ct.scatter(LIST, (t, ct.cumsum(si, axis=1) + nsel - 1), g, mask=sel)
-            seen = seen + ct.sum(eq)
-            nsel = nsel + ct.sum(si)
+        top = 0
+        for c in range(nc):
+            top = ct.maximum(top, ct.max(_score_bits(SC, r, c, complete, BC)))
+        lo = 0             # nlo >= budget scores are >= lo, fewer than budget are >= hi
+        nlo = complete
+        hi = top + 1
+        step = 1 << 21     # a quarter octave
+        k = ct.arange(W, dtype=ct.int32).reshape((1, W))
+        while (nlo > CAP) & (hi - lo > 1):
+            th = ct.maximum(hi - (k + 1) * step, lo)
+            cnt = ct.zeros((1, W), ct.int32)
+            for c in range(nc):
+                bits = _score_bits(SC, r, c, complete, BC).reshape((BC, 1))
+                cnt = cnt + ct.sum(ct.where(bits >= th, 1, 0), axis=0, keepdims=True)
+            enough = cnt >= budget
+            nlo = ct.min(ct.where(enough, cnt, nlo))
+            new_lo = ct.max(ct.where(enough, th, lo))
+            hi = ct.min(ct.where(enough, hi, th))
+            lo = new_lo
+            step = ct.maximum((hi - lo + W - 1) // W, 1)
+        if nlo <= CAP:
+            n = 0
+            for c in range(nc):
+                sel = _score_bits(SC, r, c, complete, BC) >= lo
+                si = ct.where(sel, 1, 0)
+                ct.scatter(CAND, (r, ct.cumsum(si, axis=1) + n - 1), c * BC + one, mask=sel)
+                n = n + ct.sum(si)
+            real = ct.arange(CAP, dtype=ct.int32).reshape((1, CAP)) < n
+            g = ct.where(real, ct.load(CAND, (r, 0), shape=(1, CAP)), 0)
+            bits = ct.where(real, ct.bitcast(ct.gather(SC, (r, g)), ct.int32), -1)
+            while hi - lo > 1:
+                mid = lo + (hi - lo) // 2
+                if ct.sum(ct.where(bits >= mid, 1, 0)) >= budget:
+                    lo = mid
+                else:
+                    hi = mid
+            need = budget - ct.sum(ct.where(bits > lo, 1, 0))   # of the groups scoring exactly lo, the first `need`
+            eq = bits == lo
+            sel = (bits > lo) | (eq & (ct.cumsum(ct.where(eq, 1, 0), axis=1) <= need))
+            for c in range(nt):
+                ct.store(MASK, (t, c), tile=ct.where(c * BC + one >= complete, 1, 0).astype(ct.uint8))
+            ct.scatter(MASK, (t, g), ct.full((1, CAP), 1, ct.uint8), mask=sel)
+            ct.scatter(LIST, (t, ct.cumsum(ct.where(sel, 1, 0), axis=1) - 1), g, mask=sel)
+        else:              # more than CAP groups score within one bit pattern of the threshold: ties at lo
+            gt = 0
+            for c in range(nc):
+                gt = gt + ct.sum(ct.where(_score_bits(SC, r, c, complete, BC) > lo, 1, 0))
+            need = budget - gt
+            seen = 0
+            nsel = 0
+            for c in range(nt):
+                bits = _score_bits(SC, r, c, complete, BC)
+                eq = ct.where(bits == lo, 1, 0)
+                sel = (bits > lo) | ((eq > 0) & (ct.cumsum(eq, axis=1) + seen <= need))
+                g = c * BC + one
+                ct.store(MASK, (t, c), tile=ct.where(sel | (g >= complete), 1, 0).astype(ct.uint8))
+                si = ct.where(sel, 1, 0)
+                ct.scatter(LIST, (t, ct.cumsum(si, axis=1) + nsel - 1), g, mask=sel)
+                seen = seen + ct.sum(eq)
+                nsel = nsel + ct.sum(si)
 
 
 def store_keys(iqk, positions, slot_mapping, q_norm, k_norm, inv_freq, qi, raw_keys, group_keys, eps, Hi, Di, RD,
@@ -195,35 +242,31 @@ def store_keys(iqk, positions, slot_mapping, q_norm, k_norm, inv_freq, qi, raw_k
 
 
 def select(qi, group_keys, block_tables, tok, n_tokens, budget, Di, G=4, prefill_tiles=None, n_tiles=0,
-           decode_info=None, n_decode=0, BQ=32, BPB=8, BC=256):
+           decode_info=None, n_decode=0, BQ=32, BPB=8, BC=1024, CAP=1024, W=8, parts=None):
     """-> (mask [T, NG] u8 (NG: groups of the block table's width), list [T, budget] i32, count [T] i32):
     see the module docstring and _indexer_select.
     Every token is a row of a prefill tile (prefill_tiles: attention's tile_info, BQ rows) or of
-    decode_info (column 0: its row)."""
+    decode_info (column 0: its row).
+    parts: row ranges to select for one after the other, which bounds the memory of the scores (default: all
+    rows at once): (first row, rows, first tile, tiles, first decode entry, decode entries) each."""
     T, Hi, _ = qi.shape
     nblk = block_tables.shape[1]
     GB = group_keys.shape[1]
     NG = nblk * GB
-    assert NG % BC == 0 and nblk % 4 == 0, (NG, BC)
-    sc = DeviceTensor.empty((T, NG), "f32")
+    assert nblk % 4 == 0 and CAP >= budget, (nblk, CAP, budget)
+    parts = parts or [(0, n_tokens, 0, n_tiles, 0, n_decode)]
+    rows = pad16(max(p[1] for p in parts))
+    sc = DeviceTensor.empty((rows, NG), "f32")
+    cand = DeviceTensor.empty((rows, CAP), "i32")
     mask = DeviceTensor.empty((T, NG), "u8")
     lst = DeviceTensor.empty((T, budget), "i32")
     cnt = DeviceTensor.empty((T,), "i32")
-    if n_tiles:
-        launch(_indexer_scores_tiles, (n_tiles, nblk // 4), qi, group_keys, block_tables, prefill_tiles, sc,
-               Di ** -0.5, Hi, Di, GB, BQ, G)
-    if n_decode:
-        launch(_indexer_scores, (n_decode, -(-nblk // BPB)), qi, group_keys, block_tables, tok, decode_info, sc,
-               Di ** -0.5, nblk, Hi, Di, GB, 16, BPB, G)
-    launch(_indexer_select, n_tokens, sc, tok, mask, lst, cnt, budget, NG // BC, BC, G)
+    for r0, nr, t0, nt, d0, nd in parts:
+        if nt:
+            launch(_indexer_scores_tiles, (nt, nblk // 4), qi, group_keys, block_tables, prefill_tiles, sc,
+                   Di ** -0.5, t0, r0, Hi, Di, GB, BQ, G)
+        if nd:
+            launch(_indexer_scores, (nd, -(-nblk // BPB)), qi, group_keys, block_tables, tok, decode_info, sc,
+                   Di ** -0.5, nblk, d0, r0, Hi, Di, GB, 16, BPB, G)
+        launch(_indexer_select, nr, sc, tok, mask, lst, cnt, cand, budget, r0, NG, BC, G, CAP, W)
     return mask, lst, cnt
-
-
-def compile_select(max_blocks, budget, BS=64, G=4, BC=256):
-    """Compile _indexer_select for every context length up to max_blocks blocks. The number of chunks is a
-    constant of the kernel (as an argument it is 10-25% slower), so each 1024 tokens of context have their own."""
-    tok = DeviceTensor.zeros((16, 2), "i32")
-    for nblk in range(16, max_blocks + 1, 16):
-        NG = nblk * (BS // G)
-        launch(_indexer_select, 1, DeviceTensor.zeros((16, NG), "f32"), tok, DeviceTensor.empty((16, NG), "u8"),
-               DeviceTensor.empty((16, budget), "i32"), DeviceTensor.empty((16,), "i32"), budget, NG // BC, BC, G)

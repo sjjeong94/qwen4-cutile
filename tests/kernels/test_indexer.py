@@ -91,20 +91,80 @@ class IndexerTest(unittest.TestCase):
                 self.assertEqual(cnt[r], min(budget, complete))     # the list: the same groups, ascending
                 np.testing.assert_array_equal(lst[r, : cnt[r]], np.nonzero(got[:complete])[0])
 
-    def test_compile_select_covers_every_context_length(self):
-        """The warm-up launches _indexer_select with the arguments select() uses at each block table width."""
-        def variants(f):
-            with mock.patch.object(indexer, "launch") as launch:
-                f()
-            return {(*[(a.shape[1:], a.dtype) for a in c.args[2:7]], *c.args[7:]) for c in launch.call_args_list
-                    if c.args[0] is indexer._indexer_select}
-        warm = variants(lambda: indexer.compile_select(512, 512))
-        self.assertEqual(len(warm), 32)
-        qi, gk = DT.empty((16, 4, 128), "bf16"), DT.empty((512, 16, 128), "bf16")
-        for nblk in (16, 48, 512):
-            used = variants(lambda: indexer.select(qi, gk, DT.zeros((16, nblk), "i32"), DT.zeros((16, 2), "i32"), 1,
-                                                   512, 128))
-            self.assertLessEqual(used, warm)
+    def test_selection_is_exact(self):
+        """_indexer_select alone, against a stable sort: spread-out scores, ties at the threshold (few or more
+        than CAP), outliers, tiny scores; row widths that are not a multiple of BC."""
+        n, budget, CAP = 48, 512, 1024
+        for NG in (768, 2048, 5376):
+            u = rng.random((n, NG)).astype(np.float32)
+            cases = {"uniform": u, "wide": np.exp(12 * u), "4 values": np.floor(4 * u), "zero": 0 * u,
+                     "mostly zero": np.where(rng.random((n, NG)) < 0.03, u, 0), "tiny": 1e-30 * u,
+                     "outliers": np.where(rng.random((n, NG)) < 1e-3, 1e20, u)}
+            pos = NG * G - 1 - 5 * np.arange(n)
+            pos[-4:] = (budget * G - 1, budget * G + 3, 100, 0)     # nothing to select, one group too many
+            complete = (pos + 1) // G
+            tok = up(np.stack([0 * pos, pos], 1).astype(np.int32), "i32")
+            for name, sc in cases.items():
+                sc = np.where(np.arange(NG) < complete[:, None], sc, -1).astype(np.float32)
+                mask, lst, cnt = DT.zeros((n, NG), "u8"), DT.zeros((n, budget), "i32"), DT.zeros((n,), "i32")
+                dev.launch(indexer._indexer_select, n, up(sc, "f32"), tok, mask, lst, cnt, DT.empty((n, CAP), "i32"),
+                           budget, 0, NG, 1024, G, CAP, 8)
+                mask, lst, cnt = mask.numpy(), lst.numpy(), cnt.numpy()
+                for r in range(n):
+                    c = complete[r]
+                    best = np.sort(np.argsort(-sc[r, :c], kind="stable")[:budget])
+                    want = np.arange(NG) >= c
+                    want[best] = True
+                    np.testing.assert_array_equal(mask[r] > 0, want, (NG, name, r))
+                    self.assertEqual(cnt[r], len(best))
+                    np.testing.assert_array_equal(lst[r, : cnt[r]], best, (NG, name, r))
+
+    def test_parts_select_the_same(self):
+        """A step of two prefills and three decode tokens, in parts of few rows or in one."""
+        from qwen4_cutile.model import batch
+        nblk = 48
+        seqs = [batch.SeqInput([1] * 100, 2500, 0, list(range(41))), batch.SeqInput([1], 2900, 1, list(range(46))),
+                batch.SeqInput([1] * 45, 2100, 2, list(range(34))),
+                batch.SeqInput([1, 1], 2700, 3, list(range(43)), decode=True)]
+        kg = up(rng.standard_normal((nblk, BS // G, Di)).astype(np.float32))
+        got = []
+        for rows in (1024, 64, 32):
+            with mock.patch.object(batch, "SELECT_ROWS", rows):
+                b = batch.ForwardBatch(seqs, BS)
+            self.assertEqual(sum(p[1] for p in b.select_parts), 148)
+            self.assertLessEqual(max(p[1] for p in b.select_parts), rows)
+            if not got:
+                qi = up(rng.standard_normal((b.padded_tokens, Hi, Di)).astype(np.float32))
+            out = indexer.select(qi, kg, b.block_tables, b.tok_seq, 148, 512, Di, prefill_tiles=b.prefill_tiles,
+                                 n_tiles=b.num_prefill_tiles, decode_info=b.decode_info, n_decode=b.num_decode,
+                                 parts=b.select_parts)
+            got.append([x.numpy()[:148] for x in out])
+        self.assertTrue((got[0][2] == 512).all())
+        for other in got[1:]:
+            for a, b in zip(got[0], other):
+                np.testing.assert_array_equal(a, b)
+
+    def test_prefill_mask_over_many_keys(self):
+        """Every (query, group) flag counts once: values that are one-hot in the group's number mod D show
+        which groups each query saw."""
+        from qwen4_cutile.kernels import attention
+        H, Hkv, D, n, start = 8, 2, 256, 77, 4096
+        S = start + n
+        nblk = 80
+        NG = nblk * BS // G
+        v = np.zeros((nblk, Hkv, BS, D), np.float32)
+        p = np.arange(nblk * BS)
+        v[p // BS, :, p % BS, p // G % D] = 1
+        mask = (rng.random((n + 3, NG)) < 0.1).astype(np.uint8)
+        seen = np.repeat(mask[:n], G, 1).astype(bool) & (p <= start + np.arange(n)[:, None])
+        want = np.stack([np.bincount(p[seen[t]] // G % D, minlength=D) / seen[t].sum() for t in range(n)])
+        bt = np.zeros((16, nblk), np.int32)
+        bt[0] = np.arange(nblk)
+        tiles = np.array([(0, o, min(32, n - o), start + o) for o in range(0, n, 32)], np.int32)
+        out = DT.zeros((n + 3, H, D), "bf16")
+        attention.attention_prefill(DT.zeros((n + 3, H, D), "bf16"), DT.zeros(v.shape, "bf16"), up(v), None, out,
+                                    up(bt, "i32"), up(tiles, "i32"), 1.0, mask=up(mask, "u8"), n_tiles=len(tiles))
+        self.assertLess(np.abs(out.numpy()[:n] - want[:, None]).max(), 5e-4)    # one wrong key: 2e-3
 
     def test_sparse_attention(self):
         """Prefill and decode attention with a random group mask against numpy."""

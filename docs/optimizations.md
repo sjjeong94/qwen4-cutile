@@ -63,6 +63,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [4096-token chunks](#chunk-size) | prefill | 8K prompt: 6.1 -> 5.0 s |
 | [N-gram rows read ahead](#6-host-lookups) | prefill, 1 request | 8K prompt: 5.0 -> 4.3 s; decode +3% to +6% |
 | [Attention over selected keys only](#5-attention-and-long-contexts) | long contexts | 0.17 -> 0.04 ms per layer at 30K tokens |
+| [Faster key selection, one mask load per tile](#selecting-the-keys) | prompts over 2K tokens | 28K prompt: 12.2 -> 11.0 s; 126K: 90.9 -> 76.8 s, decode after it: 38 -> 46 tok/s |
 | [Prefix caching](#prefix-caching) | multi-turn chat | second turn over 30K tokens: 0.22 s to first token |
 | [Shared system prompts](#shared-system-prompts) | many conversations | 2000-token system prompt: 1.45 -> 0.47 s |
 | [Two-stage sampling](#8-sampling) | decode | 1.90 -> 0.26 ms per step |
@@ -356,12 +357,12 @@ Results are bit-identical. Together: decode of one request 97.6 -> 101.1 tok/s w
 
 cuTile compiles a kernel for each set of constants at its first use and keeps it on disk. After an install or a
 kernel change, the first requests paid for that: 7 s for a 100-token prompt, 8 s for one of 3,000 tokens, up to 25 s
-over a mix of requests. The warm-up now runs a prompt of each size class and compiles the key selection
-for every context length (`_warmup_sizes`, `compile_variants`), and the same mix compiles nothing.
+over a mix of requests. The warm-up now runs a prompt of each size class (`_warmup_sizes`), and the same mix
+compiles nothing.
 
 - The first start takes longer: 93 s of warm-up instead of 44. Later starts: 5 s instead of 2.
-- The number of 1,024-token chunks stays a constant of `_indexer_select`. As an argument, one variant would do for
-  every length, but the kernel would be 10-25% slower.
+- The key selection is one kernel for every context length. It used to be one per 1,024 tokens, compiled ahead for
+  the whole context.
 
 ## 4. Prefill
 
@@ -434,8 +435,39 @@ incomplete group.
 - **Prefill masks**, and skips slices of 32 keys that no query of the tile selected.
 - **Prefill scores are GEMMs** over 32 queries x 64 groups instead of per-token kernels. A 2048-token
   chunk at 30K context: 36 -> 7.8 ms per layer, selection included.
-- **No sort**: the 512th best score is found by bisection on the scores' bits.
+- **No sort**: the 512th best score is searched on the scores' bits ([below](#selecting-the-keys)).
 - **Short contexts skip the selection**; only the indexer keys are stored.
+
+### Selecting the keys
+
+In long prompts, two kernels spent most of their time on the selection rather than on attention:
+
+- **Finding the 512th best score** (`_indexer_select`) bisected the 31 bits of the score and read all scores of
+  the token 33 times. In real prompts the threshold lies within about two octaves of the largest score, so the
+  search starts there and counts 8 thresholds per pass. When at most 1,024 groups are left, they are gathered
+  and searched alone: about 4 passes. Same groups, ties included; if ties leave more, it works as before.
+- **The mask in `_attn_prefill`** was gathered per (query, key) and took 45% of the kernel. Now a tile loads its 32 x 8
+  group flags at once and repeats each for the group's 4 keys. Attention over a 28K prompt: 2.36 -> 1.90 s.
+- **Scores of 1,024 tokens at a time** (`select_parts` in `model/batch.py`), as fast as 4,096 at once with a
+  quarter of the memory: 134 MB instead of 537 MB at 128K tokens. The memory plan now counts what grows
+  with `--max-model-len`.
+
+| | Before | Now |
+|---|---|---|
+| Selection for 4,096 tokens at 28K tokens, per layer | 15.6 ms | 4.2 ms |
+| The same at 123K tokens | 71.4 ms | 16.0 ms |
+| 28K prompt, time to first token | 12.2 s | 11.0 s |
+| 62K prompt | 33.9 s | 29.6 s |
+| 126K prompt | 90.9 s | 76.8 s |
+| Decode after the 126K prompt | 38 tok/s | 46 tok/s |
+| Lowest free GPU memory after it | 60 MiB | 640 MiB |
+
+(62K and 126K with `--max-model-len 131072`.) The output tokens are the same as before, and a number hidden in the
+text was found at every length.
+
+Two results against larger changes. Leaving out the softmax's exponentials altogether, which is what
+FlashAttention-4 speeds up on data center GPUs, makes this kernel 0.6% faster. FlashAttention-4 itself (4.0.0b45)
+takes 11.8 ms for 2,048 queries over 26K keys without a mask, this kernel 12.5 ms.
 
 The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, cached
 prefixes are evicted first, then the youngest request is preempted and prefilled again later.
@@ -524,6 +556,7 @@ The defaults favor quality and one to a few requests.
 | `SERVE_QWEN4_DENSE_INT4=gdn,attn,shared,head` | throughput with many requests matters most | quality, see below |
 | `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
 | `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
+| `--max-model-len 131072` | prompts of up to 128K tokens | 77 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
 | `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
 | `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |

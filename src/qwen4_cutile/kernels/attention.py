@@ -125,14 +125,17 @@ def _attn_prefill(Q, Kc, Vc, G, Out, BT, TI, MASK, scale: float,
     l = ct.zeros((BQ, 1), ct.float32)
     acc = ct.zeros((BQ, D), ct.float32)
     R = BS // BK
-    qrow = (q0 + ct.arange(BQ, dtype=ct.int32)).reshape((BQ, 1))
+    Ms = MASK.slice(0, q0, q0 + qlen) if SPARSE else MASK
     for j in range(ct.maximum(pos0 - WIN + 1, 0) // BK, (pos0 + qlen + BK - 1) // BK):
         kpos = (j * BK + ct.arange(BK, dtype=ct.int32)).reshape((1, BK))
         ok = (kpos <= qpos) & (kpos > qpos - WIN)
         go = True
         if SPARSE:
-            ok = ok & (ct.gather(MASK, (qrow, kpos // KG)) > 0)
-            go = ct.sum(ct.where(ok, 1, 0)) > 0
+            # one load per tile, each group's flag repeated KG times: a gather per (query, key) took 45% of
+            # the kernel's time. (ct.where, not a broadcast sum: `flag + zeros` gave some rows wrong flags.)
+            sel = ct.load(Ms, (0, j), shape=(BQ, BK // KG), padding_mode=ZERO).reshape((BQ, BK // KG, 1)) > 0
+            go = ct.sum(ct.where(sel, 1, 0)) > 0
+            ok = ok & (ct.where(sel, ct.ones((BQ, BK // KG, KG), ct.int32), 0).reshape((BQ, BK)) > 0)
         if go:
             blk = ct.load(BT, (seq, j // R), shape=())
             k = _kv_load(Kc, (blk, kvh, j % R, 0), (1, 1, BK, D)).reshape((BK, D))

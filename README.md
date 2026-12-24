@@ -27,7 +27,7 @@ Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`. R
 `uv run qwen4-cutile --help` for the server options.
 
 Supported: text input, streaming, tool calls, reasoning, logprobs, MTP speculative decoding,
-prefix caching, 32K context. Not supported: images.
+prefix caching, 32K context by default (tested up to 128K with `--max-model-len 131072`). Not supported: images.
 
 ## Performance (RTX 5060 Ti 16 GB)
 

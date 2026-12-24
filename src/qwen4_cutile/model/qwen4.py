@@ -48,7 +48,7 @@ from qwen4_cutile.kernels import qwen4 as Q
 from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.kernels.gemm import G4, Q4Weight, QWeight, matmul, matmul_silu_mul
 from qwen4_cutile.model.config import Qwen4Config
-from qwen4_cutile.model.batch import PREFILL_BQ, ForwardBatch, StepResult
+from qwen4_cutile.model.batch import PREFILL_BQ, SELECT_ROWS, ForwardBatch, StepResult
 from qwen4_cutile.runtime import device as dev
 from qwen4_cutile.runtime.safetensors_io import SafetensorsDir, bf16_to_f32, f32_to_bf16
 from qwen4_cutile.runtime.tensor import DTYPES, Arena, _contig_strides
@@ -922,6 +922,12 @@ class Qwen4Model:
         """Longest context served (the checkpoint's max_position_embeddings)."""
         return cfg.max_position_embeddings
 
+    @staticmethod
+    def context_workspace(cfg: Qwen4Config, max_model_len: int, max_tokens: int) -> int:
+        """Bytes of a step's temporaries that grow with the context: the indexer's scores and mask."""
+        groups = -(-max_model_len // cfg.indexer_group)
+        return groups * (4 * min(max_tokens, SELECT_ROWS) + max_tokens)
+
     def _sparse(self, batch: ForwardBatch) -> bool:
         """Does any query of the step have more complete key groups than the indexer budget? (Else
         every key is selected: the selection is skipped.)"""
@@ -1084,13 +1090,6 @@ class Qwen4Model:
                       DT.empty((Bp, Hkv, Sp, G, D), "f32"))
         return splits, ws
 
-    def compile_variants(self, max_model_len: int, block_size: int):
-        """Kernels that depend on the context length and that the engine's warm-up steps do not reach."""
-        c = self.cfg
-        if max_model_len > c.indexer_budget:
-            indexer.compile_select(pad16(-(-max_model_len // block_size)), c.indexer_budget // c.indexer_group,
-                                   BS=block_size, G=c.indexer_group)
-
     @property
     def has_mtp(self) -> bool:
         return self.w.mtp is not None
@@ -1116,7 +1115,7 @@ class Qwen4Model:
             mask, *sel = indexer.select(qi, cache.ig[i], batch.block_tables, batch.tok_seq, nT, c.indexer_budget
                                   // c.indexer_group, Di, G=c.indexer_group, prefill_tiles=batch.prefill_tiles,
                                   n_tiles=batch.num_prefill_tiles, decode_info=batch.decode_info,
-                                  n_decode=batch.num_decode, BQ=PREFILL_BQ)
+                                  n_decode=batch.num_decode, BQ=PREFILL_BQ, parts=batch.select_parts)
         attn = DT.empty((T, H, D), "bf16")
         gate = attention.gate_view(qkv, H, Hkv, D)
         if batch.prefill_tiles is not None:

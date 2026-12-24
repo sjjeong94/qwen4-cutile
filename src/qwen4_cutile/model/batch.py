@@ -86,7 +86,7 @@ class ForwardBatch:
                 self.has_snapshot |= sn >= 0
             seq_info.append((s.slot, row, n, bak, sn, off))
             if is_decode:
-                gdn_decode.append((s.slot, row, n, bak))
+                gdn_decode.append((s.slot, row, n, bak, len(self.host_backups) - 1))
                 for j in range(n):
                     decode.append((row + j, s.start_pos + j + 1, b))
             else:
@@ -128,7 +128,7 @@ class ForwardBatch:
         self.gdn_chunks = up(chunks, 2) if chunks else None
         self.num_gdn_chunks = len(chunks)
         self.mask_parts = self._mask_parts(tiles, decode, max_blocks * block_size // 4)
-        self.gdn_decode = up(gdn_decode, 4) if gdn_decode else None
+        self.gdn_decode = up(gdn_decode, 5) if gdn_decode else None
         self.num_gdn_prefill, self.num_gdn_decode = len(gdn_prefill), len(gdn_decode)
         self.prefill_tiles = up(tiles, 4) if tiles else None
         self.decode_info = up(decode, 3) if decode else None

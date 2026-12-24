@@ -50,6 +50,8 @@ Three resources limit speed, and each optimization targets one of them:
 | [Less workspace, more expert slots](#trimming-the-workspace) | everything that misses experts | 8 requests: 143 -> 158 tok/s; 1 request: 101 -> 104 |
 | [bf16 expert scales, in pairs](#expert-scales-in-bf16) | everything that misses experts, decode | 8 requests: 180 -> 200 tok/s; 1 request: 103 -> 109 |
 | [Unused KV blocks hold experts](#kv-memory-as-expert-cache) | everything that misses experts | 8 requests: 212 -> 233 tok/s; 2 requests: 148 -> 156 |
+| [Prefill workspace and saved states hold experts](#memory-that-is-only-sometimes-used) | everything that misses experts | 8 requests: 232 -> 246 tok/s; 1 request: 116 -> 120 |
+| [Cache bookkeeping in arrays](#bookkeeping) | short prompts, decode | 1K prompt: 0.41 -> 0.31 s; 1 request: 110 -> 116 tok/s |
 | [Expert GEMMs store the misses they read](#storing-misses-on-the-way) | decode | with the next row, 1 request: 85 -> 99 tok/s; 8 requests: 130 -> 138 |
 | [Draft only what is likely](#how-many-drafts) | 1 request | see above; sampling at temperature 1: 79 -> 96 tok/s |
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
@@ -58,6 +60,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [Draft head over 64K tokens](#draft-head) | 1 request | about +5% to +12% for Korean, English, code and math |
 | [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
 | [More blocks for the hyper-connection kernels](#hyper-connection-kernels) | decode | 16.1 -> 15.3 ms per one-token step |
+| [Three more fused kernels](#smaller-kernel-choices) | decode | 1 request: 118 -> 121 tok/s |
 | [Copy each missing expert once, some a layer ahead](#missing-experts) | prefill | 1K prompt: 0.71 -> 0.54 s; 8K prompt: 3.7 -> 3.1 s |
 | [Keep only the experts a prompt uses often](#which-experts-stay-cached) | prefill, decode after it | 8K prompt: 8.5-9.1 -> 5.3-5.5 s; decode after 512 tokens: 84 -> 100 tok/s |
 | [int8 activations](#int8-activations) | prefill | 8K prompt: 2.8 -> 2.0 s |
@@ -90,8 +93,9 @@ Code: `kernels/gemm.py`, `kernels/qwen4.py`, `Weights` and `build_expert_cache` 
 Code: `ExpertStore` in `model/qwen4.py`, `moe_gate_up` and `moe_down` in `kernels/qwen4.py`.
 
 All experts sit in pinned host memory. The GPU memory left after the dense weights, KV cache, state
-slots and workspace becomes a cache of about 7,100 experts (69% of them) with LRU replacement; 512 of them
-give way when the KV cache [needs the memory](#kv-memory-as-expert-cache).
+slots and workspace becomes a cache of about 7,600 experts (74% of them) with LRU replacement; 512 of them
+give way when the KV cache [needs the memory](#kv-memory-as-expert-cache), and others during
+[a prefill step](#memory-that-is-only-sometimes-used).
 
 ### Reading misses in place
 
@@ -117,7 +121,7 @@ for them, with bit-identical results.
 - **Decode graphs.** At most 32 are kept (`MAX_GRAPHS`), and their attention workspace is in the shared arena.
   Each took about 11 MB, without a limit: a server that saw many combinations of batch size and context length
   could run out of memory (estimated, not reproduced). Now all of them take about 80 MB.
-- **Reserve** (`_plan_offload_model`): 0.3 GiB + 170 KB per token of `--max-num-batched-tokens`, instead of
+- **Reserve** (`_plan_offload_model`; since then most of it [holds experts](#memory-that-is-only-sometimes-used)): 0.3 GiB + 170 KB per token of `--max-num-batched-tokens`, instead of
   0.75 GiB + 200 KB. It is fitted to the heaviest mixes tried (a 32K prompt, 16 requests with penalties and logprobs, 16
   requests ending one by one at three lengths) with chunks of 4,096 and 8,192 tokens. After them about 290 MB
   stayed free, close to the 0.3 GiB margin (`SERVE_GPU_MARGIN_GB`), which is for other programs that use the GPU.
@@ -183,7 +187,47 @@ every row:
 | 8 requests, right after a 32,000-token prompt | 200, 202 | 228, 229 |
 
 A 32,000-token prompt takes as long as before (13.5 s to the first token, 107 tok/s after it). Entries of the
-[prefix cache](#prefix-caching) count as used blocks. fp8 KV would fill only half of a slot and keeps its own memory.
+[prefix cache](#prefix-caching) count as used blocks. fp8 and NVFP4 KV would fill only part of a slot and keep their own memory.
+
+### Memory that is only sometimes used
+
+Code: `Workspace` in `runtime/tensor.py`, `Qwen4Model.workspace`, `_lend_workspace` in `engine/engine.py`; `_backups`
+and `rollback` in `model/qwen4.py`, `delta_rule_replay` in `kernels/gdn.py`; `PrefixCache`.
+
+- **Prefill activations** need 170 KB per token of a step, 0.7 GB for 4,096 tokens, and nothing between prefills. That
+  memory is now expert slots. Before a prefill step the engine takes back as many as the step's tokens need, the least
+  recently used first, and `DeviceTensor.empty` hands out parts of them. What does not fit comes from the pool as
+  before; in the stress mixes everything fit. With the reserve down from 0.3 to 0.1 GiB, at least 358 MiB
+  stayed free with 8,192-token chunks.
+- **States saved for rejected drafts.** A verify step saved the recurrent states after every token, 32 MB per draft and
+  request. Now it saves the state at its start and each token's inputs of the delta rule. After a rejection a kernel
+  replays the accepted tokens, with the same bits.
+- **Prefix snapshots** (`--prefix-cache-slots`, about 26 MB each) lie in pinned host memory. They are read once per
+  conversation turn, over PCIe in about 2 ms (computed).
+
+| | Before | After |
+|---|---|---|
+| Experts on the GPU | 7,099 | 7,609 |
+| 1 request, greedy | 115.6 tok/s | 120.0 tok/s |
+| 8 requests | 231.5 tok/s | 246.1 tok/s |
+
+Same output tokens in every row.
+
+### Bookkeeping
+
+Code: `ExpertStore._init_table`, `maintain`, `ensure`; `Readback` in `model/qwen4.py`; `DeviceTensor.copy_from_host`.
+
+- **Arrays instead of dicts.** Which slot holds what, and when it was last used, are numpy arrays, so `maintain`,
+  admission and the choice of victims work on whole steps at once. `maintain` runs while the GPU computes the first
+  draft.
+- **The routing of a prefill layer** is copied to pinned memory right after the router and awaited by its own event. It
+  is sorted by expert with a radix sort of bytes.
+- **`copy_batch`** starts all copies of a group of experts with one call.
+- **Uploads up to 1 MB go in pieces of 64 KB.** The driver puts copies this small into the command stream. Larger ones
+  use a copy engine, where they queued behind the expert copies: a 512-token prompt took 13% longer.
+
+Together 110.1 -> 115.6 tok/s with one request, 221 -> 232 with 8; time to first token 0.41 -> 0.31 s at 1,024
+tokens and 2.03 -> 1.88 s at 8,188. Same output tokens.
 
 ### Storing misses on the way
 
@@ -251,8 +295,8 @@ The checkpoint's multi-token prediction layer drafts up to 3 tokens per step (th
 its own output). The main model verifies them together with the last token in one step.
 
 - **Every draft is verified**, so MTP changes speed and not the sampled tokens.
-- **Rollback is cheap**: a verify step saves the recurrent states after each token, so rejecting a draft
-  is a copy and not a recomputation.
+- **Rollback is cheap**: a verify step saves what the recurrent states need to be
+  [recomputed](#memory-that-is-only-sometimes-used) up to the last accepted token, with one small kernel per layer.
 - **Only while one or two requests run** (`spec_max_batch = 2`): with more requests, the extra tokens touch
   more distinct experts, and the misses cost more than the drafts save ([below](#mtp-with-several-requests)).
 - The MTP layer's experts share the expert cache, so they leave it when MTP is not used.
@@ -296,8 +340,8 @@ chosen by their probability, and the cache had today's size. Now 2 requests gain
 | 8 requests | 217 | 211 | 207 |
 
 The output tokens were the same in all 44 answers of each column. "No MTP" is a limit of 1, so it applies from 2
-requests on. Raising the limit costs expert slots also when MTP is not used: a verify step backs up the recurrent
-states, 3 x 32 MB per request. With a limit of 4, 4 requests were slower than without MTP (168 vs 176 tok/s).
+requests on. Raising the limit also cost expert slots when MTP was not used: at the time a verify step backed up the
+recurrent states, 3 x 32 MB per request. With a limit of 4, 4 requests were slower than without MTP (168 vs 176 tok/s).
 
 ### Draft head
 
@@ -346,7 +390,10 @@ Results are bit-identical. Together: decode of one request 97.6 -> 101.1 tok/s w
 ### Smaller kernel choices
 
 - **Fused epilogues**: SwiGLU runs inside the gate/up GEMM, and a residual update and the following norm
-  are one kernel (`hc_update`).
+  are one kernel (`hc_update`). In decode, three more pairs share a launch: the shared expert is one more row
+  tile of the routed experts' GEMMs (`_moe_gate_up_shared`, `_moe_down_shared`), the weighted sum of the experts
+  is made where the residual is updated (`moe_combine_update`), and the gated norm of a DeltaNet layer runs at the end of
+  the delta rule. Together 118.3 -> 120.9 tok/s with the same bits.
 - **16-row queries in decode attention**: each group of query heads is zero-padded to 16 rows, because
   the tensor cores run far below their rate on fewer (1.7x end to end when measured).
 - **Flash-decoding**: decode attention splits the keys over enough blocks to fill the GPU, then merges
@@ -519,7 +566,7 @@ takes 11.8 ms for 2,048 queries over 26K keys without a mask, this kernel 12.5 m
 Code: `HostTier` in `model/qwen4.py`, `TieredPool` in `engine/prefix_cache.py`. Off by default.
 
 With `--kv-offload`, requests longer than half of the GPU's KV blocks (16K of 32K tokens) keep their keys and
-values in pinned host memory, in fp8. Shorter ones stay on the GPU in bf16 as before, and go to the host only when
+values in pinned host memory, in fp8 (or [NVFP4](#kv-cache-in-4-bits)). Shorter ones stay on the GPU in bf16 as before, and go to the host only when
 the GPU's blocks run out.
 
 - **Decode reads the host blocks in place.** It needs 2,048 selected keys per layer, 1 MB over PCIe.
@@ -551,6 +598,29 @@ documents of 72K tokens. The likelihood of the next token is the same within the
 2,048 instead of 4,096 tokens (KL 0.020 and 0.019).
 
 Other requests run in between, see [Long prompts next to other requests](#long-prompts-next-to-other-requests).
+
+### KV cache in 4 bits
+
+Code: `_nvfp4_pack` and `_nvfp4_unpack` in `kernels/attention.py`. Off by default: `--kv-cache-dtype nvfp4`.
+
+Keys and values as vLLM can store them for this model: 4-bit floats (e2m1) with an fp8 scale per 16 values, 4.5 bits
+per value. With the indexer's keys, which stay bf16, a block takes 38% of a bf16 block (fp8: 57%). `--kv-offload`
+then uses the format on the host too, which takes 4.8 instead of 7.4 GB at 512K tokens (computed from the block size).
+
+Loss and KL divergence against a bf16 KV cache over 20K tokens per language, 2,560 positions each. The first row
+shows what rounding alone does: the same model with prompt chunks of 512 instead of 1,024 tokens.
+
+| | English | Code | Korean |
+|---|---|---|---|
+| bf16, chunks of 512 | -0.003 +- 0.003, KL 0.010 | -0.007 +- 0.003, KL 0.011 | -0.005 +- 0.006, KL 0.028 |
+| fp8 | +0.001 +- 0.003, KL 0.010 | -0.003 +- 0.004, KL 0.013 | +0.002 +- 0.007, KL 0.029 |
+| NVFP4 | +0.001 +- 0.004, KL 0.016 | -0.001 +- 0.005, KL 0.021 | +0.008 +- 0.008, KL 0.044 |
+
+Of 120 [similar facts](#similar-facts-in-long-documents) in two English documents (about 100K tokens) NVFP4 found 112,
+like bf16; of 120 in two Korean ones (72K) 100, bf16 103 (2 fixed, 5 broken).
+
+It is not faster. Unpacking makes prefill attention slower (4,096 tokens at 28K of context: 0.90 s, bf16 0.45 s, fp8
+0.76 s), and only bf16 blocks [hold experts](#kv-memory-as-expert-cache) while they are free.
 
 ### Similar facts in long documents
 
@@ -644,7 +714,7 @@ twice as long. A request's output pauses while a chunk is computed, 2 s in the 9
 
 KV blocks can be shared between requests, but a DeltaNet layer's state summarizes the whole prefix and
 cannot be cut into blocks. A cache entry is therefore a set of shared KV blocks **plus** a snapshot of
-all recurrent states at that position. The prefill step writes the snapshot in the middle of its chunk,
+all recurrent states at that position, kept in pinned host memory. The prefill step writes the snapshot in the middle of its chunk,
 so no extra step is needed. Each request leaves one at the last whole block of its prompt, which the
 next turn of the conversation reuses.
 
@@ -694,10 +764,11 @@ The defaults favor quality and one to a few requests.
 | `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
 | `--max-model-len 131072` | prompts of up to 128K tokens | 77 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
 | `--kv-offload --max-model-len 524288` | prompts of up to 512K tokens | 7.4 GB more RAM (25 GB in all), ~10 minutes to the first token at 510K tokens; [see above](#contexts-beyond-the-gpu) |
-| `--max-num-seqs 4` | few simultaneous requests; frees about 33 MB per slot for experts | fewer slots |
-| `--prefix-cache-slots 16` | many different conversations or system prompts | about 33 MB per slot less for experts |
+| `--max-num-seqs 4` | few simultaneous requests: 244 more expert slots | requests beyond 4 wait |
+| `--prefix-cache-slots 16` | many different conversations or system prompts | about 26 MB of RAM each |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
 | `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality [close to bf16](#contexts-beyond-the-gpu) in English, Korean and code; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
+| `--kv-cache-dtype nvfp4` | as fp8, or `--kv-offload` with little RAM | [slightly worse in Korean](#kv-cache-in-4-bits), slower prefill of long prompts |
 
 `--weight-dtype w8a8` is the default. `int8` keeps [bf16 activations](#int8-activations) in prefill.
 
@@ -729,6 +800,13 @@ Korean and code text:
 | Reading decode n-gram rows on background threads | decode about 5% slower, probably from competing for the GIL |
 | MTP with 4 or more requests | slower than plain decoding (4 requests: 168 vs 176 tok/s) |
 | MTP passes as CUDA graphs | same bits, but only 0.17 ms (0.9%) per step: launching from Python (1.1 ms per step) mostly overlaps the GPU's work |
+| Launching decode kernels with programmatic dependent launch | 7% slower for all kernels (117 -> 108 tok/s), 1% slower for only the small ones |
+| Fusing the routing's top-k with the slot plan, and the DeltaNet convolution with its state update | 0.1% and 0% |
+| Copying a decode step's misses a layer ahead | the next router, applied to this layer's MoE input, names 44% of the misses in its first 8 guesses and 68% in 16, for 21 and 71 copies per step; with the state after this layer it is 72% in 8, but then only the attention's time is left for the copy |
+| Prefill attention over a packed list of the keys a tile selected | a tile reads 1.7 (12K tokens of context) to 2.2 times (28K) the keys it needs, but gathering them costs more: 0.44 -> 0.88 s per 4,096 tokens at 28K |
+| Dense weights in 6 bits | about 300 more expert slots (estimated), but KL 0.020 (English), 0.027 (code) and 0.064 (Korean) against int8, where rounding alone gives 0.010, 0.011 and 0.028; the same top token in 89% of the Korean positions |
+| One key selection for all MTP passes of a step | saves at most 0.1 ms of an 18.6 ms step at 32K tokens, and this checkpoint's configuration does not ask for it |
+| Sharing the draft head's rows with the full LM head (138 MB) | choosing whole tiles of tokens covers 80% instead of 97% of Korean output; reordering the head was estimated at under 1% |
 | An int4 copy of the whole LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
 
 ## Where time goes now
@@ -736,9 +814,11 @@ Korean and code text:
 Candidates for further work, from profiles taken along the way:
 
 - **One request**: almost all of a step is GPU time. Fewer bytes per token (lower-bit dense weights) or
-  better drafts would help most.
+better drafts would help most. The dense weights do not go below int8 without a loss of quality
+  ([6 bits](#tried-and-dropped), [int4](#dense-weights-in-int4)).
 - **Many requests**: expert misses over PCIe. More cache slots help directly: 5% more gave 8 requests
   10%.
+- **PCIe itself**: the GPU can do 5.0 x8, but this board's slot is 4.0. On a board with 5.0 every miss would cost half.
 - **Prefill**: the GEMMs take about half of a chunk's GPU time, attention an eighth. Short prompts still wait
   mostly for PCIe: fewer or smaller misses are what would help them. At 28K tokens of context,
   attention and key selection add about a fifth.

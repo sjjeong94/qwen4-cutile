@@ -1,5 +1,6 @@
 """--kv-offload with the real model: a request's output does not depend on where its KV blocks are (GPU, host memory,
-or some in each). fp8 in both places, so that the values are the same. Skipped without the checkpoint."""
+or some in each). The same format (fp8 or NVFP4) in both places, so
+that the values are the same. Skipped without the checkpoint."""
 import os
 import threading
 import unittest
@@ -14,8 +15,10 @@ SOURCE = os.path.join(os.path.dirname(__file__), "..", "src", "qwen4_cutile", "m
 
 @unittest.skipUnless(os.path.isdir(MODEL), "no checkpoint")
 class KvOffloadTest(unittest.TestCase):
+    KV = "fp8"
+
     def test_same_tokens_wherever_the_blocks_are(self):
-        engine = Engine(EngineConfig(MODEL, max_model_len=16384, num_kv_blocks=128, kv_cache_dtype="fp8",
+        engine = Engine(EngineConfig(MODEL, max_model_len=16384, num_kv_blocks=128, kv_cache_dtype=self.KV,
                                      kv_offload=True, prefix_cache_slots=0))
         engine.start()
         pool, first = engine.pool, engine.config.num_kv_blocks
@@ -56,6 +59,11 @@ class KvOffloadTest(unittest.TestCase):
         pool.alloc = alloc
         self.assertEqual(len(pool), first + engine.config.num_host_kv_blocks)     # all given back
         dev.sync()
+
+
+@unittest.skipUnless(os.path.isdir(MODEL), "no checkpoint")
+class KvOffloadNvfp4Test(KvOffloadTest):
+    KV = "nvfp4"
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ def kv_room_hints(config) -> list[str]:
     if config.gpu_memory_utilization < 0.95:
         hints.append("--gpu-memory-utilization 0.95")
     if config.kv_cache_dtype == "bf16":
-        hints.append("--kv-cache-dtype fp8 (twice the tokens)")
+        hints.append("--kv-cache-dtype fp8 or nvfp4 (1.8 or 2.6 times the tokens)")
     if config.max_num_seqs > 4:
         hints.append("--max-num-seqs 4")
     if config.prefix_cache_slots > 2:

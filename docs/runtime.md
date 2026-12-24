@@ -55,7 +55,8 @@ listed here.
 | `LegacyPinnedMemoryResource().allocate(n)` | page-locked host memory (`cuMemAllocHost`), which kernels can also read and write over PCIe | `model/qwen4.py` `pinned` |
 | `Buffer.handle` | the address, for pointer arithmetic and numpy views | `runtime/tensor.py`, `pinned` |
 | `Buffer.from_handle(ptr, n)` | a view of any host or GPU address, so that a part of an allocation can be copied | every copy |
-| `Buffer.copy_from(src, stream=)` | host to GPU, and GPU to GPU | `DeviceTensor`, `ExpertStore._copy`, `HostTier.stage`, `_DecodeGraph.feed` |
+| `Buffer.copy_from(src, stream=)` | host to GPU, and GPU to GPU | `DeviceTensor`, `HostTier.stage`, `_DecodeGraph.feed` |
+| `cuda.core.utils.copy_batch(stream, srcs, dsts)` | many copies with one call | `ExpertStore._copy`, `ExpertStore._move` |
 | `Buffer.copy_to(dst, stream=)` | GPU to host | `DeviceTensor.numpy`, `ExpertStore.finish_step` |
 | `Buffer.fill(0, stream=)` | clears memory | `DeviceTensor.zero_` |
 | `Buffer.close()` | frees the pinned experts at once | `ExpertStore.close` |
@@ -139,11 +140,15 @@ Copies to and from the host, and `view`, need a contiguous tensor.
 | `bf16` | `uint16` (raw bits) | | `i32` | `int32` |
 | `f16` | `float16` | | `i64` | `int64` |
 | `f32` | `float32` | | `u8` | `uint8` (also fp8 values) |
-| | | | `i8` | `int8` |
+| | | | `i8` | `int8` (also NVFP4 KV) |
 
 `Arena(nbytes)` hands out parts of one GPU buffer. `with arena:` makes `DeviceTensor.empty` use it, so that the
 addresses a graph records stay valid. `mark()` and `reset(mark)` give memory back in stack order; `peak` is the most
 that was used.
+
+`Workspace` does the same for a prefill step with GPU memory lent by the expert cache: `DeviceTensor.empty` takes
+pieces of it, which return when the tensor is dropped, and what does not fit comes from the pool. Tensors that outlive the
+step are made under `Workspace.paused()`.
 
 ### `runtime/safetensors_io.py`
 
@@ -163,7 +168,7 @@ kernels go on meanwhile. Events keep the order without stopping the host:
 
 ```python
 copy_stream.wait(stream().record())    # kernels that may still read the slots finish first
-...                                    # Buffer.copy_from(..., stream=copy_stream) per expert
+...                                    # copy_batch(copy_stream, sources, slots)
 event = copy_stream.record()
 stream().wait(event)                   # prefill: the kernels that need the experts wait for the copy
 ```

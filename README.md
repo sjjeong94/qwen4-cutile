@@ -33,8 +33,8 @@ prefix caching, 32K context by default (tested up to 128K with
 
 ## Performance (RTX 5060 Ti 16 GB)
 
-- Single-stream decode: ~115 tok/s with MTP, ~73 without
-- Time to first token: 0.4 s for 1,000 tokens, 2.0 s for 8,000
+- Single-stream decode: ~120 tok/s with MTP, ~73 without
+- Time to first token: 0.3 s for 1,000 tokens, 1.8 s for 8,000
 - Second turn over a 30K-token document: 0.22 s to first token, because of prefix caching
 
 How it gets there, the settings that trade quality or latency for speed, and what did not work:
@@ -44,9 +44,9 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_decode_graphs tests.test_bench tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier
+uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
-uv run python -m unittest tests.test_kv_offload      # same output wherever the KV blocks are (~40 s)
+uv run python -m unittest tests.test_kv_offload      # same output wherever the KV blocks are (~2 min)
 ```
 
 ## Benchmarks

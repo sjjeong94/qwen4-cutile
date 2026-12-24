@@ -32,7 +32,7 @@ def main(argv=None):
     p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")
     p.add_argument("--num-kv-blocks", type=int, default=None, help="KV cache blocks (default: from free memory)")
     p.add_argument("--kv-offload", action="store_true",
-                   help="keep the KV cache of long requests in host memory (fp8), for a --max-model-len that does not fit "
+                   help="keep the KV cache of long requests in host memory (fp8, or nvfp4 with --kv-cache-dtype nvfp4), for a --max-model-len that does not fit "
                         "on the GPU: 0.9 GB of RAM per 64K tokens")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--prefix-cache-slots", type=int, default=8,
@@ -48,8 +48,8 @@ def main(argv=None):
     p.add_argument("--weight-dtype", choices=["w8a8", "int8", "bf16"], default="w8a8",
                    help="linear layers (int8: weights with a scale per output row and 128 inputs, half the memory; "
                         "w8a8: also int8 activations in prefill, which makes it faster)")
-    p.add_argument("--kv-cache-dtype", choices=["bf16", "fp8"], default="bf16",
-                   help="full-attention KV cache storage (fp8: e4m3, twice the tokens)")
+    p.add_argument("--kv-cache-dtype", choices=["bf16", "fp8", "nvfp4"], default="bf16",
+                   help="full-attention KV cache storage (fp8: e4m3, 1.8 times the tokens; nvfp4: 4 bits, 2.6 times)")
     p.add_argument("--gdn-state-dtype", choices=["bf16", "f32"], default="bf16",
                    help="storage of the DeltaNet recurrent state (f32: exact as computed, twice the memory)")
     p.add_argument("--draft-head", choices=["auto", "subset", "int4", "int8", "model"], default="auto",

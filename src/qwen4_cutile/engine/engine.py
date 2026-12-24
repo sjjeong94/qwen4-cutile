@@ -60,7 +60,7 @@ class EngineConfig:
                                            # when the MTP is unsure (Engine.DRAFT_MIN_P)
     spec2_max_batch: int = 8               # more than 1 draft only while at most this many requests run
     weight_dtype: str = "w8a8"             # linear layers: w8a8 (int8 weights and activations), int8 (weight-only) or bf16
-    kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16 or fp8 (e4m3, twice the tokens)
+    kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16, fp8 (e4m3) or nvfp4 (4 bits)
     gdn_state_dtype: str = "bf16"          # DeltaNet recurrent state storage: bf16 (half memory) or f32
     draft_head: str = "auto"               # LM head for MTP draft logits: "subset" (the rows of 64K common tokens,
                                            # see draft_head.py; Qwen4's "auto"), "int4" (a 4-bit copy, half the bytes
@@ -152,7 +152,7 @@ class Engine:
         t = time.perf_counter()
         extra = {}
         if getattr(self.model_cls, "takes_reserve", False):
-            extra["reserve_bytes"], extra["shared_slots"] = self._plan_offload_model()
+            extra["reserve_bytes"], extra["shared_slots"], extra["work_bytes"] = self._plan_offload_model()
         self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
                                     weight_dtype=c.weight_dtype, **extra)
         c.speculative = c.speculative and self.model.has_mtp
@@ -192,13 +192,16 @@ class Engine:
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self._warmup()
+        if hasattr(self.model, "workspace"):
+            self.model.workspace(0)
         self.pool.lend_idle()     # only now: the warm-up uses free blocks without allocating them
 
-    def _plan_offload_model(self) -> tuple[int, int]:
+    def _plan_offload_model(self) -> tuple[int, int, int]:
         """For a model that keeps weights in host memory and caches what it can on the GPU (Qwen4):
         fix the KV cache and state slots up front, and return the GPU memory the model must leave
         free for them and the activations; it fills the rest with its weight cache. Second result: the
-        slots of that cache that KV blocks share (one each; 0: the KV cache has its own memory)."""
+        slots of that cache that KV blocks share (one each; 0: the KV cache has its own memory). Third: bytes
+        of that cache that a prefill step's activations use (see _lend_workspace)."""
         c, mc = self.config, self.model_cfg
         c.max_model_len = min(c.max_model_len, self.model_cls.context_limit(mc))
         cap = getattr(self.model_cls, "spec_max_batch", None)   # where speculation stops paying off
@@ -218,27 +221,37 @@ class Engine:
         layout = self.cache_cls.shared_layout(mc, c.block_size, c.speculative, c.kv_cache_dtype)
         if layout is not None:
             block_bytes = layout[1]     # what does not fit into the shared slot
-        # Activations of a prefill chunk (its peak is in the MTP pass over it), and in the 0.3 GiB: graphs, small
-        # buffers, fragmentation. Fitted to the worst mixes tried with chunks of 1024, 4096 and 8192 tokens:
-        # about the margin stays free.
-        workspace = 0.3 * 2**30 + c.max_num_batched_tokens * 170_000
+        # work: activations of a prefill chunk (its peak is in the MTP pass over it). workspace: graphs, small
+        # buffers. Fitted to the worst mixes tried with chunks of 1024, 4096 and 8192 tokens: everything fit
+        # into the work slots, and about the margin stayed free.
+        workspace = 0.1 * 2**30
         need = lambda n: self.model_cls.context_workspace(mc, n, c.max_num_batched_tokens)
-        workspace += max(0, need(c.max_model_len) - need(32768))   # (fitted with 32K tokens of context)
+        work = c.max_num_batched_tokens * 170_000 + max(0, need(c.max_model_len) - need(32768))   # (fitted with 32K)
         if c.num_host_kv_blocks:     # (a prompt of 510K tokens left 190 MiB free without the 0.25 GiB)
             workspace += 0.25 * 2**30 + self.model_cls.host_tier_bytes(mc, c.block_size, c.speculative,
-                                                                       c.num_host_kv_blocks)
+                                                                       c.num_host_kv_blocks, c.kv_cache_dtype)
         margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
         if c.draft_head == "auto":   # a full int4 copy's memory serves better as weight cache (8 requests:
             c.draft_head = "subset"  # 194 vs 183 tok/s without it); the subset takes half of that
         spec = 0
         if c.speculative:   # verify backups, and an int4 draft head made after the model (_make_draft_head)
-            spec = self._max_backups() * slot_bytes
+            per_draft, per_seq = self.cache_cls.bytes_per_backup(mc, c.gdn_state_dtype)
+            spec = self._max_backups() * per_draft + c.spec_max_batch * per_seq
             if c.draft_head == "int4":
                 spec += mc.vocab_size * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * mc.vocab_size * 4
             elif c.draft_head == "subset":   # at most: rows as in the model's head
                 spec += SUBSET_TOKENS * mc.hidden_size * (2 if c.weight_dtype == "bf16" else 1.04)
-        return int(margin + workspace + (c.max_num_seqs + c.prefix_cache_slots) * slot_bytes
-                   + c.num_kv_blocks * block_bytes + spec), c.num_kv_blocks if layout is not None else 0
+        return int(margin + workspace + c.max_num_seqs * slot_bytes
+                   + c.num_kv_blocks * block_bytes + spec), c.num_kv_blocks if layout is not None else 0, int(work)
+
+    def _lend_workspace(self, plan):
+        """Memory for the activations of this step's prefill tokens, taken from the expert cache. Steps without any
+        give it back: between prompts it holds 6% more experts."""
+        if not hasattr(self.model, "workspace"):
+            return
+        n = sum(n for r, n in plan if n > 1 and not r.verify)
+        long = any(r.num_cached + n > 32768 for r, n in plan)       # the selection's memory grows with the context
+        self.model.workspace(0 if n == 0 else 1 if long else min(1, (n + 100) / self.config.max_num_batched_tokens))
 
     def _kv_budget(self, slot_bytes: int) -> float:
         """Bytes of free GPU memory the KV cache may take."""
@@ -246,7 +259,7 @@ class Engine:
         free, total = self._mem_info()
         workspace = 1.5 * 2**30 + c.max_num_batched_tokens * 200_000  # activations + logits
         return (free - (1 - c.gpu_memory_utilization) * total - workspace
-                - (c.max_num_seqs + c.prefix_cache_slots + c.speculative * self._max_backups()) * slot_bytes)
+                - (c.max_num_seqs + c.speculative * self._max_backups()) * slot_bytes)
 
     # "auto" makes the int4 draft head copy only if it takes at most this share of the KV cache memory
     # (4B: ~5%, ~1.3x faster MTP; 9B: ~33% of its much smaller cache, so it keeps the model's head)
@@ -288,6 +301,8 @@ class Engine:
     def _warmup(self):
         """Compile every kernel variant once (prefill, decode, sampling with filters)."""
         t = time.perf_counter()
+        if hasattr(self.model, "workspace"):
+            self.model.workspace(1)
         slot, blocks = self.free_slots[0], list(self.pool.free)[:4]
         self.cache.reset_slot(slot)
         pre = self.model.step(ForwardBatch([SeqInput(list(range(100, 170)), 0, slot, blocks)],
@@ -351,7 +366,7 @@ class Engine:
                     self.model.rollback(self.cache, res, [(slot, 0)])
 
     def _max_backups(self) -> int:
-        """GDN backup rows a verify step can need (one per draft); reserved in the memory plan."""
+        """Backup rows a verify step can need (one per draft); reserved in the memory plan."""
         c = self.config
         return max(c.spec_max_batch, c.num_spec_tokens * min(c.spec2_max_batch, c.spec_max_batch))
 
@@ -656,6 +671,7 @@ class Engine:
                                       next_tokens=None if done else ids[end : end + ahead]))
                 if done:
                     rows.append((len(rows), r, []))
+        self._lend_workspace(plan)
         batch = ForwardBatch(seqs, self.config.block_size)
         res = self.model.step(batch, self.cache,
                               snapshots=self.prefix.snapshots if snaps else None)
@@ -762,6 +778,7 @@ class Engine:
         mb = ForwardBatch(seqs, c.block_size)
         head, head_ids = self._head_for(need)
         mres = self.model.mtp_step(mb, self.cache, res.hidden, _padded(rows, np.int32, mb.padded_tokens), head)
+        self.model.experts.maintain()     # here because this thread would only wait for the MTP pass
         if not need:
             return
         prob = [1.0] * len(need)

@@ -59,6 +59,59 @@ class Arena:
         Arena.current = None
 
 
+class Workspace:
+    """Allocator over fixed regions of device memory for a prefill step's temporaries, so that the memory can hold
+    something else between such steps. While one is `current`, DeviceTensor.empty takes memory from it (from the
+    memory pool if nothing fits). A freed piece is reused at once: every kernel that uses these tensors runs on the
+    process stream, in order."""
+    current = None
+    ALIGN = 256
+
+    class Piece:
+        __slots__ = ("ws", "at", "size")
+
+        def __init__(self, ws, at, size):
+            self.ws, self.at, self.size = ws, at, size
+
+        def __del__(self):
+            self.ws._free(self.at, self.size)
+
+    def __init__(self, regions: list[tuple[int, int]]):
+        """regions: (address, bytes)."""
+        self.holes = {at: n for at, n in regions if n > 0}
+        self.live = self.missed = 0      # pieces in use; bytes that did not fit
+
+    def alloc(self, nbytes: int):
+        n = -(-nbytes // self.ALIGN) * self.ALIGN
+        size, at = min(((size, at) for at, size in self.holes.items() if size >= n), default=(0, 0))
+        if not size:
+            self.missed += nbytes
+            return None
+        del self.holes[at]
+        if size > n:
+            self.holes[at + n] = size - n
+        self.live += 1
+        return self.Piece(self, at, n)
+
+    def _free(self, at: int, n: int):
+        self.live -= 1
+        n += self.holes.pop(at + n, 0)
+        before = next((a for a, size in self.holes.items() if a + size == at), None)
+        if before is None:
+            self.holes[at] = n
+        else:
+            self.holes[before] += n
+
+    class paused:
+        """`with Workspace.paused():` for tensors that outlive the step."""
+
+        def __enter__(self):
+            self.ws, Workspace.current = Workspace.current, None
+
+        def __exit__(self, *exc):
+            Workspace.current = self.ws
+
+
 def _contig_strides(shape):
     strides, acc = [], 1
     for d in reversed(shape):
@@ -86,6 +139,10 @@ class DeviceTensor:
         if Arena.current is not None:
             a = Arena.current
             return cls(a.buf, a.alloc(nbytes), shape, _contig_strides(shape), dtype)
+        if Workspace.current is not None:
+            piece = Workspace.current.alloc(nbytes)
+            if piece is not None:
+                return cls(piece, piece.at, shape, _contig_strides(shape), dtype)
         buf = _dev.device().memory_resource.allocate(nbytes, stream=_dev.stream())
         return cls(buf, int(buf.handle), shape, _contig_strides(shape), dtype)
 
@@ -110,12 +167,19 @@ class DeviceTensor:
         return t
 
     # ---- host transfer ----------------------------------------------------
+    INLINE, MAX_PIECES = 1 << 16, 16      # see copy_from_host
+
     def copy_from_host(self, arr, sync=True):
         assert self.is_contiguous()
         arr = np.ascontiguousarray(arr)
         assert arr.nbytes == self.nbytes, (arr.nbytes, self.nbytes)
-        dst = Buffer.from_handle(self.ptr, self.nbytes)
-        dst.copy_from(Buffer.from_handle(arr.ctypes.data, arr.nbytes), stream=_dev.stream())
+        # Copies of up to 64 KB travel with the commands. A larger one waits for the copy engine, behind the
+        # experts queued there, so a small array is sent in pieces (1K prompt: 0.36 -> 0.29 s).
+        n = self.nbytes
+        piece = self.INLINE if n <= self.MAX_PIECES * self.INLINE else n
+        for at in range(0, n, piece):
+            m = min(piece, n - at)
+            Buffer.from_handle(self.ptr + at, m).copy_from(Buffer.from_handle(arr.ctypes.data + at, m), stream=_dev.stream())
         if sync:
             _dev.sync()
 

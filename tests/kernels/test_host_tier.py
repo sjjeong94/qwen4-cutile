@@ -1,5 +1,6 @@
 """KV blocks split between the GPU (bf16) and pinned host memory (fp8): every kernel that writes or reads them
-gives exactly what it gives with all blocks on the GPU, for values that fp8 represents."""
+gives exactly what it gives with all blocks on the GPU, for values that fp8 represents. The same with NVFP4 in both
+places, and NVFP4 against numpy."""
 import unittest
 
 import numpy as np
@@ -30,15 +31,55 @@ class HostTierTest(unittest.TestCase):
         arr[:] = 0
         return arr, view
 
-    def caches(self):
+    def caches(self, nvfp4):
         """[(keys, values, host)]: all on the GPU, and split."""
+        if nvfp4:
+            shape = (Hkv, BS, D * 9 // 16)
+            near, far = ([DT.zeros((n, *shape), "i8") for _ in range(2)] for n in (NB, NEAR))
+            return (*near, None), (*far, tuple(self.host((NB - NEAR, *shape), np.int8, "i8")[1] for _ in range(2)))
         shape = (Hkv, BS, D)
         full = [DT.zeros((NB, *shape), "bf16") for _ in range(2)]
         near = [DT.zeros((NEAR, *shape), "bf16") for _ in range(2)]
         far = [self.host((NB - NEAR, *shape), np.uint8, "u8") for _ in range(2)]
-        return (*full, None), (*near, tuple(v for _, v in far)), [a for a, _ in far]
+        return (*full, None), (*near, tuple(v for _, v in far))
 
     def test_all_kernels(self):
+        for nvfp4 in (False, True):
+            with self.subTest(nvfp4=nvfp4):
+                got = self.run_kernels(*self.caches(nvfp4))
+                for a, b in zip(*got):
+                    self.assertTrue(a.any())
+                    np.testing.assert_array_equal(a, b)
+
+    def test_nvfp4(self):
+        """What is stored, and that attention over it equals attention over the same values in bf16."""
+        full, _ = self.caches(True)
+        plain = [DT.zeros((NB, Hkv, BS, D), "bf16") for _ in range(2)]
+        qkv, slots, _ = self.run_kernels(full, keep=(full, plain))
+        v = qkv.reshape(len(qkv), -1, D)[:, 2 * H + Hkv :]
+        g = np.abs(v.reshape(*v.shape[:2], D // 16, 16))
+        # e4m3, normal numbers: 4 significant bits, to nearest even
+        m, e = np.frexp(np.maximum(g.max(-1, keepdims=True) / np.float32(6), 2**-6))
+        s = np.ldexp(np.round(m * 16) / 16, e)
+        levels, ties = np.array([0, .5, 1, 1.5, 2, 3, 4, 6]), np.array([.25, .75, 1.25, 1.75, 2.5, 3.5, 5])
+        up_at_tie = np.array([0, 1, 0, 1, 0, 1, 0], bool)
+        r = (g / s)[..., None]
+        code = ((r > ties) | ((r == ties) & up_at_tie)).sum(-1)
+        want = np.where(v < 0, -1, 1) * (levels[code] * s).reshape(v.shape)
+        got = plain[1].numpy().transpose(0, 2, 1, 3).reshape(-1, Hkv, D)[slots]
+        np.testing.assert_array_equal(got, want)
+
+    def decoded(self, a):
+        a = a.numpy(raw=True).view(np.uint8)
+        c = np.concatenate([a[..., : D // 2] & 15, a[..., : D // 2] >> 4], -1)
+        b = a[..., D // 2 :].astype(np.int32)
+        s = np.where(b >> 3, (1 + (b & 7) / 8) * 2.0 ** ((b >> 3) - 7), (b & 7) / 8 * 2.0**-6)
+        x = np.array([0, .5, 1, 1.5, 2, 3, 4, 6])[c & 7] * np.where(c & 8, -1, 1)
+        return (x.reshape(*x.shape[:-1], D // 16, 16) * s[..., None]).reshape(x.shape).astype(np.float32)
+
+    def run_kernels(self, *caches, keep=None):
+        """The outputs of every kernel for each of the caches. keep (NVFP4 cache, bf16 arrays): copy the values that the
+        first run stored to the bf16 arrays, and compare the attention over them."""
         S = 40 * BS + 13
         blocks = rng.permutation(NB)[: 41]             # near and far blocks interleaved
         bt = np.zeros((16, 48), np.int32)
@@ -48,7 +89,6 @@ class HostTierTest(unittest.TestCase):
         qkv = (rng.integers(-15, 16, (S, (2 * H + 2 * Hkv) * D)) / 8).astype(np.float32)
         qkv.reshape(S, -1, D)[:, 2 * H : 2 * H + Hkv] = np.where(rng.random((S, Hkv, D)) < 0.5, 1, -1)   # RMS 1
         pos = np.stack([np.arange(S)] * 3, 1).astype(np.int32)
-        full, split, _ = self.caches()
         mask = (rng.random((S, 48 * BS // G)) < 0.15).astype(np.uint8)
         mask[np.arange(S), np.arange(S) // G] = 1
         lst, cnt = np.zeros((16, 512), np.int32), np.zeros(16, np.int32)
@@ -60,11 +100,17 @@ class HostTierTest(unittest.TestCase):
         tiles = up(np.array([(0, o, min(32, S - o), o) for o in range(0, S, 32)], np.int32), "i32")
         di = up(np.array([(j, S - n + j + 1, 0) for j in range(n)], np.int32), "i32")
         got = []
-        for k, v, host in (full, split):
-            q = DT.zeros((S, H, D), "bf16")
-            attention.qk_norm_rope_store(up(qkv), up(pos, "i32"), up(slots, "i32"), DT.zeros((D,), "bf16"),
-                                         DT.zeros((D,), "bf16"), DT.zeros((128,), "f32"), q, k, v, 0.0, H, Hkv, D, 256,
-                                         host=host)
+        if keep:
+            caches += ((*keep[1], None),)
+        q = DT.zeros((S, H, D), "bf16")
+        for i, (k, v, host) in enumerate(caches):
+            if keep and i:
+                for a, b in zip(keep[0], keep[1]):
+                    b.copy_from_host(up(self.decoded(a)).numpy(raw=True))
+            else:
+                attention.qk_norm_rope_store(up(qkv), up(pos, "i32"), up(slots, "i32"), DT.zeros((D,), "bf16"),
+                                             DT.zeros((D,), "bf16"), DT.zeros((128,), "f32"), q, k, v, 0.0, H, Hkv, D, 256,
+                                             host=host)
             out = []
             for m in (None, up(mask, "u8")):
                 o = DT.zeros((S, H, D), "bf16")
@@ -81,9 +127,12 @@ class HostTierTest(unittest.TestCase):
             attention.attention_decode_sparse(last, k, v, None, o, up(bt, "i32"), di, up(lst, "i32"), up(cnt, "i32"),
                                               D ** -0.5, n, host=host)
             got.append(out + [o.numpy(raw=True)])
-        for a, b in zip(*got):
-            self.assertTrue(a.any())
-            np.testing.assert_array_equal(a, b)
+        if keep:
+            for a, b in zip(*got):
+                self.assertTrue(a.any())
+                np.testing.assert_array_equal(a, b)
+            return qkv, slots, got
+        return got
 
     def test_group_keys(self):
         S = 700

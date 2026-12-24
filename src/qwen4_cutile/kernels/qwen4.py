@@ -365,15 +365,8 @@ def _gate_up_acc(X, P, ST, r, gt, ut, srow0, sg, su, kg, BM, BN, G):
     return g, u
 
 
-@ct.kernel(occupancy=3)
-def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant[int], BN: ct.Constant[int],
-                    G: ct.Constant[int], KEEP: ct.Constant[bool]):
-    """Y[row tile ti] = silu(X @ gate^T) * (X @ up^T) with expert EXP[ti]: from the GPU pool (P, ST)
-    at slot SLOT[e], or straight from host memory (HP, HS: this layer's experts) if SLOT[e] < 0.
-    A tile with EXP[ti] < 0 is unused (moe_align_decode) and skipped. KEEP: an expert read from host
-    memory is also stored in GPU slot DST[ti], if that is >= 0 (moe_fill_plan)."""
-    bn = ct.bid(0)
-    ti = ct.bid(1)
+@ct.function
+def _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, ti):
     e = ct.load(EXP, (ti,), shape=())
     if e >= 0:
         slot = ct.load(SLOT, (e,), shape=())
@@ -404,6 +397,37 @@ def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant
         ct.store(Y, (ti, bn), tile=(gb / (1.0 + ct.exp(-gb)) * ub).astype(Y.dtype))
 
 
+@ct.kernel(occupancy=3)
+def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant[int], BN: ct.Constant[int],
+                    G: ct.Constant[int], KEEP: ct.Constant[bool]):
+    """Y[row tile ti] = silu(X @ gate^T) * (X @ up^T) with expert EXP[ti]: from the GPU pool (P, ST)
+    at slot SLOT[e], or straight from host memory (HP, HS: this layer's experts) if SLOT[e] < 0.
+    A tile with EXP[ti] < 0 is unused (moe_align_decode) and skipped. KEEP: an expert read from host
+    memory is also stored in GPU slot DST[ti], if that is >= 0 (moe_fill_plan)."""
+    _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, ct.bid(0), ct.bid(1))
+
+
+@ct.kernel(occupancy=3)
+def _moe_gate_up_shared(X, EXP, SLOT, P, ST, HP, HS, DST, Y, XS, WS, SS, YS, n_tiles: int, I: int, BM: ct.Constant[int],
+                        BN: ct.Constant[int], G: ct.Constant[int], KEEP: ct.Constant[bool]):
+    """_moe_gate_up_w4, and as tile n_tiles the shared expert's (int8 weight WS with scales SS, input XS, output YS):
+    gemm._matmul_nt_silu_mul_w8. The experts of one token leave most of the GPU idle."""
+    bn = ct.bid(0)
+    ti = ct.bid(1)
+    if ti < n_tiles:
+        _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, ti)
+    else:
+        g = ct.zeros((BM, BN), ct.float32)
+        u = ct.zeros((BM, BN), ct.float32)
+        for k in range(ct.num_tiles(XS, 1, shape=(BM, GROUP))):
+            x = ct.load(XS, (0, k), shape=(BM, GROUP))
+            g = ct.mma(x, _w8_tile(WS, SS, k, bn, 1, BN), g)
+            u = ct.mma(x, _w8_tile(WS, SS, k, I // BN + bn, 1, BN), u)
+        gb = g.astype(ct.bfloat16).astype(ct.float32)
+        ub = u.astype(ct.bfloat16).astype(ct.float32)
+        ct.store(YS, (0, bn), tile=(gb / (1.0 + ct.exp(-gb)) * ub).astype(YS.dtype))
+
+
 @ct.function
 def _down_acc(X, P, ST, r, nt, srow0, bn, kg, BM, BN, G):
     acc = ct.zeros((BM, BN), ct.float32)
@@ -414,13 +438,8 @@ def _down_acc(X, P, ST, r, nt, srow0, bn, kg, BM, BN, G):
     return acc
 
 
-# occupancy 3 and 2 hang the GPU here with KEEP (cuda-tile 1.8.1), also with f32 scales
-@ct.kernel(occupancy=4)
-def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N: int, BM: ct.Constant[int], BN: ct.Constant[int],
-                 G: ct.Constant[int], KEEP: ct.Constant[bool]):
-    """Y[row tile ti] = X @ down^T with expert EXP[ti] (GPU slot or host memory, KEEP: as _moe_gate_up_w4)."""
-    bn = ct.bid(0)
-    ti = ct.bid(1)
+@ct.function
+def _down_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N, BM, BN, G, KEEP, bn, ti):
     e = ct.load(EXP, (ti,), shape=())
     if e >= 0:
         slot = ct.load(SLOT, (e,), shape=())
@@ -439,6 +458,29 @@ def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N: int, BM: ct.Constant[in
                 acc = ct.mma(ct.load(X, (ti, 2 * t), shape=(BM, G)), wlo, acc)
                 acc = ct.mma(ct.load(X, (ti, 2 * t + 1), shape=(BM, G)), whi, acc)
         ct.store(Y, (ti, bn), tile=acc.astype(Y.dtype))
+
+
+# occupancy 3 and 2 hang the GPU here with KEEP (cuda-tile 1.8.1), also with f32 scales
+@ct.kernel(occupancy=4)
+def _moe_down_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N: int, BM: ct.Constant[int], BN: ct.Constant[int],
+                 G: ct.Constant[int], KEEP: ct.Constant[bool]):
+    """Y[row tile ti] = X @ down^T with expert EXP[ti] (GPU slot or host memory, KEEP: as _moe_gate_up_w4)."""
+    _down_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N, BM, BN, G, KEEP, ct.bid(0), ct.bid(1))
+
+
+@ct.kernel(occupancy=4)
+def _moe_down_shared(X, EXP, SLOT, P, ST, HP, HS, DST, Y, XS, WS, SS, YS, n_tiles: int, N: int, BM: ct.Constant[int],
+                     BN: ct.Constant[int], G: ct.Constant[int], KEEP: ct.Constant[bool]):
+    """_moe_down_w4, and as tile n_tiles the shared expert's (see _moe_gate_up_shared)."""
+    bn = ct.bid(0)
+    ti = ct.bid(1)
+    if ti < n_tiles:
+        _down_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, N, BM, BN, G, KEEP, bn, ti)
+    else:
+        acc = ct.zeros((BM, BN), ct.float32)
+        for k in range(ct.num_tiles(XS, 1, shape=(BM, GROUP))):
+            acc = ct.mma(ct.load(XS, (0, k), shape=(BM, GROUP)), _w8_tile(WS, SS, k, bn, 1, BN), acc)
+        ct.store(YS, (0, bn), tile=acc.astype(YS.dtype))
 
 
 @ct.kernel
@@ -557,12 +599,13 @@ def _moe_down_a8w4(XQ, SX, EXP, SLOT, P, ST, HP, HS, Y, N: int, BM: ct.Constant[
     ct.store(Y, (ti, bn), tile=acc.astype(Y.dtype))
 
 
-def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
+def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None):
     """x_rows [A, K] bf16 -> out [A, I] bf16. Row tile ti (BM rows) uses expert exp[ti]; slot [E]:
     its GPU slot or -1. pool = (packed [S * 2I, K / 2] u8, scale pairs [S * K / G4 / 2, 2I] i32) on the GPU,
     host = the same layout for this layer's E experts in host memory (device-readable). dst: also store
     the experts read from there in these slots (moe_fill_plan). x_rows and out may both be QActs instead
-    (int8 activations; without dst)."""
+    (int8 activations; without dst). shared: (input [BM, K], int8 weight [2I, K], output [BM, I]) of the
+    shared expert, computed in the same launch."""
     A, I = out.shape
     if isinstance(x_rows, QAct):
         assert dst is None
@@ -570,17 +613,27 @@ def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
                BM, GROUP)
         return
     BN = 64
+    if shared is not None:
+        xs, w, ys = shared
+        launch(_moe_gate_up_shared, (I // BN, n_tiles + 1), x_rows, exp, slot, *pool, *host, exp if dst is None else dst,
+               out, xs, w.q, w.scale, ys, n_tiles, I, BM, BN, G4, dst is not None)
+        return
     launch(_moe_gate_up_w4, (I // BN, n_tiles), x_rows, exp, slot, *pool, *host,
            exp if dst is None else dst, out, I, BM, BN, G4, dst is not None)
 
 
-def moe_down(h_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None):
+def moe_down(h_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None):
     """h_rows [A, I] bf16 or QAct -> out [A, N] bf16 (pools as moe_gate_up, N = H)."""
     A, N = out.shape
     BN = 64
     if isinstance(h_rows, QAct):
         assert dst is None
         launch(_moe_down_a8w4, (N // BN, n_tiles), h_rows.q, h_rows.sx, exp, slot, *pool, *host, out, N, BM, BN)
+        return
+    if shared is not None:
+        xs, w, ys = shared
+        launch(_moe_down_shared, (N // BN, n_tiles + 1), h_rows, exp, slot, *pool, *host, exp if dst is None else dst,
+               out, xs, w.q, w.scale, ys, n_tiles, N, BM, BN, G4, dst is not None)
         return
     launch(_moe_down_w4, (N // BN, n_tiles), h_rows, exp, slot, *pool, *host,
            exp if dst is None else dst, out, N, BM, BN, G4, dst is not None)
@@ -606,3 +659,29 @@ def moe_combine(eo, pos, wt, ys, logits, out, n_tokens, shared_gate_col):
     BH = 1024
     launch(_moe_combine, (n_tokens, ct.cdiv(H, BH)), eo, pos, wt, ys, logits, out, shared_gate_col,
            pos.shape[1], BH)
+
+
+@ct.kernel
+def _moe_combine_update(EO, POS, WT, YS, L, X, INJ, W, HN, eps: float, SG: int, K: ct.Constant[int], H: ct.Constant[int]):
+    """_moe_combine, then _hc_update's INJECT and norm for one stream of a token (the sum is made once per
+    stream: cheaper than a kernel of its own)."""
+    t = ct.bid(0)
+    s = ct.bid(1)
+    acc = ct.zeros((1, H), ct.float32)
+    for k in range(K):
+        p = ct.load(POS, (t, k), shape=())
+        w = ct.load(WT, (t, k), shape=())
+        acc = acc + ct.load(EO, (p, 0), shape=(1, H)).astype(ct.float32) * w
+    sg = ct.load(L, (t, SG), shape=())
+    acc = acc + ct.load(YS, (t, 0), shape=(1, H)).astype(ct.float32) / (1.0 + ct.exp(-sg))
+    y = acc.astype(ct.bfloat16).astype(ct.float32)
+    x = ct.load(X, (t, s), shape=(1, H)) + y * ct.load(INJ, (t, s), shape=(1, 1))
+    ct.store(X, (t, s), tile=x)
+    w = ct.load(W, (s,), shape=(H,)).astype(ct.float32).reshape((1, H))
+    inv = ct.rsqrt(ct.sum(x * x, axis=1, keepdims=True) / H + eps)
+    ct.store(HN, (t, s), tile=(x * inv * (1.0 + w)).astype(HN.dtype))
+
+
+def moe_combine_update(eo, pos, wt, ys, logits, x, inj, w, hn, eps, n_tokens, shared_gate_col, NS=4):
+    launch(_moe_combine_update, (n_tokens, NS), eo, pos, wt, ys, logits, x, inj, w, hn, eps, shared_gate_col,
+           pos.shape[1], x.shape[1] // NS)

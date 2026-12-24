@@ -28,7 +28,8 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 
 from qwen4_cutile.model.config import Qwen4Config
-from qwen4_cutile.runtime.tensor import DeviceTensor as DT
+from qwen4_cutile.model.qwen4 import pinned
+from qwen4_cutile.runtime.tensor import DTYPES
 
 
 class BlockPool:
@@ -140,12 +141,19 @@ class PrefixCache:
     def __init__(self, cfg: Qwen4Config, cache, pool: BlockPool, num_snapshots: int, block_size: int):
         self.cache, self.pool, self.bs = cache, pool, block_size
         self.capacity = num_snapshots
-        self.conv, self.ssm, self.ple = {}, {}, {}
+        # In pinned host memory: the step's kernels write a snapshot over PCIe, and a hit copies it back
+        # (33 MB, 2.6 ms). On the GPU, 8 snapshots took the place of 160 experts.
+        self.conv, self.ssm, self.ple, self._bufs = {}, {}, {}, []
+
+        def rows(t):
+            shape = (num_snapshots,) + t.shape[1:]
+            buf, _, view = pinned(shape, DTYPES[t.dtype][2], t.dtype)
+            self._bufs.append(buf)
+            return view
         for i in cfg.linear_layers:
-            self.conv[i] = DT.empty((num_snapshots,) + cache.conv[i].shape[1:], cache.conv[i].dtype)
-            self.ssm[i] = DT.empty((num_snapshots,) + cache.ssm[i].shape[1:], cache.ssm[i].dtype)
+            self.conv[i], self.ssm[i] = rows(cache.conv[i]), rows(cache.ssm[i])
         for i, t in getattr(cache, "ple_conv", {}).items():   # Qwen4
-            self.ple[i] = DT.empty((num_snapshots,) + t.shape[1:], t.dtype)
+            self.ple[i] = rows(t)
         self.snapshots = (self.conv, self.ssm, self.ple)   # what a model step writes the rows of
         self.entries: OrderedDict[int, Entry] = OrderedDict()   # key -> entry, LRU order
         self.free_snaps = deque(range(num_snapshots))

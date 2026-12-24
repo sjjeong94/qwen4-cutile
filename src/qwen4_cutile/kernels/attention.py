@@ -4,7 +4,7 @@ Layouts
   qkv      [T, (2H + 2Hkv) * D]  fused projection; viewed as [T, 2H + 2Hkv, D]
            head h query at row 2h, its output gate at 2h+1, then Hkv keys, then Hkv values
   q        [T, H, D]
-  k/v cache [num_blocks, Hkv, BS, D]  (paged; slot = block * BS + offset; head-major in a block)
+  k/v cache [num_blocks, Hkv, BS, D]  (NVFP4: 9 D / 16 bytes per row; paged; slot = block * BS + offset; head-major in a block)
 """
 
 import cuda.tile as ct
@@ -18,23 +18,67 @@ NO_WINDOW = 1 << 30   # WIN value for attention without a sliding window
 DECODE_MQ = 16   # decode GQA group padded to this many rows for the tensor cores
 
 
-# The KV cache is bf16, or float8 e4m3 stored as uint8 (cuTile takes no fp8 arrays; the bits are
-# reinterpreted in the kernel). No scale: K after its RMSNorm and V stay within |x| < 64 on this model
-# (measured), well inside e4m3's 448. The branch is resolved at compile time from the array dtype.
+# The KV cache is bf16, or one of two formats that cuTile takes no arrays of; its array dtype says which, and the
+# branch is resolved at compile time:
+#   uint8  float8 e4m3, reinterpreted in the kernel. No scale: K after its RMSNorm and V stay within |x| < 64 on
+#          this model (measured), well inside e4m3's 448.
+#   int8   NVFP4, as vLLM stores it for this model: a row of D values is D / 2 bytes of e2m1 codes (sign, 3 bits;
+#          byte b holds values b and D / 2 + b), then an e4m3 scale (largest magnitude / 6) per 16 values.
+@ct.function
+def _nvfp4_unpack(codes, scales):
+    """[R, D / 2] codes and [R, D / 16] scales, as stored, to [R, D] bf16 (exact: 6 significant bits)."""
+    R, HD = codes.shape
+    c = ct.bitcast(codes, ct.uint8).astype(ct.uint32)
+    c = ct.cat((c & 15, c >> 4), axis=1)
+    twice = ((ct.uint32(0xC8643210) >> ((c & 7) * 4)) & 15).astype(ct.float32)   # 2 * (0 .5 1 1.5 2 3 4 6)
+    s = ct.bitcast(scales, ct.float8_e4m3fn).astype(ct.float32) * 0.5
+    x = (ct.where((c & 8) > 0, -twice, twice).reshape((R, HD // 8, 16)) * s.reshape((R, HD // 8, 1)))
+    return x.reshape((R, 2 * HD)).astype(ct.bfloat16)
+
+
+@ct.function
+def _nvfp4_pack(x):
+    """[R, D] to (codes, scales); rounds to nearest even, without a division (as vLLM's _store_qat_row)."""
+    R, D = x.shape
+    g = x.astype(ct.float32).reshape((R, D // 16, 16))
+    a = ct.abs(g)
+    s8 = ct.minimum(ct.maximum(ct.max(a, axis=2, keepdims=True) * (1.0 / 6.0), 0.001953125), 448.0).astype(
+        ct.float8_e4m3fn)
+    s = s8.astype(ct.float32)
+    c = (ct.where(a > 0.25 * s, 1, 0) + ct.where(a >= 0.75 * s, 1, 0) + ct.where(a > 1.25 * s, 1, 0)
+         + ct.where(a >= 1.75 * s, 1, 0) + ct.where(a > 2.5 * s, 1, 0) + ct.where(a >= 3.5 * s, 1, 0)
+         + ct.where(a > 5.0 * s, 1, 0) + ct.where(g < 0.0, 8, 0)).astype(ct.uint32).reshape((R, D))
+    lo = ct.extract(c, (0, 0), shape=(R, D // 2))
+    hi = ct.extract(c, (0, 1), shape=(R, D // 2))
+    return (ct.bitcast((lo | (hi << 4)).astype(ct.uint8), ct.int8),
+            ct.bitcast(s8.reshape((R, D // 16)), ct.int8))
+
+
 @ct.function
 def _kv_load(Cache, index, shape):
-    x = ct.load(Cache, index, shape=shape)
+    if Cache.dtype == ct.int8:
+        b, h, j = index
+        R, D = shape[2], shape[3]
+        return _nvfp4_unpack(ct.load(Cache, (b, h, j, 0), shape=(1, 1, R, D // 2)).reshape((R, D // 2)),
+                             ct.load(Cache, (b, h, j, 8), shape=(1, 1, R, D // 16)).reshape((R, D // 16))).reshape(shape)
+    x = ct.load(Cache, (*index, 0), shape=shape)
     if Cache.dtype == ct.uint8:
         return ct.bitcast(x, ct.float8_e4m3fn).astype(ct.bfloat16)
     return x
 
 
 @ct.function
-def _kv_store(Cache, index, tile):
-    if Cache.dtype == ct.uint8:
-        ct.store(Cache, index, tile=ct.bitcast(tile.astype(ct.float8_e4m3fn), ct.uint8))
+def _kv_store(Cache, blk, off, tile):
+    """tile [1, heads, 1, D]: one position of a block."""
+    if Cache.dtype == ct.int8:
+        _, R, _, D = tile.shape
+        codes, scales = _nvfp4_pack(tile.reshape((R, D)))
+        ct.store(Cache, (blk, 0, off, 0), tile=codes.reshape((1, R, 1, D // 2)))
+        ct.store(Cache, (blk, 0, off, 8), tile=scales.reshape((1, R, 1, D // 16)))
+    elif Cache.dtype == ct.uint8:
+        ct.store(Cache, (blk, 0, off, 0), tile=ct.bitcast(tile.astype(ct.float8_e4m3fn), ct.uint8))
     else:
-        ct.store(Cache, index, tile=tile)
+        ct.store(Cache, (blk, 0, off, 0), tile=tile)
 
 
 # Blocks from NG on lie in a second pair of arrays (KH, VH: the host tier, see Qwen4Cache). HOSTED is a constant:
@@ -43,27 +87,39 @@ def _kv_store(Cache, index, tile):
 def _kv_tile(Cache, Host, NG, blk, kvh, j, shape, HOSTED: ct.Constant[bool]):
     if HOSTED:
         if blk < NG:
-            x = _kv_load(Cache, (blk, kvh, j, 0), shape)
+            x = _kv_load(Cache, (blk, kvh, j), shape)
         else:
-            x = _kv_load(Host, (blk - NG, kvh, j, 0), shape)
+            x = _kv_load(Host, (blk - NG, kvh, j), shape)
         return x
-    return _kv_load(Cache, (blk, kvh, j, 0), shape)
+    return _kv_load(Cache, (blk, kvh, j), shape)
 
 
 @ct.function
-def _kv_gather(Cache, Host, NG, blk, kvh, off, d, HOSTED: ct.Constant[bool]):
+def _kv_gather(Cache, Host, NG, blk, kvh, off, D: ct.Constant[int], HOSTED: ct.Constant[bool]):
     if HOSTED:
         near = blk < NG
         # (two gathers with masks do not compile, cuda-tile 1.8.1; the masked one saves the PCIe reads)
-        x = ct.gather(Cache, (ct.where(near, blk, 0), kvh, off, d))
-        y = ct.gather(Host, (blk - NG, kvh, off, d), mask=blk >= NG)
-        return ct.where(near, _kv_bf16(x), _kv_bf16(y))
-    return _kv_bf16(ct.gather(Cache, (blk, kvh, off, d)))
+        x = _kv_rows(Cache, ct.where(near, blk, 0), kvh, off, D, near, False)
+        y = _kv_rows(Host, blk - NG, kvh, off, D, blk >= NG, True)
+        return ct.where(near, x, y)
+    return _kv_rows(Cache, blk, kvh, off, D, blk >= 0, False)
 
 
 @ct.function
-def _kv_bf16(x):
-    if x.dtype == ct.uint8:
+def _kv_rows(Cache, blk, kvh, off, D: ct.Constant[int], mask, MASKED: ct.Constant[bool]):
+    """Rows (blk, off) [R, 1] of a KV head as [R, D] bf16."""
+    if Cache.dtype == ct.int8:
+        c = ct.arange(D // 2, dtype=ct.int32).reshape((1, D // 2))
+        s = (D // 2 + ct.arange(D // 16, dtype=ct.int32)).reshape((1, D // 16))
+        if MASKED:
+            return _nvfp4_unpack(ct.gather(Cache, (blk, kvh, off, c), mask=mask), ct.gather(Cache, (blk, kvh, off, s), mask=mask))
+        return _nvfp4_unpack(ct.gather(Cache, (blk, kvh, off, c)), ct.gather(Cache, (blk, kvh, off, s)))
+    d = ct.arange(D, dtype=ct.int32).reshape((1, D))
+    if MASKED:
+        x = ct.gather(Cache, (blk, kvh, off, d), mask=mask)
+    else:
+        x = ct.gather(Cache, (blk, kvh, off, d))
+    if Cache.dtype == ct.uint8:
         return ct.bitcast(x, ct.float8_e4m3fn).astype(ct.bfloat16)
     return x
 
@@ -118,11 +174,11 @@ def _qk_norm_rope_store(QKV, pos, slots, QW, KW, invf, Qout, Kc, Vc, KH, VH, NG:
         if HOSTED:
             near = blk < NG
             if blk >= NG:
-                _kv_store(KH, (blk - NG, 0, off, 0), k.reshape((1, Hkv, 1, D)))
-                _kv_store(VH, (blk - NG, 0, off, 0), v.reshape((1, Hkv, 1, D)))
+                _kv_store(KH, blk - NG, off, k.reshape((1, Hkv, 1, D)))
+                _kv_store(VH, blk - NG, off, v.reshape((1, Hkv, 1, D)))
         if near:
-            _kv_store(Kc, (blk, 0, off, 0), k.reshape((1, Hkv, 1, D)))
-            _kv_store(Vc, (blk, 0, off, 0), v.reshape((1, Hkv, 1, D)))
+            _kv_store(Kc, blk, off, k.reshape((1, Hkv, 1, D)))
+            _kv_store(Vc, blk, off, v.reshape((1, Hkv, 1, D)))
 
 
 def _host(host, k_cache, v_cache):
@@ -326,9 +382,8 @@ def _sparse_keys(q, Kc, Vc, KH, VH, NG, BT, seq, kvh, kp, ok, m, l, acc, scale, 
     kpc = ct.where(ok, kp, 0).reshape((CK, 1))
     blk = ct.gather(BT, (seq, kpc // BS))
     off = kpc % BS
-    d = ct.arange(D, dtype=ct.int32).reshape((1, D))
-    k = _kv_gather(Kc, KH, NG, blk, kvh, off, d, HOSTED)
-    v = _kv_gather(Vc, VH, NG, blk, kvh, off, d, HOSTED)
+    k = _kv_gather(Kc, KH, NG, blk, kvh, off, D, HOSTED)
+    v = _kv_gather(Vc, VH, NG, blk, kvh, off, D, HOSTED)
     s = ct.mma(q, ct.transpose(k), ct.zeros((MQ, CK), ct.float32)) * scale
     s = ct.where(ok.reshape((1, CK)), s, NEG)
     m_new = ct.maximum(m, ct.max(s, axis=1, keepdims=True))

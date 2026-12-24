@@ -11,9 +11,11 @@ Layouts (per GDN layer)
 
 Speculative decoding verifies n = 1 + drafts tokens per sequence and may reject any suffix. The
 decode kernels then take a 4th seq_info column, the first of n - 1 backup rows (-1 for none). With
-BAK=True they also write the state after token j + 1 to backup row (first + j), j = 0 .. n - 2, so
-a sequence that keeps only its first m < n tokens is rolled back by copying row (first + m - 1)
-into the slot.
+BAK=True the conv kernel also writes the state after token j + 1 to backup row (first + j), j = 0 .. n - 2,
+so a sequence that keeps only its first m < n tokens is rolled back by copying row (first + m - 1)
+into the slot. The recurrent state is 1 MB per layer, too much to store after every token: its kernel saves
+the state before the first token (row: the 5th column) and tokens' inputs (rows first + j), and
+delta_rule_replay runs the same arithmetic again over the tokens that stay.
 
 Prefix caching snapshots a prefill sequence's state at a block boundary inside its chunk, so the
 prefill need not stop there. seq_info then has two more columns, (snapshot row, token offset), and
@@ -29,6 +31,7 @@ from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.tensor import DeviceTensor
 
 ZERO = ct.PaddingMode.ZERO
+NO_BACKUP, SAVE, REPLAY = 0, 1, 2     # _delta_rule_recurrent's BAK
 CHUNK = 64   # chunked delta rule: tokens per chunk
 CHUNK_OUT_BF16 = True    # chunked output pass in bf16 (the state chain stays tf32)
 
@@ -110,9 +113,12 @@ def causal_conv1d(x, conv_state, weight_t, tok_info, seq_info, out, n_tokens=Non
 
 
 @ct.kernel
-def _delta_rule_recurrent(QKV, BA, A_log, dt_bias, State, SI, O, Bak, scale: float,
+def _delta_rule_recurrent(QKV, BA, A_log, dt_bias, State, SI, O, Bak, BakQKV, BakBA, Z, NW, eps: float, scale: float,
                           Hk: ct.Constant[int], Hv: ct.Constant[int],
-                          Dk: ct.Constant[int], BV: ct.Constant[int], BAK: ct.Constant[bool]):
+                          Dk: ct.Constant[int], BV: ct.Constant[int], BAK: ct.Constant[int],
+                          NORM: ct.Constant[bool]):
+    """BAK: SAVE the state and the inputs, or REPLAY them (no output). NORM: the output goes through
+    norm._rmsnorm_gated (sigmoid gate Z, weight NW)."""
     i = ct.bid(0)
     h = ct.bid(1)
     vc = ct.bid(2)
@@ -121,33 +127,56 @@ def _delta_rule_recurrent(QKV, BA, A_log, dt_bias, State, SI, O, Bak, scale: flo
     n = ct.load(SI, (i, 2), shape=())
     kh = h // (Hv // Hk)
     bk = -1
-    if BAK:
+    if BAK == SAVE:
         bk = ct.load(SI, (i, 3), shape=())
-
-    S = ct.load(State, (slot, h, 0, vc), shape=(1, 1, Dk, BV)).reshape((Dk, BV)).astype(ct.float32)
+    if BAK == REPLAY:
+        S0 = ct.load(Bak, (ct.load(SI, (i, 4), shape=()), h, 0, vc), shape=(1, 1, Dk, BV))
+    else:
+        S0 = ct.load(State, (slot, h, 0, vc), shape=(1, 1, Dk, BV))
+    if BAK == SAVE:
+        if bk >= 0:
+            ct.store(Bak, (ct.load(SI, (i, 4), shape=()), h, 0, vc), tile=S0)
+    S = S0.reshape((Dk, BV)).astype(ct.float32)
     neg_a = -ct.exp(ct.load(A_log, (h,), shape=()).astype(ct.float32))
     dtb = ct.load(dt_bias, (h,), shape=()).astype(ct.float32)
     for s in range(n):
         t = start + s
-        q = ct.load(QKV, (t, kh, 0), shape=(1, 1, Dk)).reshape((Dk, 1)).astype(ct.float32)
-        k = ct.load(QKV, (t, Hk + kh, 0), shape=(1, 1, Dk)).reshape((Dk, 1)).astype(ct.float32)
-        v = ct.load(QKV, (t, 2 * Hk + h, vc), shape=(1, 1, BV)).reshape((1, BV)).astype(ct.float32)
+        q0 = ct.load(QKV, (t, kh, 0), shape=(1, 1, Dk))
+        k0 = ct.load(QKV, (t, Hk + kh, 0), shape=(1, 1, Dk))
+        v0 = ct.load(QKV, (t, 2 * Hk + h, vc), shape=(1, 1, BV))
+        b0 = ct.load(BA, (t, h), shape=())
+        a0 = ct.load(BA, (t, Hv + h), shape=())
+        if BAK == SAVE:
+            if bk >= 0:
+                if s < n - 1:      # (heads that share q and k store the same values)
+                    ct.store(BakQKV, (bk + s, kh, 0), tile=q0)
+                    ct.store(BakQKV, (bk + s, Hk + kh, 0), tile=k0)
+                    ct.store(BakQKV, (bk + s, 2 * Hk + h, vc), tile=v0)
+                    ct.store(BakBA, (bk + s, h), tile=b0)
+                    ct.store(BakBA, (bk + s, Hv + h), tile=a0)
+        q = q0.reshape((Dk, 1)).astype(ct.float32)
+        k = k0.reshape((Dk, 1)).astype(ct.float32)
+        v = v0.reshape((1, BV)).astype(ct.float32)
         q = q * ct.rsqrt(ct.sum(q * q) + 1e-6) * scale
         k = k * ct.rsqrt(ct.sum(k * k) + 1e-6)
-        b = ct.load(BA, (t, h), shape=()).astype(ct.float32)
-        a = ct.load(BA, (t, Hv + h), shape=()).astype(ct.float32)
+        b = b0.astype(ct.float32)
+        a = a0.astype(ct.float32)
         beta = 1.0 / (1.0 + ct.exp(-b))
         x = a + dtb
         sp = ct.where(x > 20.0, x, ct.log(1.0 + ct.exp(ct.minimum(x, 20.0))))
         S = S * ct.exp(neg_a * sp)
         kv = ct.sum(S * k, axis=0, keepdims=True)
         S = S + k * ((v - kv) * beta)
-        o = ct.sum(S * q, axis=0, keepdims=True)
-        ct.store(O, (t, h, vc), tile=o.reshape((1, 1, BV)).astype(O.dtype))
-        if BAK:
-            if bk >= 0:
-                if s < n - 1:
-                    ct.store(Bak, (bk + s, h, 0, vc), tile=S.reshape((1, 1, Dk, BV)).astype(Bak.dtype))
+        if BAK != REPLAY:
+            o = ct.sum(S * q, axis=0, keepdims=True)
+            if NORM:
+                o = o.astype(ct.bfloat16).astype(ct.float32)
+                inv = ct.rsqrt(ct.sum(o * o, axis=1, keepdims=True) / BV + eps)
+                o = ct.load(NW, (0,), shape=(BV,)).astype(ct.float32).reshape((1, BV)) \
+                    * (o * inv).astype(ct.bfloat16).astype(ct.float32)
+                z = ct.load(Z, (t, h, 0), shape=(1, 1, BV)).reshape((1, BV)).astype(ct.float32)
+                o = o / (1.0 + ct.exp(-z))
+            ct.store(O, (t, h, vc), tile=o.reshape((1, 1, BV)).astype(O.dtype))
         if State.dtype != ct.float32:
             # round between tokens as if each were its own step (state stored, then reloaded), so a
             # speculative verify gives exactly the logits of plain one-token decode steps
@@ -156,18 +185,30 @@ def _delta_rule_recurrent(QKV, BA, A_log, dt_bias, State, SI, O, Bak, scale: flo
 
 
 def delta_rule_recurrent(qkv3, ba, A_log, dt_bias, ssm_state, seq_info, out, Hk, Hv, Dk, BV=128, n_seqs=None,
-                         backup=None):
+                         backup=None, norm=None):
     """qkv3: conv output [T, 2Hk+Hv, Dk]; ba: [T, 2Hv] (b | a); out: [T, Hv, Dv].
 
-    backup: [rows, Hv, Dk, Dv] (state dtype); requires a 4-column seq_info (see module docstring).
+    backup: (states [sequences, Hv, Dk, Dv] of the state dtype, qkv3 rows [rows, 2Hk+Hv, Dk], ba rows
+    [rows, 2Hv]); requires a 5-column seq_info (see module docstring).
+
+    norm: (z, w, eps) to apply norm.rmsnorm_gated to the output (BV = Dv).
 
     BV = 128 (one block per sequence and head) was fastest at every batch size from 1 to 32: with a
     bf16 state, batch 16 takes 1.8 ms over 24 layers against 3.5 ms with BV = 32."""
     B = n_seqs or seq_info.shape[0]
     Dv = out.shape[2]
+    assert norm is None or BV == Dv
     launch(_delta_rule_recurrent, (B, Hv, Dv // BV), qkv3, ba, A_log, dt_bias, ssm_state,
-           seq_info, out, ssm_state if backup is None else backup, Dk ** -0.5, Hk, Hv, Dk, BV, backup is not None)
+           seq_info, out, *((ssm_state, qkv3, ba) if backup is None else backup), *(norm or (out, A_log, 0.0)),
+           Dk ** -0.5, Hk, Hv, Dk, BV, NO_BACKUP if backup is None else SAVE, norm is not None)
     return out
+
+
+def delta_rule_replay(A_log, dt_bias, ssm_state, seq_info, backup, Hk, Hv, Dk, n_seqs, BV=128):
+    """Roll sequences back after a step with this backup: the slot's state becomes what it was after the step's first
+    m tokens, bit for bit. seq_info rows: (slot, first backup row, m, -1, backup state row)."""
+    launch(_delta_rule_recurrent, (n_seqs, Hv, Dk // BV), backup[1], backup[2], A_log, dt_bias, ssm_state, seq_info,
+           backup[1], *backup, backup[1], A_log, 0.0, Dk ** -0.5, Hk, Hv, Dk, BV, REPLAY, False)
 
 
 @ct.function

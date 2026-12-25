@@ -20,7 +20,7 @@ class LongPromptTest(unittest.TestCase):
                                   num_kv_blocks=blocks, eos_token_ids=(), long_prompt_share=share)
         e.stats = dict.fromkeys(("steps", "prompt_tokens", "generated_tokens"), 0)
         e.cache, e.pool, e.prefix = SimpleNamespace(reset_slot=lambda s: None), BlockPool(blocks), None
-        e.free_slots, e.waiting, e.running = deque(range(slots)), deque(), []
+        e.free_slots, e.spare_slots, e.copies, e.waiting, e.running = deque(range(slots)), (), {}, deque(), []
         self.now, self.steps, self.ends, self.preempted = 0.0, [], {}, 0
 
         def step(seqs, *a, **k):        # 1 ms per token, and 5 ms

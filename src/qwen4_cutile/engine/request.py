@@ -62,12 +62,20 @@ class Request:
     shared_pos: int = 0             # prefix cache: end of the system prompt, in whole blocks (0: none worth caching)
     shared_key: int | None = None   # ... and the cache key of the tokens before it
     cached_tokens: int = 0          # prompt tokens served from the prefix cache
-    drafts: list = field(default_factory=list)   # MTP drafts for the tokens after the last one
+    drafts: list = field(default_factory=list)   # guesses at the tokens after the last one (Engine._draft)
     verify: int = 0                 # drafts verified this step: tokens [last, *drafts[:verify]]
+    lookup: object = None           # PromptLookup over the tokens
+    copy_slot: int = -1             # state slot with a copy of the state at copy_pos, if Engine.copies says so
+    copy_pos: int = 0
 
     @property
     def all_ids(self) -> list[int]:
         return self.prompt_ids + self.output_ids
+
+    def ids(self, start: int, end: int) -> list[int]:
+        """all_ids[start:end], without a copy of all the others."""
+        p = len(self.prompt_ids)
+        return self.prompt_ids[start:end] + self.output_ids[max(0, start - p) : max(0, end - p)]
 
     @property
     def key_ids(self) -> list[int]:

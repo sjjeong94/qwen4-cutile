@@ -26,16 +26,17 @@ uv run python scripts/chat_cli.py                # interactive terminal client
 Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`. Run
 `uv run qwen4-cutile --help` for the server options.
 
-Supported: text input, streaming, tool calls, reasoning, logprobs, MTP speculative decoding,
-prefix caching, 32K context by default (tested up to 128K with
+Supported: text input, streaming, tool calls, reasoning, logprobs, speculative decoding (MTP and copies from
+the prompt), prefix caching, 32K context by default (tested up to 128K with
 `--max-model-len 131072`, and up to 512K with `--kv-offload` as well, see
 [Contexts beyond the GPU](docs/optimizations.md#contexts-beyond-the-gpu)). Not supported: images.
 
 ## Performance (RTX 5060 Ti 16 GB)
 
-- Single-stream decode: ~120 tok/s with MTP, ~73 without
+- Decode, one request: ~130 tok/s, and 250 to 430 when it edits or corrects a text from the prompt
+- Decode, several requests: ~190 tok/s with 2, ~300 with 8
 - Time to first token: 0.3 s for 1,000 tokens, 1.8 s for 8,000
-- Second turn over a 30K-token document: 0.22 s to first token, because of prefix caching
+- Next turn of a chat: 0.06 to 0.1 s to first token, 0.22 s over a 30K-token document, because of prefix caching
 
 How it gets there, the settings that trade quality or latency for speed, and what did not work:
 [docs/optimizations.md](docs/optimizations.md). The GPU runtime APIs in use:
@@ -44,9 +45,11 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier
+uv run python -m unittest tests.test_parsing tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
-uv run python -m unittest tests.test_kv_offload      # same output wherever the KV blocks are (~2 min)
+# same output wherever the KV blocks are (~40 s each; one after the other, as an engine takes the whole GPU)
+uv run python -m unittest tests.test_kv_offload.KvOffloadTest
+uv run python -m unittest tests.test_kv_offload.KvOffloadNvfp4Test
 ```
 
 ## Benchmarks

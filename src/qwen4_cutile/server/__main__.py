@@ -36,15 +36,21 @@ def main(argv=None):
                         "on the GPU: 0.9 GB of RAM per 64K tokens")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--prefix-cache-slots", type=int, default=8,
-                   help="DeltaNet state snapshots kept for prefix caching, ~26 MB each with a bf16 state (0 disables)")
-    p.add_argument("--no-speculative", action="store_true", help="disable MTP speculative decoding")
+                   help="DeltaNet state snapshots kept for prefix caching, ~33 MB of RAM each with a bf16 state (0 disables)")
+    p.add_argument("--no-answer-cache", action="store_true",
+                   help="compute an answer again as part of the next turn's prompt, instead of going on from the state after it: "
+                        "slower, but the next answer does not depend on what is in the cache")
+    p.add_argument("--no-speculative", action="store_true", help="disable speculative decoding")
     p.add_argument("--spec-max-batch", type=int, default=16,
                    help="speculate only while at most this many requests are running (the model may set a lower limit: "
-                        "2 for Qwen4)")
+                        "8 for Qwen4)")
     p.add_argument("--num-spec-tokens", type=int, choices=(1, 2, 3), default=3,
-                   help="MTP drafts per step at most; fewer are verified when the MTP is unsure of them")
+                   help="MTP drafts per request and step at most; fewer when the MTP is unsure of them, or with more than 2 "
+                        "requests")
     p.add_argument("--spec2-max-batch", type=int, default=8,
                    help="use more than 1 draft only while at most this many requests are running")
+    p.add_argument("--no-prompt-lookup", action="store_true",
+                   help="do not draft tokens by copying from the request's own text")
     p.add_argument("--weight-dtype", choices=["w8a8", "int8", "bf16"], default="w8a8",
                    help="linear layers (int8: weights with a scale per output row and 128 inputs, half the memory; "
                         "w8a8: also int8 activations in prefill, which makes it faster)")
@@ -70,7 +76,8 @@ def main(argv=None):
         max_num_batched_tokens=args.max_num_batched_tokens, max_model_len=args.max_model_len,
         decode_prefill_tokens=args.decode_prefill_tokens, long_prompt_share=args.long_prompt_share,
         num_kv_blocks=args.num_kv_blocks, kv_offload=args.kv_offload, gpu_memory_utilization=args.gpu_memory_utilization,
-        prefix_cache_slots=args.prefix_cache_slots, speculative=not args.no_speculative,
+        prefix_cache_slots=args.prefix_cache_slots, cache_answers=not args.no_answer_cache,
+        speculative=not args.no_speculative, prompt_lookup=not args.no_prompt_lookup,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
         spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head,
         gdn_state_dtype=args.gdn_state_dtype, kv_cache_dtype=args.kv_cache_dtype,

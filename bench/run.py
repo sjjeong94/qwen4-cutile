@@ -147,7 +147,7 @@ class Bench:
         return float(np.median(speeds[1:])), tokens
 
     def requests_2(self):
-        for _ in range(2):                       # captures most graphs: one per pair of draft counts
+        for _ in range(2):                       # captures the graphs: one per number of tokens in a step
             self.run([self.chat(q) for q in ("Count from 1 to 50.", "Tell me a joke.")], 60)
         n = seconds = 0
         tokens = []

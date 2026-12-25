@@ -1006,6 +1006,12 @@ class Qwen4Cache:
         for i in self.ple_conv:
             self.ple_ids[(i, slot)] = hist.copy()
 
+    def copy_slot(self, src: int, dst: int):
+        """Copy a slot's state on the GPU to another slot (0.1 ms)."""
+        for d in (self.conv, self.ssm, self.ple_conv):
+            for t in d.values():
+                t[dst].copy_(t[src])
+
     def reset_slot(self, slot: int):
         for d in (self.conv, self.ssm, self.ple_conv):
             for i in d:
@@ -1022,12 +1028,12 @@ class Qwen4Cache:
         return len(cfg.linear_layers) * (conv + ssm) + len(cfg.ple_layers) * ple
 
     @staticmethod
-    def bytes_per_backup(cfg: Qwen4Config, ssm_dtype: str = "bf16") -> tuple[int, int]:
-        """What a verify step saves (Qwen4Model._backups) per draft, and per sequence."""
-        ssm = len(cfg.linear_layers) * cfg.linear_num_value_heads * cfg.linear_key_head_dim * \
-            cfg.linear_value_head_dim * (4 if ssm_dtype == "f32" else 2)
+    def bytes_per_backup(cfg: Qwen4Config) -> int:
+        """What a verify step saves per draft (Qwen4Model._backups)."""
+        conv = (cfg.linear_conv_kernel_dim - 1) * cfg.linear_conv_dim
         inputs = cfg.linear_conv_dim + 2 * cfg.linear_num_value_heads
-        return Qwen4Cache.bytes_per_slot(cfg, ssm_dtype) - ssm + len(cfg.linear_layers) * inputs * 2, ssm
+        ple = Qwen4Cache._ple_state_rows(cfg) * cfg.hc_count * cfg.hidden_size
+        return 2 * (len(cfg.linear_layers) * (conv + inputs) + len(cfg.ple_layers) * ple)
 
     @staticmethod
     def bytes_per_block(cfg: Qwen4Config, block_size: int, mtp: bool = False, kv_dtype: str = "bf16") -> int:
@@ -1078,13 +1084,11 @@ class _DecodeGraph:
 
 
 class Qwen4Model:
-    # MTP only while at most this many requests run: verifying k tokens per request makes the step's
-    # distinct experts grow with requests x tokens (cache misses, expert reads). 2 requests: 114 -> 147
-    # tok/s with it, 3: 156 -> 160, 4: 176 -> 168. Each one more takes 61 expert slots for the backups of
-    # the recurrent states, which cost 8 requests 2-3%.
-    spec_max_batch = 2
+    # Steps of at most this many tokens take the decode path: no wait for the routing (_moe), and a captured graph.
+    decode_tokens = 16
+    spec_max_batch = 8       # MTP while at most this many requests run: then a draft for each fits into such a step
     # Captured decode graphs kept, by last use. Each takes 2.5 MB of GPU memory, which the driver keeps for
-    # later graphs when one is closed. 16 requests that finish one by one need 16; a new capture costs 35 ms.
+    # later graphs when one is closed. n requests need up to 17 - n of them; a new capture costs 35 ms.
     MAX_GRAPHS = 32
     takes_reserve = True     # the engine passes the GPU memory to leave free (see __init__)
 
@@ -1108,12 +1112,13 @@ class Qwen4Model:
         from cuda.bindings import driver
         _, free, _ = driver.cuMemGetInfo()
         slots = int((free - reserve_bytes) // self.experts.bytes_per_expert)
-        self.experts.allocate(slots, shared=shared_slots, work=-(-work_bytes // self.experts.bytes_per_expert))
+        self.experts.allocate(slots, self.decode_tokens, shared=shared_slots,
+                              work=-(-work_bytes // self.experts.bytes_per_expert))
         self._pairs = {}
         self.use_graphs = os.environ.get("SERVE_QWEN4_GRAPHS", "1") != "0"
         self._graphs, self._arena, self._graph_cache = {}, None, None
         self._readback = Readback()
-        self._bak, self._bak_rows, self._bak_seqs = None, 0, 0      # verify backups, shared by every step (see _backups)
+        self._bak = None      # verify backups, shared by every step (see _backups)
         self._ple_hist, self._step_backups = {}, {}
         self._ahead = {}      # (layer, slot) -> (context + tokens, [(rows getter, first row, rows)]): see read_ahead
         self._ahead_pool = ThreadPoolExecutor(1, thread_name_prefix="ngram-ahead")
@@ -1297,7 +1302,7 @@ class Qwen4Model:
         H, Hkv, D = c.num_attention_heads, c.num_key_value_heads, c.head_dim
         splits, ws = (1, 0), None
         if batch.decode_info is not None:
-            splits = attention.decode_splits(batch.num_decode, max_blocks or batch.max_decode_blocks, Hkv)
+            splits = attention.decode_splits(max_blocks or batch.max_decode_blocks)
             if splits[0] > 1:
                 G, Bp, Sp = H // Hkv, pad16(batch.num_decode), pad16(splits[0])
                 ws = (DT.empty((Bp, Hkv, Sp, G), "f32"), DT.empty((Bp, Hkv, Sp, G), "f32"),
@@ -1377,7 +1382,7 @@ class Qwen4Model:
                                    snapshot=snap[1].get(i), snap_round=batch.snap_round)
         if batch.gdn_decode is not None:
             gdn.delta_rule_recurrent(*args, batch.gdn_decode, core, Hk, Hv, Dk, n_seqs=batch.num_gdn_decode,
-                                     backup=bak["ssm"][i] if bak else None,
+                                     backup=(cache.ssm[i], *bak["inputs"][i]) if bak else None,
                                      norm=(z, L["norm"], c.rms_norm_eps) if fused else None)
         normed = core if fused else DT.empty((T, Hv, Dv), "bf16")
         if not fused:
@@ -1556,7 +1561,7 @@ class Qwen4Model:
         snap = snapshots if batch.has_snapshot else ({}, {}, {})
         logits, h = self._body(batch, cache, self._host_rows(emb, T),
                                {i: self._host_rows(a, T) for i, a in ngram.items()}, self._decode_plan(batch),
-                               self._backups(cache, batch.num_backups, len(batch.host_backups)), collect, snap)
+                               self._backups(cache, batch), collect, snap)
         if self._decode_moe(batch):
             self.experts.finish_step(nT, batch.num_seqs)
             if collect:
@@ -1566,49 +1571,44 @@ class Qwen4Model:
                                 for i in range(c.num_hidden_layers)}
         return StepResult(logits, h, None, None)
 
-    def _backups(self, cache: Qwen4Cache, rows: int, seqs: int = 0):
-        """What a verify step saves to be rolled back (kernels/gdn.py): GDN conv and PLE conv states (row j: a
-        sequence's state after its first j + 1 tokens), and for the GDN's recurrent states the one before the step
-        (a row per verifying sequence) and the tokens' inputs. The same buffers serve every step (the
-        engine rolls back before the next one); they grow when a step needs more rows, which drops the
-        captured graphs (they hold their addresses)."""
-        if rows == 0:
+    def _backups(self, cache: Qwen4Cache, batch: ForwardBatch):
+        """What a verify step saves to be rolled back (kernels/gdn.py), a row per draft: GDN conv and PLE conv states
+        (row j: a sequence's state after its first j + 1 tokens) and the tokens' inputs to the GDN's recurrence. The
+        recurrent state before the step goes to a free slot of the cache (SeqInput.spare). The same buffers serve
+        every step: the engine rolls back before the next one."""
+        if batch.num_backups == 0:
             return None
-        if rows > self._bak_rows or seqs > self._bak_seqs:
-            c = self.cfg
-            n, m = max(rows, self._bak_rows, 3), max(seqs, self._bak_seqs, 1)
-            new = lambda d, n: {i: DT.empty((n,) + t.shape[1:], t.dtype) for i, t in d.items()}
+        assert all(0 <= spare != slot for slot, (_, spare) in batch.host_backups.items())
+        if self._bak is None:
+            c, n = self.cfg, self.decode_tokens - 1
+            new = lambda *shape: DT.empty((n,) + shape, "bf16")
             heads = 2 * c.linear_num_key_heads + c.linear_num_value_heads
-            self._bak = None
             with Workspace.paused():
-                self._bak = {"conv": new(cache.conv, n), "ple": new(cache.ple_conv, n),
-                             "ssm": {i: (t, DT.empty((n, heads, c.linear_key_head_dim), "bf16"),
-                                         DT.empty((n, 2 * c.linear_num_value_heads), "bf16"))
-                                     for i, t in new(cache.ssm, m).items()}}
-            self._bak_rows, self._bak_seqs = n, m
-            self._graphs.clear()
+                self._bak = {"conv": {i: new(*t.shape[1:]) for i, t in cache.conv.items()},
+                             "ple": {i: new(*t.shape[1:]) for i, t in cache.ple_conv.items()},
+                             "inputs": {i: (new(heads, c.linear_key_head_dim), new(2 * c.linear_num_value_heads))
+                                        for i in cache.ssm}}
+        assert batch.num_backups < self.decode_tokens
         return self._bak
 
-    def rollback(self, cache: Qwen4Cache, res: StepResult, rows: list[tuple[int, int]]):
-        """After the last step (a verify): keep only the first tokens of these slots, (slot, backup row of the last
-        token that stays), and take the slots' n-gram contexts back as well."""
+    def rollback(self, cache: Qwen4Cache, res: StepResult, kept: list[tuple[int, int, int]]):
+        """After the last step (a verify): (slot, k, dst) writes the state of `slot` after the first k of its n tokens,
+        0 < k < n, to the slot dst. dst = slot takes the others back, from the n-gram context as well."""
         c, ctx = self.cfg, self.cfg.ngram_size - 1
-        seq_of = {slot: j for j, slot in enumerate(self._step_backups)}
-        info = np.zeros((pad16(len(rows)), 5), np.int32)
-        for j, (slot, bk) in enumerate(rows):
-            first = self._step_backups[slot]
-            kept = bk - first + 1
-            info[j] = slot, first, kept, -1, seq_of[slot]
+        info = np.zeros((pad16(len(kept)), 5), np.int32)
+        for j, (slot, k, dst) in enumerate(kept):
+            first, spare = self._step_backups[slot]
+            info[j] = dst, first, k, -1, spare
             for d, src in ((cache.conv, "conv"), (cache.ple_conv, "ple")):
                 for i in d:
-                    d[i][slot].copy_(self._bak[src][i][bk])
-            for i in c.ple_layers:
-                cache.ple_ids[(i, slot)] = self._ple_hist[(i, slot)][: ctx + kept][-ctx:].copy()
+                    d[i][dst].copy_(self._bak[src][i][first + k - 1])
+            for i in c.ple_layers if dst == slot else ():
+                cache.ple_ids[(i, slot)] = self._ple_hist[(i, slot)][: ctx + k][-ctx:].copy()
         info = DT.from_numpy(info, sync=False)
-        for i, backup in self._bak["ssm"].items():
+        for i, ssm in cache.ssm.items():
             L = self.w.layers[i]
-            gdn.delta_rule_replay(L["A_log"], L["dt_bias"], cache.ssm[i], info, backup, c.linear_num_key_heads,
-                                  c.linear_num_value_heads, c.linear_key_head_dim, len(rows))
+            gdn.delta_rule_replay(L["A_log"], L["dt_bias"], ssm, info, (ssm, *self._bak["inputs"][i]),
+                                  c.linear_num_key_heads, c.linear_num_value_heads, c.linear_key_head_dim, len(kept))
 
     # ---- multi-token prediction
     def mtp_step(self, batch: ForwardBatch, cache: Qwen4Cache, hidden: DT, hidden_rows: DT, head=None) -> StepResult:
@@ -1747,7 +1747,8 @@ class Qwen4Model:
     def _graph_step(self, batch: ForwardBatch, cache: Qwen4Cache, emb: np.ndarray, ngram: dict) -> StepResult:
         """A decode step as one CUDA graph launch (instead of ~950 kernel launches from Python).
 
-        One graph per (tokens, block table width); every graph records the addresses of the same
+        One graph per (tokens, sequences, block table width, sparse attention): which tokens belong to which
+        sequence is in the arrays. Every graph records the addresses of the same
         cache and weights and of its own input buffers, and they share one arena for temporaries
         (graphs never run at the same time). The batch's arrays and the host lookups are copied into
         the input buffers before the launch. A new key runs eagerly once (compiling any new kernel
@@ -1755,8 +1756,8 @@ class Qwen4Model:
         if self._graph_cache is not cache:   # graphs hold the cache's addresses: new cache, new graphs
             self._graphs.clear()
             self._graph_cache = cache
-        key = (tuple(n for _, n in batch.host_seqs), batch.block_tables.shape, self._sparse(batch))
-        bak = self._backups(cache, batch.num_backups, len(batch.host_backups))   # before the lookup: growing it drops the graphs
+        key = batch.num_tokens, batch.num_seqs, batch.block_tables.shape, self._sparse(batch)
+        bak = self._backups(cache, batch)
         g = self._graphs.get(key)
         if g is None:
             self._graphs[key] = "seen"
@@ -1793,7 +1794,7 @@ class Qwen4Model:
             g.logits, g.hidden = self._body(g.batch, cache, g.emb, dict(g.ngram), plan, bak)
         gb.end_building()
         g.graph = gb.complete()
-        log.info("captured a decode graph for tokens per sequence %s, block table %s (arena %.0f MB used)",
-                 [n for _, n in batch.host_seqs], batch.block_tables.shape, self._arena.peak / 2**20)
+        log.info("captured a decode graph for %d tokens of %d sequences, block table %s (arena %.0f MB used)",
+                 batch.num_tokens, batch.num_seqs, batch.block_tables.shape, self._arena.peak / 2**20)
         return g
 

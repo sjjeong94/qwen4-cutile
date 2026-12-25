@@ -1,6 +1,7 @@
-"""--kv-offload with the real model: a request's output does not depend on where its KV blocks are (GPU, host memory,
-or some in each). The same format (fp8 or NVFP4) in both places, so
-that the values are the same. Skipped without the checkpoint."""
+"""--kv-offload with the real model: the output of a request, and of the next turn, which goes on from its last state,
+does not depend on where the KV blocks are (GPU, host memory, or some in each). The same format (fp8 or NVFP4) in both
+places, so that the values are the same. Skipped without the checkpoint. An engine takes the whole GPU: run each class
+in a process of its own."""
 import os
 import threading
 import unittest
@@ -19,7 +20,7 @@ class KvOffloadTest(unittest.TestCase):
 
     def test_same_tokens_wherever_the_blocks_are(self):
         engine = Engine(EngineConfig(MODEL, max_model_len=16384, num_kv_blocks=128, kv_cache_dtype=self.KV,
-                                     kv_offload=True, prefix_cache_slots=0))
+                                     kv_offload=True, prefix_cache_slots=2))
         engine.start()
         pool, first = engine.pool, engine.config.num_kv_blocks
         with open(SOURCE) as f:
@@ -27,8 +28,10 @@ class KvOffloadTest(unittest.TestCase):
         alloc, used = pool.alloc, set()
 
         def run(n, place):
-            """place: blocks of the request that go to the GPU (the rest: host memory)."""
+            """place: blocks of the two requests that go to the GPU (the rest: host memory)."""
             used.clear()
+            while engine.prefix.evict_one():
+                pass
 
             def put(k, long=False):
                 near = min(k, max(0, place - len(used)))
@@ -36,27 +39,35 @@ class KvOffloadTest(unittest.TestCase):
                 used.update(got)
                 return got
             pool.alloc = put
-            out, done, errors = [], threading.Event(), []
+            a = turn(ids[:n])
+            b = turn(ids[:n] + a.output_ids + ids[n : n + 30])
+            self.assertGreater(b.cached_tokens, n)       # the state after a part of the answer
+            return a.output_ids + b.output_ids, sum(b < first for b in used), sum(b >= first for b in used)
+
+        def turn(prompt):
+            done, errors = threading.Event(), []
 
             def cb(o):
-                out.extend(o.token_ids)
                 if o.error:
                     errors.append(o.error)
                 if o.finished:
                     done.set()
-            engine.add_request(Request(ids[:n], SamplingParams(temperature=0.0, max_tokens=40, ignore_eos=True), cb))
+            r = Request(prompt, SamplingParams(temperature=0.0, max_tokens=80, ignore_eos=True), cb)
+            engine.add_request(r)
             self.assertTrue(done.wait(120))
             self.assertEqual(errors, [])
-            return out, sum(b < first for b in used), sum(b >= first for b in used)
+            return r
 
         for n in (500, 6000):          # without and with the indexer's selection; the latter in two prefill chunks
             gpu, host, both = run(n, 10**6), run(n, 0), run(n, n // 128)
             self.assertEqual((gpu[2], host[1]), (0, 0))
             self.assertTrue(both[1] and both[2])
-            self.assertEqual(len(gpu[0]), 40)
+            self.assertEqual(len(gpu[0]), 160)
             self.assertEqual(gpu[0], host[0])
             self.assertEqual(gpu[0], both[0])
         pool.alloc = alloc
+        while engine.prefix.evict_one():
+            pass
         self.assertEqual(len(pool), first + engine.config.num_host_kv_blocks)     # all given back
         dev.sync()
 

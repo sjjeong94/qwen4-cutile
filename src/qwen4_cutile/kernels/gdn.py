@@ -14,8 +14,8 @@ decode kernels then take a 4th seq_info column, the first of n - 1 backup rows (
 BAK=True the conv kernel also writes the state after token j + 1 to backup row (first + j), j = 0 .. n - 2,
 so a sequence that keeps only its first m < n tokens is rolled back by copying row (first + m - 1)
 into the slot. The recurrent state is 1 MB per layer, too much to store after every token: its kernel saves
-the state before the first token (row: the 5th column) and tokens' inputs (rows first + j), and
-delta_rule_replay runs the same arithmetic again over the tokens that stay.
+the state before the first token (row: the 5th column; the engine passes a free slot of the states themselves)
+and tokens' inputs (rows first + j), and delta_rule_replay runs the same arithmetic again over the tokens that stay.
 
 Prefix caching snapshots a prefill sequence's state at a block boundary inside its chunk, so the
 prefill need not stop there. seq_info then has two more columns, (snapshot row, token offset), and
@@ -205,8 +205,8 @@ def delta_rule_recurrent(qkv3, ba, A_log, dt_bias, ssm_state, seq_info, out, Hk,
 
 
 def delta_rule_replay(A_log, dt_bias, ssm_state, seq_info, backup, Hk, Hv, Dk, n_seqs, BV=128):
-    """Roll sequences back after a step with this backup: the slot's state becomes what it was after the step's first
-    m tokens, bit for bit. seq_info rows: (slot, first backup row, m, -1, backup state row)."""
+    """Roll sequences back after a step with this backup: the slot's state (or that of any other slot) becomes what it was
+    after the step's first m tokens, bit for bit. seq_info rows: (slot, first backup row, m, -1, backup state row)."""
     launch(_delta_rule_recurrent, (n_seqs, Hv, Dk // BV), backup[1], backup[2], A_log, dt_bias, ssm_state, seq_info,
            backup[1], *backup, backup[1], A_log, 0.0, Dk ** -0.5, Hk, Hv, Dk, BV, REPLAY, False)
 
@@ -350,7 +350,7 @@ def _delta_rule_chunk_prep(QKV, BA, A_log, dt_bias, CT, Wk, U0, Am, Gs, scale: f
     ct.store(Gs, (ci, h, 0), tile=G.reshape((1, 1, C)))
 
 
-@ct.kernel
+@ct.kernel(occupancy=2)      # (38 -> 34 ms per 4,096-token chunk)
 def _delta_rule_chunk_state(QKV, State, SI, CT, Wk, U0, Gs, Hs, Snap,
                             Hk: ct.Constant[int], Hv: ct.Constant[int], Dk: ct.Constant[int],
                             BV: ct.Constant[int], C: ct.Constant[int], SNAP: ct.Constant[bool]):

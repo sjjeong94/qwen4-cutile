@@ -18,6 +18,7 @@ from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
 from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, select_tokens, take_rows
 from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
 from qwen4_cutile.engine.prefix_cache import BlockPool, LendingPool, PrefixCache, TieredPool
+from qwen4_cutile.engine.prompt_lookup import PromptLookup
 from qwen4_cutile.engine.request import Output, Request, Status
 from qwen4_cutile.kernels import gemm, sampling
 from qwen4_cutile.kernels.common import pad16
@@ -56,9 +57,12 @@ class EngineConfig:
     prefix_cache_slots: int = 8            # DeltaNet state snapshots for prefix caching (0: off)
     speculative: bool = True               # MTP speculative decoding (if the checkpoint has MTP)
     spec_max_batch: int = 16               # speculate only while at most this many requests run (no gain above 16)
-    num_spec_tokens: int = 3               # drafts per step at most (MTP applied recursively), 1 to 3; fewer
-                                           # when the MTP is unsure (Engine.DRAFT_MIN_P)
+    num_spec_tokens: int = 3               # MTP drafts per request and step at most (MTP applied recursively), 1 to 3;
+                                           # fewer when it is unsure (Engine.DRAFT_MIN_P) or many requests run (MAX_DRAFTS)
     spec2_max_batch: int = 8               # more than 1 draft only while at most this many requests run
+    prompt_lookup: bool = True             # also draft copies of the request's own text (needs speculative)
+    cache_answers: bool = True             # the prefix cache also keeps the state at the end of answers, as decoding
+                                           # left it: the next turn starts from there, not from the prompt's end
     weight_dtype: str = "w8a8"             # linear layers: w8a8 (int8 weights and activations), int8 (weight-only) or bf16
     kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16, fp8 (e4m3) or nvfp4 (4 bits)
     gdn_state_dtype: str = "bf16"          # DeltaNet recurrent state storage: bf16 (half memory) or f32
@@ -165,12 +169,17 @@ class Engine:
             c.num_kv_blocks = max(16, int(self._kv_budget(slot_bytes) // block_bytes))
         max_blocks_needed = c.max_num_seqs * -(-c.max_model_len // c.block_size)
         c.num_kv_blocks = min(c.num_kv_blocks, max_blocks_needed)
-        self.cache = self.cache_cls(mc, c.max_num_seqs, c.num_kv_blocks, c.block_size, mtp=c.speculative,
-                                ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype,
-                                **({"experts": self.model.experts} if extra.get("shared_slots") else {}),
-                                **({"host_blocks": c.num_host_kv_blocks} if c.num_host_kv_blocks else {}))
+        # Free slots also take copies of states: for a step, of requests that verify drafts, and those of _copy_states
+        self.free_slots = deque(range(c.max_num_seqs))
+        self.spare_slots = range(c.max_num_seqs, c.max_num_seqs + self._extra_slots())     # for nothing but copies
+        self.copies: dict[int, Request] = {}      # slot -> the request whose state _copy_states put there
+        self.cache = self.cache_cls(mc, c.max_num_seqs + len(self.spare_slots), c.num_kv_blocks, c.block_size,
+                                    mtp=c.speculative,
+                                    ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype,
+                                    **({"experts": self.model.experts} if extra.get("shared_slots") else {}),
+                                    **({"host_blocks": c.num_host_kv_blocks} if c.num_host_kv_blocks else {}))
         log.info("model loaded in %.1fs; %d slots (%.2f GB), %d KV blocks x %d = %d tokens (%.2f GB)",
-                 time.perf_counter() - t, c.max_num_seqs, c.max_num_seqs * slot_bytes / 1e9,
+                 time.perf_counter() - t, self.cache.num_slots, self.cache.num_slots * slot_bytes / 1e9,
                  c.num_kv_blocks, c.block_size, c.num_kv_blocks * c.block_size,
                  c.num_kv_blocks * block_bytes / 1e9)
         # A request longer than the pool could never be scheduled: cap the context length so the API
@@ -182,7 +191,6 @@ class Engine:
                         "length at %d. To make room, try: %s", fitted, c.max_model_len, fitted,
                         ", ".join(kv_room_hints(c)))
             c.max_model_len = fitted
-        self.free_slots = deque(range(c.max_num_seqs))
         lending = bool(extra.get("shared_slots"))
         self.pool = LendingPool(c.num_kv_blocks, self.model.experts) if lending else BlockPool(c.num_kv_blocks)
         if c.num_host_kv_blocks:
@@ -235,13 +243,12 @@ class Engine:
             c.draft_head = "subset"  # 194 vs 183 tok/s without it); the subset takes half of that
         spec = 0
         if c.speculative:   # verify backups, and an int4 draft head made after the model (_make_draft_head)
-            per_draft, per_seq = self.cache_cls.bytes_per_backup(mc, c.gdn_state_dtype)
-            spec = self._max_backups() * per_draft + c.spec_max_batch * per_seq
+            spec = self.model_cls.decode_tokens * self.cache_cls.bytes_per_backup(mc)
             if c.draft_head == "int4":
                 spec += mc.vocab_size * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * mc.vocab_size * 4
             elif c.draft_head == "subset":   # at most: rows as in the model's head
                 spec += SUBSET_TOKENS * mc.hidden_size * (2 if c.weight_dtype == "bf16" else 1.04)
-        return int(margin + workspace + c.max_num_seqs * slot_bytes
+        return int(margin + workspace + (c.max_num_seqs + self._extra_slots()) * slot_bytes
                    + c.num_kv_blocks * block_bytes + spec), c.num_kv_blocks if layout is not None else 0, int(work)
 
     def _lend_workspace(self, plan):
@@ -259,7 +266,7 @@ class Engine:
         free, total = self._mem_info()
         workspace = 1.5 * 2**30 + c.max_num_batched_tokens * 200_000  # activations + logits
         return (free - (1 - c.gpu_memory_utilization) * total - workspace
-                - (c.max_num_seqs + c.speculative * self._max_backups()) * slot_bytes)
+                - (c.max_num_seqs + self._extra_slots()) * slot_bytes)
 
     # "auto" makes the int4 draft head copy only if it takes at most this share of the KV cache memory
     # (4B: ~5%, ~1.3x faster MTP; 9B: ~33% of its much smaller cache, so it keeps the model's head)
@@ -303,7 +310,8 @@ class Engine:
         t = time.perf_counter()
         if hasattr(self.model, "workspace"):
             self.model.workspace(1)
-        slot, blocks = self.free_slots[0], list(self.pool.free)[:4]
+        slot, spare = [*self.free_slots, *self.spare_slots, -1][:2]
+        blocks = list(self.pool.free)[:4]
         self.cache.reset_slot(slot)
         pre = self.model.step(ForwardBatch([SeqInput(list(range(100, 170)), 0, slot, blocks)],
                                            self.config.block_size), self.cache)
@@ -321,9 +329,9 @@ class Engine:
         if self.config.speculative:
             bs = self.config.block_size
             for toks in ([5, 6], [5, 6, 7], [5, 6, 7, 8])[: self.config.num_spec_tokens]:
-                res = self.model.step(ForwardBatch([SeqInput(toks, 71, slot, blocks, decode=True,
+                res = self.model.step(ForwardBatch([SeqInput(toks, 71, slot, blocks, decode=True, spare=spare,
                                                              logit_rows=len(toks))], bs), self.cache)
-                self.model.rollback(self.cache, res, [(slot, len(toks) - 2)])
+                self.model.rollback(self.cache, res, [(slot, len(toks) - 1, slot)])
             # hidden rows come from the 70-token prefill: a verify step's result has only 16 rows, and
             # reading past them filled the MTP's KV blocks with NaN, which the first request then got
             for toks, start, decode in [(list(range(101, 171)), 0, None), ([6], 71, None), ([6, 7], 71, True)]:
@@ -332,7 +340,7 @@ class Engine:
                     mres = self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
                                                self.cache, pre.hidden, _padded(list(range(n)), np.int32), head)
                     self._greedy_p(mres.logits, 1, ids)
-        self._warmup_sizes(slot)
+        self._warmup_sizes(slot, spare)
         dev.sync()
         self.cache.reset_slot(slot)
         log.info("warmup %.1fs", time.perf_counter() - t)
@@ -341,7 +349,7 @@ class Engine:
     # (from about 2050 tokens on).
     WARMUP_TOKENS = (30, 60, 100, 200, 300, 600, 2400)
 
-    def _warmup_sizes(self, slot: int):
+    def _warmup_sizes(self, slot: int, spare: int):
         """A prompt of each size as real requests run it: prefill (with a state snapshot), MTP pass, one-token and
         verify steps. New code compiles its kernels here (once: cuTile keeps them on disk) instead of in the
         first requests, which waited up to 8 s. Always from position 0: nothing reads KV that was not written."""
@@ -362,13 +370,15 @@ class Engine:
             if (n + 4 - 1) // bs < len(blocks):
                 step(ids[n : n + 1], n)
                 if c.speculative:
-                    res = step(ids[n + 1 : n + 3], n + 1, decode=True, logit_rows=2)
-                    self.model.rollback(self.cache, res, [(slot, 0)])
+                    res = step(ids[n + 1 : n + 3], n + 1, decode=True, logit_rows=2, spare=spare)
+                    self.model.rollback(self.cache, res, [(slot, 1, slot)])
 
-    def _max_backups(self) -> int:
-        """Backup rows a verify step can need (one per draft); reserved in the memory plan."""
+    def _extra_slots(self) -> int:
+        """State slots beyond max_num_seqs, so that spec_max_batch requests find a free one each to verify drafts with,
+        and at least one request another for _copy_states."""
         c = self.config
-        return max(c.spec_max_batch, c.num_spec_tokens * min(c.spec2_max_batch, c.spec_max_batch))
+        one = 1 + c.speculative + (c.prefix_cache_slots > 0 and c.cache_answers)
+        return max(one, 2 * min(c.spec_max_batch, c.max_num_seqs) * c.speculative, c.max_num_seqs) - c.max_num_seqs
 
     def _drain_inbox(self):
         while True:
@@ -436,6 +446,8 @@ class Engine:
         if req.slot >= 0:
             self.free_slots.append(req.slot)
             req.slot = -1
+        if self.copies.get(req.copy_slot) is req:
+            del self.copies[req.copy_slot]
         self.pool.decref(req.blocks)
         req.blocks = []
         req.num_cached = 0
@@ -463,6 +475,20 @@ class Engine:
     def _num_active(self) -> int:
         """Running requests without those in the middle of a long prompt, which do not decode soon."""
         return sum(not self._is_long(r) for r in self.running)
+
+    MAX_DRAFTS = 8      # the MTP's for a step, all requests together
+
+    def _max_drafts(self) -> int:
+        """MTP drafts per request with as many requests running as now (0: no MTP). With 3 to 5 requests one draft more
+        or less for each changed the speed by less than 3%."""
+        c, active = self.config, max(1, self._num_active())
+        if not c.speculative or active > c.spec_max_batch:
+            return 0
+        return min(c.num_spec_tokens if active <= c.spec2_max_batch else 1, self.MAX_DRAFTS // active)
+
+    def _room(self) -> int:
+        """Drafts per request that fit into a decode step."""
+        return max(0, self.model_cls.decode_tokens // max(1, self._num_active()) - 1)
 
     def _prompt_blocks(self) -> int:
         """Blocks the running requests still need for their prompts."""
@@ -511,7 +537,9 @@ class Engine:
             return 0
         self.waiting.remove(req)
         req.verify = 0
-        req.slot = self.free_slots.popleft()
+        req.slot = min(self.free_slots, key=self.copies.__contains__)      # rather one without a copy
+        self.free_slots.remove(req.slot)
+        self.copies.pop(req.slot, None)
         if hit is None:
             self.cache.reset_slot(req.slot)
         else:
@@ -530,9 +558,7 @@ class Engine:
         c = self.config
         budget = c.max_num_batched_tokens
         plan: list[tuple[Request, int]] = []
-        active = self._num_active()
-        spec_on = c.speculative and active <= c.spec_max_batch
-        max_drafts = c.num_spec_tokens if active <= c.spec2_max_batch else 1   # bounds backup rows
+        max_drafts = self._room() if c.speculative else 0
         decoding = any(r.num_tokens - r.num_cached == 1 for r in self.running)
         prefill_budget = c.decode_prefill_tokens if decoding and c.decode_prefill_tokens > 0 else budget
         long_due = time.monotonic() >= self._long_at
@@ -544,10 +570,10 @@ class Engine:
                 continue
             remaining = req.num_tokens - req.num_cached
             # drafts that fit the budget and leave room for the token sampled after them
-            req.verify = (min(len(req.drafts), max_drafts, budget - 1, c.max_model_len - req.num_tokens - 1,
-                              req.params.max_tokens - len(req.output_ids) - 1)
-                          if spec_on and remaining == 1 else 0)
-            req.verify = max(req.verify, 0)
+            req.verify = max(0, min(len(req.drafts), max_drafts, budget - 1, c.max_model_len - req.num_tokens - 1,
+                                    req.params.max_tokens - len(req.output_ids) - 1)) if remaining == 1 else 0
+            if req.verify and not self._grow(req, req.num_cached + 1 + req.verify):
+                req.verify = 0       # drafts are not worth taking blocks from another request
             if req.verify:
                 n = 1 + req.verify
             else:
@@ -646,37 +672,43 @@ class Engine:
                                                  f"tokens; the cache holds {kv_tokens})")
             return
         seqs, rows = [], []   # rows: (logit row, request, context extra)
-        bak_row, nb = {}, 0   # verifying request -> its first GDN backup row (ForwardBatch numbering)
-        snaps = []            # (request, snapshot row, position) written by this step
+        # one for each request that verifies drafts; those with a copy of a state are used last
+        spares = sorted([*self.spare_slots, *self.free_slots], key=lambda s: s not in self.copies)
+        snaps = []            # (request, prefix cache entry) whose snapshots this step writes
         c = self.config       # ahead: tokens a prefill's next chunk can have at most
         ahead = c.decode_prefill_tokens if c.decode_prefill_tokens > 0 and len(plan) > 1 else c.max_num_batched_tokens
-        for r, n in plan:
+        for j, (r, n) in enumerate(plan):
+            if r.verify and not spares:      # new requests have just taken the last free slots
+                r.verify, n = 0, 1
+                plan[j] = r, n
             if r.verify:
                 d = r.drafts[: r.verify]
-                seqs.append(self._seq(r, [r.all_ids[-1], *d], r.num_cached, decode=True, logit_rows=len(d) + 1))
-                rows += [(len(rows) + j, r, d[:j]) for j in range(len(d) + 1)]
-                bak_row[id(r)], nb = nb, nb + len(d)
+                spare = spares.pop()
+                self.copies.pop(spare, None)
+                seqs.append(self._seq(r, [r.output_ids[-1], *d], r.num_cached, decode=True, logit_rows=len(d) + 1,
+                                      spare=spare))
+                rows += [(len(rows) + k, r, d[:k]) for k in range(len(d) + 1)]
             else:
                 done = r.num_cached + n == r.num_tokens
                 snap = None
                 if r.snap_points and r.num_cached < r.snap_points[0] <= r.num_cached + n:
                     point = r.snap_points.pop(0)
-                    row = self.prefix.reserve(r.key_ids, point)
-                    if row is not None:
-                        snaps.append((r, row, point))
+                    entry = self.prefix.reserve(r.key_ids, point, shared=point == r.shared_pos)
+                    if entry is not None:
+                        snaps.append((r, entry))
                     # without a row the state is still rounded there, so outputs do not depend on it
-                    snap = (-1 if row is None else row, point - r.num_cached)
-                ids, end = r.all_ids, r.num_cached + n
-                seqs.append(self._seq(r, ids[r.num_cached : end], r.num_cached, logit_rows=int(done), snapshot=snap,
-                                      next_tokens=None if done else ids[end : end + ahead]))
+                    snap = (-1 if entry is None else entry.snap, point - r.num_cached)
+                end = r.num_cached + n
+                seqs.append(self._seq(r, r.ids(r.num_cached, end), r.num_cached, logit_rows=int(done), snapshot=snap,
+                                      next_tokens=None if done else r.ids(end, end + ahead)))
                 if done:
                     rows.append((len(rows), r, []))
         self._lend_workspace(plan)
         batch = ForwardBatch(seqs, self.config.block_size)
         res = self.model.step(batch, self.cache,
                               snapshots=self.prefix.snapshots if snaps else None)
-        for r, row, pos in snaps:
-            self.prefix.commit(r.key_ids, pos, row, r.blocks)
+        for r, entry in snaps:
+            self.prefix.commit(entry, r.blocks)
 
         starts = {id(r): r.num_cached for r, _ in plan}
         for r, n in plan:
@@ -715,21 +747,66 @@ class Engine:
                         break
                     self._append_token(r, tok, lp)
                 if a < len(d) and r.status == Status.RUNNING:   # undo the rejected drafts' state
-                    rollback.append((r.slot, bak_row[id(r)] + a))
+                    rollback.append((r.slot, a + 1, r.slot))
+            rollback += self._copy_states(plan, starts, spares)
             if rollback:
                 self.model.rollback(self.cache, res, rollback)
         if self.config.speculative:
-            if self._num_active() <= self.config.spec_max_batch:
+            if self._max_drafts():
                 self._draft(plan, res, starts)
             else:   # busy: skip MTP entirely (its KV gets holes there, which only lowers acceptance later)
                 for r, _ in plan:
                     r.drafts = []
         self.stats["steps"] += 1
 
-    def _read_ahead(self, reqs: list[Request]):
-        """Host reads for the next step of reqs (the last token and the drafts so far). Called right after
-        an MTP pass is launched: this thread would only wait for it."""
-        self.model.read_ahead(self.cache, [(r.slot, [r.output_ids[-1], *r.drafts]) for r in reqs])
+    def _copy_states(self, plan, starts, spares: list[int]) -> list:
+        """Requests whose output has just passed the end of a KV block: copy their state there to a free slot, if any of
+        `spares` is left, for _keep_answer. Returns what Qwen4Model.rollback has to do for it, as a verify step may
+        have gone on beyond that point."""
+        out, bs = [], self.config.block_size
+        for r, n in plan if self.prefix is not None and self.config.cache_answers else ():
+            pos = r.num_cached // bs * bs
+            k = pos - starts[id(r)]              # tokens of this step up to there
+            if r.status != Status.RUNNING or k <= 0 or pos <= len(r.prompt_ids) or not (r.verify or k == n):
+                continue
+            if self.copies.get(r.copy_slot) is not r:
+                r.copy_slot = next((s for s in spares if s not in self.copies), -1)
+                if r.copy_slot < 0:
+                    continue
+                self.copies[r.copy_slot] = r
+            r.copy_pos = pos
+            if k < n:
+                out.append((r.slot, k, r.copy_slot))
+            else:
+                self.cache.copy_slot(r.slot, r.copy_slot)
+        return out
+
+    def _keep_answer(self, req: Request):
+        """Enter a finished request's last state copy into the prefix cache: the next turn of a chat repeats the
+        answer. (From a step before the last one: the MTP has not run over that one's tokens.)"""
+        if self.copies.get(req.copy_slot) is not req:
+            return
+        entry = self.prefix.reserve(req.key_ids, req.copy_pos)
+        if entry is not None:
+            self.prefix.save(req.copy_slot, entry.snap)
+            self.prefix.commit(entry, req.blocks)
+
+    def _read_ahead(self, reqs: list[Request], copies: dict):
+        """Host reads for the next step of reqs (the last token, and the drafts so far or the likely ones in `copies`).
+        Called right after an MTP pass is launched: this thread would only wait for it."""
+        self.model.read_ahead(self.cache, [(r.slot, [r.output_ids[-1], *copies.get(r.id, r.drafts)]) for r in reqs])
+
+    def _copies(self, reqs: list[Request]) -> dict:
+        """{request id: tokens that may follow}, copied from where the end of the request's text occurred before."""
+        room, out = self._room(), {}
+        if not self.config.prompt_lookup or room <= self._max_drafts():
+            return out
+        for r in reqs:
+            if r.lookup is None:
+                r.lookup = PromptLookup(r.prompt_ids)
+            r.lookup.extend(r.output_ids[r.lookup.n - len(r.prompt_ids):])
+            out[r.id] = r.lookup.draft(room)
+        return out
 
     def _head_for(self, reqs: list[Request]):
         """(LM head to draft with, token ids of its rows), None for the model's own head / all tokens."""
@@ -746,10 +823,11 @@ class Engine:
 
     def _draft(self, plan, res, starts):
         """Run the MTP layer over every position committed this step (keeps its KV complete) and
-        take a draft for each request that decodes next. While the drafts are likely enough
-        (DRAFT_MIN_P), up to num_spec_tokens in all (one with many requests running), another MTP pass
-        drafts one more token: its input hidden state is the MTP output of the row that drafted the
-        last one, standing in for the main model's at that position."""
+        take a draft for each request that decodes next. If a copy of the request's own text starts with the same
+        token (_copies), the copy is the draft. Otherwise, while the drafts are likely enough
+        (DRAFT_MIN_P), up to _max_drafts() in all, another MTP pass drafts one more token: its input
+        hidden state is the MTP output of the row that drafted the last one, standing in for the main
+        model's at that position."""
         c = self.config
         seqs, rows, need, last = [], [], [], []
         row0 = mrow = 0
@@ -763,10 +841,9 @@ class Engine:
             m = r.num_cached - start                     # positions committed this step
             if m <= 0:
                 continue
-            ids = r.all_ids
             want = r.num_cached == r.num_tokens - 1
             # row p pairs the hidden state at p with the token at p + 1
-            seqs.append(self._seq(r, ids[start + 1 : start + m + 1], start, decode=bool(r.verify) or None,
+            seqs.append(self._seq(r, r.ids(start + 1, start + m + 1), start, decode=bool(r.verify) or None,
                                   logit_rows=int(want)))
             rows += range(first, first + m)
             mrow += m
@@ -782,12 +859,15 @@ class Engine:
         if not need:
             return
         prob = [1.0] * len(need)
-        most = c.num_spec_tokens if self._num_active() <= c.spec2_max_batch else 1
+        most, copies = self._max_drafts(), self._copies(need)
         for k in range(most):
-            self._read_ahead(need)
+            self._read_ahead(need, copies)
             nxt = []                 # (request, probability of its drafts, row of the last one's hidden state)
             for r, q, row, (d, p) in zip(need, prob, last, self._greedy_p(mres.logits, len(need), head_ids)):
-                if q * p >= self.DRAFT_MIN_P[k]:
+                copy = copies.pop(r.id, None)
+                if copy and copy[0] == d:
+                    r.drafts = copy
+                elif q * p >= self.DRAFT_MIN_P[k]:
                     r.drafts.append(d)
                     # the next pass writes MTP KV at the position before that draft, so the block must
                     # exist; the next verify needs it anyway
@@ -822,11 +902,11 @@ class Engine:
         n = len(rows)
         P = logits.shape[0]  # padded row count; per-row arrays match it
         reqs = [r for _, r, _ in rows]
-        hist = [r.output_ids + extra for _, r, extra in rows]
+        n_out = [len(r.output_ids) + len(extra) for _, r, extra in rows]     # tokens before each row
         p = [r.params for r in reqs]
         # sparse presence/frequency penalties over generated tokens
         pen = [(j, r) for j, r in enumerate(reqs)
-               if (r.params.presence_penalty or r.params.frequency_penalty) and hist[j]]
+               if (r.params.presence_penalty or r.params.frequency_penalty) and n_out[j]]
         want_lp = [r.params.logprobs is not None for r in reqs]
         raw = logits
         if pen:
@@ -834,15 +914,15 @@ class Engine:
                 logits = DT.empty(raw.shape, "f32").copy_(raw)
             ids, counts, prow = [], [], []
             for j, r in pen:
-                for tok, cnt in Counter(hist[j]).items():
+                for tok, cnt in Counter(r.output_ids + rows[j][2]).items():
                     ids.append(tok); counts.append(cnt); prow.append(j)
             sampling.apply_penalties(logits, _padded(ids, np.int32), _padded(counts, np.int32),
                                      _padded(prow, np.int32), _padded([q.presence_penalty for q in p], np.float32, P),
                                      _padded([q.frequency_penalty for q in p], np.float32, P))
         seeds = []
-        for r, h in zip(reqs, hist):
+        for r, m in zip(reqs, n_out):
             if r.params.seed is not None:   # depends only on the token index: same with or without drafts
-                seeds.append((r.params.seed * 1_000_003 + len(h) * 7919) & 0x7FFFFFFF)
+                seeds.append((r.params.seed * 1_000_003 + m * 7919) & 0x7FFFFFFF)
             else:
                 seeds.append(random.getrandbits(31))
         out = DT.empty((P,), "i32")
@@ -891,6 +971,8 @@ class Engine:
             self.running.remove(req)
         if req in self.waiting:
             self.waiting.remove(req)
+        if reason in ("stop", "length"):
+            self._keep_answer(req)
         self._release(req)
         req.status = Status.FINISHED
         self._emit(req, Output(text=text, token_ids=list(new_ids), finished=True,

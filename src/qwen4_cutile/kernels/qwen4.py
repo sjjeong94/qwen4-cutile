@@ -169,7 +169,7 @@ def hc_mix(u: DeviceTensor, hn: DeviceTensor, out: DeviceTensor, n_tokens: int, 
     launch(_hc_mix, (n_tokens, H // B), u, hn, out, H, NS, B)
 
 
-@ct.kernel(occupancy=2)
+@ct.kernel(occupancy=3)
 def _matmul_w8_hc_mix(M, W, ST, HN, Out, H: ct.Constant[int], NS: ct.Constant[int], BM: ct.Constant[int],
                       BN: ct.Constant[int]):
     """out = mean over streams of sigmoid(M @ dequantize(W)^T) * hn: a block has BN columns of all streams."""
@@ -188,7 +188,7 @@ def _matmul_w8_hc_mix(M, W, ST, HN, Out, H: ct.Constant[int], NS: ct.Constant[in
 
 def matmul_hc_mix(m: DeviceTensor, w, hn: DeviceTensor, out: DeviceTensor, n_tokens: int, NS: int = 4):
     """hc_mix of the up projection u = m @ w^T. With up to 16 rows and an int8 weight both are one kernel with
-    the same result: 11.8 us vs 11.5 + 6.9."""
+    the same result: 7.8 us vs 12.5."""
     T, H = out.shape
     if T <= 16 and isinstance(w, QWeight):
         launch(_matmul_w8_hc_mix, H // 32, m, w.q, w.scale, hn, out, H, NS, 16, 32)
@@ -221,7 +221,7 @@ def ple_gate(kp, vp, hq, wk, wc, gv, gvn, eps, n_tokens, NS=4):
     launch(_ple_gate, (n_tokens, NS), kp, vp, hq, wk, wc, gv, gvn, eps, H ** -0.5, H)
 
 
-@ct.kernel
+@ct.kernel(occupancy=4)      # (15 -> 5 ms per 4,096-token chunk)
 def _router_topk(L, IDX, WT, E: ct.Constant[int], K: ct.Constant[int]):
     """softmax over the E router logits, top K (first index on ties), weights renormalized."""
     t = ct.bid(0)
@@ -350,7 +350,7 @@ def _w4_keep(HP, HS, t, nt, srow, sn, P, ST, dt, dsrow, KEEP, G, BN):
 
 @ct.function
 def _gate_up_acc(X, P, ST, r, gt, ut, srow0, sg, su, kg, BM, BN, G):
-    # scales first: the fastest of the load orders tried (with occupancy 3 on the kernel)
+    # scales first: the fastest of the load orders tried
     g = ct.zeros((BM, BN), ct.float32)
     u = ct.zeros((BM, BN), ct.float32)
     for t in range(kg // 2):
@@ -407,7 +407,7 @@ def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant
     _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, ct.bid(0), ct.bid(1))
 
 
-@ct.kernel(occupancy=3)
+@ct.kernel(occupancy=2)      # 3: 67 us instead of 46 for the 8 experts of one token, 4: 66, 1: 56
 def _moe_gate_up_shared(X, EXP, SLOT, P, ST, HP, HS, DST, Y, XS, WS, SS, YS, n_tiles: int, I: int, BM: ct.Constant[int],
                         BN: ct.Constant[int], G: ct.Constant[int], KEEP: ct.Constant[bool]):
     """_moe_gate_up_w4, and as tile n_tiles the shared expert's (int8 weight WS with scales SS, input XS, output YS):
@@ -546,37 +546,46 @@ def moe_fill_plan(exp, n_tiles, slot, spare, fill):
 # The same GEMMs with int8 activations (gemm.QAct), for prefill: the tensor cores multiply int8 several times
 # faster than bf16, and a row tile of many tokens is bound by that and not by reading the weights.
 @ct.function
-def _a8w4_acc(XQ, SX, P, ST, r, nt, srow, sn, t, BM, BN, acc):
-    """acc + the two groups of K tile t: byte tile (t, nt), scale pairs at row srow + t, column tile sn."""
-    b = ct.load(P, (t, nt), shape=(G4, BN), order=(1, 0)).astype(ct.int32)
-    s = ct.load(ST, (srow + t, sn), shape=(1, BN))
-    zero = ct.zeros((BM, BN), ct.int32)
-    lo = ct.mma(ct.load(XQ, (r, 2 * t), shape=(BM, G4)), (ct.bitwise_and(b, 15) - 8).astype(ct.int8), zero)
-    hi = ct.mma(ct.load(XQ, (r, 2 * t + 1), shape=(BM, G4)), (ct.bitwise_rshift(b, 4) - 8).astype(ct.int8), zero)
-    slo = ct.load(SX, (r, 2 * t), shape=(BM, 1)) * ct.bitcast(ct.bitwise_lshift(s, 16), ct.float32)
-    shi = ct.load(SX, (r, 2 * t + 1), shape=(BM, 1)) * ct.bitcast(ct.bitwise_and(s, -65536), ct.float32)
-    return acc + lo.astype(ct.float32) * slo + hi.astype(ct.float32) * shi
+def _a8w4_group(XQ, SX, r, k, w, sw, BM, BN, acc):
+    """acc + group k of row tile r times 4-bit weights. w: words of 4 bytes, a weight + 8 in the low half of each; sw:
+    their scales [1, BN]. The 8 comes off the products as 8 times the sum of the activations, which is exact in int32."""
+    b = ct.pack_to_bytes(ct.bitwise_and(w, 0x0F0F0F0F))      # 4 weights per operation, one by one took 30% longer
+    b = ct.transpose(ct.bitcast(b, ct.int8).reshape((BN, G4)))
+    x = ct.load(XQ, (r, k), shape=(BM, G4))
+    p = ct.mma(x, b, ct.zeros((BM, BN), ct.int32)) - 8 * ct.sum(x.astype(ct.int32), axis=1, keepdims=True)
+    return acc + p.astype(ct.float32) * (ct.load(SX, (r, k), shape=(BM, 1)) * sw)
+
+
+@ct.function
+def _a8w4_gemm(XQ, SX, P, ST, r, nt, srow, sn, BM, BN):
+    """Row tile r @ one tile of an expert's outputs: rows nt * BN .. of the packed weights as words P [N, K / 8], scale
+    pairs from row srow on, column tile sn."""
+    acc = ct.zeros((BM, BN), ct.float32)
+    for t in range(ct.num_tiles(XQ, 1, shape=(BM, 2 * G4))):
+        w = ct.load(P, (nt, t), shape=(BN, G4 // 4))
+        s = ct.load(ST, (srow + t, sn), shape=(1, BN))
+        acc = _a8w4_group(XQ, SX, r, 2 * t, w, ct.bitcast(ct.bitwise_lshift(s, 16), ct.float32), BM, BN, acc)
+        acc = _a8w4_group(XQ, SX, r, 2 * t + 1, ct.bitwise_rshift(w, 4), ct.bitcast(ct.bitwise_and(s, -65536), ct.float32),
+                          BM, BN, acc)
+    return acc
 
 
 @ct.kernel(occupancy=2)
 def _moe_gate_up_a8w4(XQ, SX, EXP, SLOT, P, ST, HP, HS, YQ, YS, I: int, BM: ct.Constant[int], BN: ct.Constant[int]):
-    """_moe_gate_up_w4 with int8 activations in and out (YQ, YS: a column tile is one group)."""
+    """_moe_gate_up_w4 with int8 activations in and out (YQ, YS: a column tile is one group). First all of gate, then
+    all of up: with both at once in one loop the registers did not suffice (15% slower)."""
     bn = ct.bid(0)
     ti = ct.bid(1)
     e = ct.load(EXP, (ti,), shape=())
     slot = ct.load(SLOT, (e,), shape=())
     up = I // BN
     kt = ct.num_tiles(XQ, 1, shape=(BM, 2 * G4))
-    g = ct.zeros((BM, BN), ct.float32)
-    u = ct.zeros((BM, BN), ct.float32)
     if slot >= 0:
-        for t in range(kt):
-            g = _a8w4_acc(XQ, SX, P, ST, ti, slot * 2 * up + bn, slot * kt, bn, t, BM, BN, g)
-            u = _a8w4_acc(XQ, SX, P, ST, ti, slot * 2 * up + up + bn, slot * kt, up + bn, t, BM, BN, u)
+        g = _a8w4_gemm(XQ, SX, P, ST, ti, slot * 2 * up + bn, slot * kt, bn, BM, BN)
+        u = _a8w4_gemm(XQ, SX, P, ST, ti, slot * 2 * up + up + bn, slot * kt, up + bn, BM, BN)
     else:
-        for t in range(kt):
-            g = _a8w4_acc(XQ, SX, HP, HS, ti, e * 2 * up + bn, e * kt, bn, t, BM, BN, g)
-            u = _a8w4_acc(XQ, SX, HP, HS, ti, e * 2 * up + up + bn, e * kt, up + bn, t, BM, BN, u)
+        g = _a8w4_gemm(XQ, SX, HP, HS, ti, e * 2 * up + bn, e * kt, bn, BM, BN)
+        u = _a8w4_gemm(XQ, SX, HP, HS, ti, e * 2 * up + up + bn, e * kt, up + bn, BM, BN)
     q, s = q8(g / (1.0 + ct.exp(-g)) * u)
     ct.store(YQ, (ti, bn), tile=q.astype(ct.int8))
     ct.store(YS, (ti, bn), tile=s)
@@ -589,14 +598,17 @@ def _moe_down_a8w4(XQ, SX, EXP, SLOT, P, ST, HP, HS, Y, N: int, BM: ct.Constant[
     e = ct.load(EXP, (ti,), shape=())
     slot = ct.load(SLOT, (e,), shape=())
     kt = ct.num_tiles(XQ, 1, shape=(BM, 2 * G4))
-    acc = ct.zeros((BM, BN), ct.float32)
     if slot >= 0:
-        for t in range(kt):
-            acc = _a8w4_acc(XQ, SX, P, ST, ti, slot * (N // BN) + bn, slot * kt, bn, t, BM, BN, acc)
+        acc = _a8w4_gemm(XQ, SX, P, ST, ti, slot * (N // BN) + bn, slot * kt, bn, BM, BN)
     else:
-        for t in range(kt):
-            acc = _a8w4_acc(XQ, SX, HP, HS, ti, e * (N // BN) + bn, e * kt, bn, t, BM, BN, acc)
+        acc = _a8w4_gemm(XQ, SX, HP, HS, ti, e * (N // BN) + bn, e * kt, bn, BM, BN)
     ct.store(Y, (ti, bn), tile=acc.astype(Y.dtype))
+
+
+def _words(packed: DeviceTensor) -> DeviceTensor:
+    """Packed int4 weights u8 [N, K / 2] as words i32 [N, K / 8]."""
+    N, B = packed.shape
+    return DeviceTensor(packed.buf, packed.ptr, (N, B // 4), (B // 4, 1), "i32")
 
 
 def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None):
@@ -609,8 +621,8 @@ def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, share
     A, I = out.shape
     if isinstance(x_rows, QAct):
         assert dst is None
-        launch(_moe_gate_up_a8w4, (I // GROUP, n_tiles), x_rows.q, x_rows.sx, exp, slot, *pool, *host, out.q, out.sx, I,
-               BM, GROUP)
+        launch(_moe_gate_up_a8w4, (I // GROUP, n_tiles), x_rows.q, x_rows.sx, exp, slot, _words(pool[0]), pool[1],
+               _words(host[0]), host[1], out.q, out.sx, I, BM, GROUP)
         return
     BN = 64
     if shared is not None:
@@ -625,11 +637,12 @@ def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, share
 def moe_down(h_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None):
     """h_rows [A, I] bf16 or QAct -> out [A, N] bf16 (pools as moe_gate_up, N = H)."""
     A, N = out.shape
-    BN = 64
     if isinstance(h_rows, QAct):
         assert dst is None
-        launch(_moe_down_a8w4, (N // BN, n_tiles), h_rows.q, h_rows.sx, exp, slot, *pool, *host, out, N, BM, BN)
+        launch(_moe_down_a8w4, (N // GROUP, n_tiles), h_rows.q, h_rows.sx, exp, slot, _words(pool[0]), pool[1],
+               _words(host[0]), host[1], out, N, BM, GROUP)
         return
+    BN = 64
     if shared is not None:
         xs, w, ys = shared
         launch(_moe_down_shared, (N // BN, n_tiles + 1), h_rows, exp, slot, *pool, *host, exp if dst is None else dst,

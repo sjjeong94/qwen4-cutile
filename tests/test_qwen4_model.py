@@ -161,11 +161,11 @@ class Qwen4ModelTest(unittest.TestCase):
         from qwen4_cutile.model.batch import ForwardBatch, SeqInput
         cache, blocks, n = cls.new_cache(), [5, 2, 7], len(cls.ids)
         pre = cls.run_seq([cls.ids], slot=1, blocks=blocks, cache=cache)[0]
-        b = ForwardBatch([SeqInput(cls.verify_tokens(toks), n, 1, blocks, decode=True, logit_rows=3)],
+        b = ForwardBatch([SeqInput(cls.verify_tokens(toks), n, 1, blocks, decode=True, logit_rows=3, spare=2)],
                          cache.block_size)
         res = cls.model.step(b, cache, collect=True)
         ver = (res.logits.numpy()[:3], dict(cls.model._routes))
-        cls.model.rollback(cache, res, [(1, b.host_backups[1] + 1)])
+        cls.model.rollback(cache, res, [(1, 2, 1)])
         after = cls.run_seq([[toks[2]]], slot=1, blocks=blocks, cache=cache, start=n + 2)[0]
         return pre, ver, after
 

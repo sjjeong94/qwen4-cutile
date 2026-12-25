@@ -13,11 +13,13 @@ engine takes one snapshot per request, at its prompt length rounded down to a
 block boundary. A later request whose prompt extends that prompt reuses it,
 which covers multi-turn chat and repeated prompts. It takes another at the end
 of the system prompt (tools included), if no entry covers that yet, so that
-conversations with the same system prompt share it (Engine._find_shared_prefix).
+conversations with the same system prompt share it (Engine._find_shared_prefix),
+and one at the end of the answer, which the next turn of a chat repeats
+(Engine._keep_answer).
 
-The snapshot is written by the prefill step itself, in the middle of its chunk
-(see kernels/gdn.py): `reserve` hands out a snapshot row before the step and
-`commit` registers the entry after it.
+A prompt's snapshot is written by the prefill step itself, in the middle of its chunk
+(see kernels/gdn.py): `reserve` hands out an entry with a snapshot row before the step and
+`commit` registers it after the step. An answer's is copied from a state slot (`save`).
 
 Qwen4 has two more pieces of per-sequence state: the PLE conv state (snapshotted
 like a DeltaNet conv state) and the n-gram context on the host (its last tokens,
@@ -134,10 +136,16 @@ class TieredPool:
 class Entry:
     pos: int            # tokens covered (multiple of block size)
     blocks: list[int]   # KV blocks for [0, pos)
-    snap: int           # snapshot slot holding the DeltaNet state at pos
+    snap: int           # snapshot row holding the DeltaNet state at pos
+    key: int = 0
+    cost: int = 0       # tokens after the entry it extends
+    shared: bool = False      # a system prompt
+    passed: bool = False      # another entry extends it, and it is cheap: dropped before any that is not passed
 
 
 class PrefixCache:
+    CHEAP = 1024        # tokens (0.3 s) to compute again rather than drop an entry of another conversation
+
     def __init__(self, cfg: Qwen4Config, cache, pool: BlockPool, num_snapshots: int, block_size: int):
         self.cache, self.pool, self.bs = cache, pool, block_size
         self.capacity = num_snapshots
@@ -207,33 +215,42 @@ class PrefixCache:
         self.hits += 1
         self.hit_tokens += entry.pos
 
-    def reserve(self, ids: list[int], pos: int) -> int | None:
-        """A snapshot row for the entry ids[:pos], to be written by the next step; None if the entry
-        exists already or every row is taken. Evicting here is safe for the same reason as in load."""
+    def save(self, slot: int, snap: int):
+        """Copy the state in `slot` to the reserved row `snap` (2.6 ms of the GPU's time)."""
+        for rows, states in zip(self.snapshots, (self.cache.conv, self.cache.ssm, getattr(self.cache, "ple_conv", {}))):
+            for i in rows:
+                rows[i][snap].copy_(states[i][slot])
+
+    def reserve(self, ids: list[int], pos: int, shared: bool = False) -> Entry | None:
+        """A new entry for ids[:pos] (shared: a system prompt), to be committed once the state there is in its snapshot
+        row. None if there is one already or every row is taken. Evicting here is safe for the same reason as in load."""
         assert pos % self.bs == 0 and pos > 0
-        key = self.key(ids, pos)
+        *before, key = self._keys(ids, pos // self.bs)
         if key in self.entries:
             self.entries.move_to_end(key)
             return None
+        old = next((self.entries[k] for k in reversed(before) if k in self.entries), None)
+        if old is not None:      # the conversation goes on from the new one: rather drop this than another conversation's
+            old.passed = old.cost <= self.CHEAP and not old.shared
         if not self.free_snaps and not self.evict_one():
             return None
-        return self.free_snaps.popleft()
+        return Entry(pos, [], self.free_snaps.popleft(), key, pos - (old.pos if old else 0), shared)
 
-    def commit(self, ids: list[int], pos: int, snap: int, blocks: list[int]):
-        """Register the reserved row `snap`, now holding the state at `pos`, as the entry for ids[:pos]."""
-        key = self.key(ids, pos)
-        if key in self.entries:   # another request in the same step made it first
-            self.free_snaps.append(snap)
+    def commit(self, entry: Entry, blocks: list[int]):
+        """Register a reserved entry, whose row now holds the state (blocks: the request's, from position 0)."""
+        if entry.key in self.entries:   # another request in the same step made it first
+            self.free_snaps.append(entry.snap)
             return
-        shared = blocks[: pos // self.bs]
-        self.pool.incref(shared)
-        self.entries[key] = Entry(pos, shared, snap)
+        entry.blocks = blocks[: entry.pos // self.bs]
+        self.pool.incref(entry.blocks)
+        self.entries[entry.key] = entry
 
     def evict_one(self) -> bool:
-        """Drop the least recently used entry (frees its snapshot and its block references)."""
+        """Drop the least recently used entry, of the passed ones if there are any (frees its snapshot and its block
+        references)."""
         if not self.entries:
             return False
-        _, e = self.entries.popitem(last=False)
+        e = self.entries.pop(next((k for k, e in self.entries.items() if e.passed), next(iter(self.entries))))
         self.pool.decref(e.blocks)
         self.free_snaps.append(e.snap)
         return True

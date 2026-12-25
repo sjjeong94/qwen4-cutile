@@ -28,7 +28,7 @@ class SharedPrefixTest(unittest.TestCase):
         cache = SimpleNamespace(reset_slot=lambda s: None, load_host_state=lambda s, ids: None)
         e.cache, e.pool = cache, BlockPool(512)
         e.prefix = PrefixCache(SimpleNamespace(linear_layers=[]), cache, e.pool, snapshots, 64)
-        e.free_slots, e.waiting, e.running = deque(range(slots)), deque(), []
+        e.free_slots, e.spare_slots, e.copies, e.waiting, e.running = deque(range(slots)), (), {}, deque(), []
         self.steps = []      # per step: {request id: (start, tokens, snapshot)}
         e.model = SimpleNamespace(step=lambda seqs, *a, **k: self.steps.append(
             [(s.start_pos, len(s.tokens), s.snapshot) for s in seqs]) or SimpleNamespace(logits=None))
@@ -99,6 +99,13 @@ class SharedPrefixTest(unittest.TestCase):
         new = self.add(prompt(1000, 7))
         self.drain()
         self.assertEqual(new.cached_tokens, 960)
+
+    def test_system_prompt_in_use_outlives_older_entries(self):
+        self.engine(snapshots=3)
+        for ids in (prompt(1000, 1), prompt(1000, 2), [7] * 200, prompt(1000, 3)):     # the third drops the first's
+            r = self.add(ids)
+            self.drain()
+        self.assertEqual(r.cached_tokens, 960)
 
     def test_not_used_for_short_or_missing_system_prompts(self):
         self.engine()

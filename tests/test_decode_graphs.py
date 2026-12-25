@@ -27,10 +27,9 @@ class DecodeGraphsTest(unittest.TestCase):
         self.cache = object()
 
     def step(self, n):
-        batch = SimpleNamespace(host_seqs=[(0, n)], block_tables=np.zeros((16, 16)), num_backups=0, host_backups={}, padded_tokens=16,
-                                num_tokens=n, num_seqs=1)
+        batch = SimpleNamespace(block_tables=np.zeros((16, 16)), padded_tokens=16, num_tokens=n, num_seqs=1)
         self.m._graph_step(batch, self.cache, None, {})
-        return self.m._graphs[next(k for k in self.m._graphs if k[0] == (n,))]
+        return self.m._graphs[next(k for k in self.m._graphs if k[0] == n)]
 
     def test_captured_at_the_second_step(self):
         self.assertEqual(self.step(1), "seen")

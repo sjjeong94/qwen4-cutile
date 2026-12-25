@@ -444,12 +444,13 @@ def _attn_decode_sparse(Q, Kc, Vc, KH, VH, BT, DI, LIST, CNT, Mo, Lo, Oo, scale:
 def attention_decode_sparse(q, k_cache, v_cache, gate, out, block_tables, decode_info, lst, cnt, scale, n_decode,
                             group=4, CK=64, host=None):
     """Decode attention over the indexer's selection (lst, cnt from indexer.select; host: as in
-    attention_prefill, but read once, so host memory will do); splits chosen here, the workspace allocated here (graph capture keeps it in the arena)."""
+    attention_prefill, but read once, so host memory will do); the workspace is allocated here (graph capture
+    keeps it in the arena)."""
     T, H, D = q.shape
     Hkv, BS = k_cache.shape[1], k_cache.shape[2]
     GQA = H // Hkv
     chunks = lst.shape[1] * group // CK + 1
-    n_splits, per = decode_splits(n_decode, chunks, Hkv)
+    n_splits, per = decode_splits(chunks)
     Bp, Sp = n_decode + (-n_decode) % 16, n_splits + (-n_splits) % 16
     Mo, Lo = DeviceTensor.empty((Bp, Hkv, Sp, GQA), "f32"), DeviceTensor.empty((Bp, Hkv, Sp, GQA), "f32")
     Oo = DeviceTensor.empty((Bp, Hkv, Sp, GQA, D), "f32")
@@ -460,17 +461,11 @@ def attention_decode_sparse(q, k_cache, v_cache, gate, out, block_tables, decode
            n_splits, per, BS, D, GQA, gate is not None, NO_WINDOW, True)
 
 
-def decode_splits(num_decode: int, max_blocks: int, Hkv: int, target_blocks: int = 72):
-    """Choose (n_splits, blocks_per_split) so B * Hkv * n_splits roughly fills the GPU."""
-    if num_decode == 0:
-        return 1, max(1, max_blocks)
-    want = max(1, -(-target_blocks // (num_decode * Hkv)))
-    n = min(want, max_blocks)
-    per = -(-max_blocks // n)
-    if per < 4 and n > 1:           # keep each split doing real work (>= 256 tokens)
-        per = min(4, max_blocks)
-    n = -(-max_blocks // per)
-    return n, per
+def decode_splits(max_blocks: int, per: int = 4):
+    """(number of splits, key blocks per split). The size of a split is fixed: if it depended on how many tokens the
+    step computes, a token's rounding would too, and so the output on the drafts and on the other requests. Fewer,
+    longer splits for more tokens were not faster."""
+    return -(-max_blocks // per), per
 
 
 def gate_view(qkv: DeviceTensor, H, Hkv, D):

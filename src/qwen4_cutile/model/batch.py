@@ -31,6 +31,7 @@ class SeqInput:
     snapshot: tuple[int, int] | None = None  # prefill only: (prefix snapshot row or -1, token offset 0 < o <= n)
     next_tokens: list[int] | None = None  # prefill only: the tokens expected to follow in the next step (a hint:
                                           # Qwen4 reads their n-gram rows while this step runs)
+    spare: int = -1            # verify only (decode, n > 1): a free state slot, which takes a copy of the recurrent state
 
 
 class ForwardBatch:
@@ -44,7 +45,7 @@ class ForwardBatch:
     A decode-path sequence with n > 1 tokens (a speculative verify) gets n - 1 GDN
     backup rows, consecutive from its seq_info backup column: row j holds the state
     after its first j + 1 tokens, so any rejected suffix can be rolled back (see
-    kernels/gdn.py). Rows are numbered in sequence order.
+    kernels/gdn.py and Qwen4Model.rollback). Rows are numbered in sequence order.
 
     A prefill sequence with a snapshot writes its GDN state after `offset` tokens to that row of the
     prefix cache's snapshot tensors (Qwen4Model.step's `snapshots`). Row -1 only rounds the state
@@ -57,7 +58,7 @@ class ForwardBatch:
         tiles, decode, logit_rows, logit_meta = [], [], [], []
         self.num_backups = 0
         self.prefill_blocks = set()   # KV blocks prefill attention reads (for the host tier's staging)
-        self.host_backups = {}      # slot -> its first backup row (verifying sequences)
+        self.host_backups = {}      # slot -> (its first backup row, its spare slot) (verifying sequences)
         self.has_snapshot = self.snap_round = False
         max_blocks = pad16(max(len(s.block_table) for s in seqs))
         B = len(seqs)
@@ -78,7 +79,7 @@ class ForwardBatch:
             bak = -1
             if is_decode and n > 1:
                 bak, self.num_backups = self.num_backups, self.num_backups + n - 1
-                self.host_backups[s.slot] = bak
+                self.host_backups[s.slot] = bak, s.spare
             sn, off = s.snapshot or (-1, 0)
             if s.snapshot is not None:
                 assert not is_decode and 0 < off <= n
@@ -86,7 +87,7 @@ class ForwardBatch:
                 self.has_snapshot |= sn >= 0
             seq_info.append((s.slot, row, n, bak, sn, off))
             if is_decode:
-                gdn_decode.append((s.slot, row, n, bak, len(self.host_backups) - 1))
+                gdn_decode.append((s.slot, row, n, bak, s.spare))
                 for j in range(n):
                     decode.append((row + j, s.start_pos + j + 1, b))
             else:

@@ -76,13 +76,21 @@ CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*",
 class HTTPServer:
     def __init__(self, routes: dict[tuple[str, str], Handler]):
         self.routes = routes
+        self.writers: set[asyncio.StreamWriter] = set()      # of the open connections
 
     async def serve(self, host: str, port: int):
+        """Serve until cancelled (Ctrl+C), then cut off the open connections, also those with a request in progress.
+        asyncio's own Server.serve_forever would wait for the clients to close them, and many keep idle ones."""
         server = await asyncio.start_server(self._conn, host, port, limit=MAX_BODY)
-        async with server:
-            await server.serve_forever()
+        try:
+            await asyncio.get_running_loop().create_future()
+        finally:
+            server.close()
+            for writer in self.writers:
+                writer.transport.abort()     # (close would wait until the client has read everything)
 
     async def _conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.writers.add(writer)
         try:
             while True:
                 req = await self._read_request(reader, writer)
@@ -96,6 +104,7 @@ class HTTPServer:
         except Exception:  # noqa: BLE001
             log.exception("connection error")
         finally:
+            self.writers.discard(writer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -146,6 +155,9 @@ class HTTPServer:
         try:
             status, keep, error = await self._handle(req, writer)
             return keep
+        except asyncio.CancelledError:      # cut off by Ctrl+C
+            status = 499
+            raise
         finally:
             peer = writer.get_extra_info("peername")
             peer = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) else "-"

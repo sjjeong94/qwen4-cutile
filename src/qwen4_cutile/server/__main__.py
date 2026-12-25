@@ -15,6 +15,14 @@ from qwen4_cutile.server.http import HTTPServer
 from qwen4_cutile.server.openai_api import OpenAIAPI, generation_defaults
 
 
+async def serve(server: HTTPServer, engine: Engine, host: str, port: int):
+    """Until Ctrl+C. The engine stops before the event loop, to which it delivers the output of requests in progress."""
+    try:
+        await server.serve(host, port)
+    finally:
+        engine.shutdown()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="qwen4-cutile", description="OpenAI-compatible Qwen4 server (cuTile kernels)")
     p.add_argument("--model", default="models/Qwen4-35B-A3B", help="model directory")
@@ -91,11 +99,9 @@ def main(argv=None):
     api = OpenAIAPI(engine, name, ChatTemplate.from_file(tokenizer_dir(args.model)), sampling_defaults=defaults)
     log.info("serving %s on http://%s:%d/v1", name, args.host, args.port)
     try:
-        asyncio.run(HTTPServer(api.routes()).serve(args.host, args.port))
+        asyncio.run(serve(HTTPServer(api.routes()), engine, args.host, args.port))
     except KeyboardInterrupt:
         pass
-    finally:
-        engine.shutdown()
 
 
 if __name__ == "__main__":

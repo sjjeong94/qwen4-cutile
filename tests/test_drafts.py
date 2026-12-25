@@ -135,6 +135,30 @@ class DraftsTest(FakeEngineTest):
         self.e._preempt = lambda r: self.fail("preempted")
         self.run_all([self.request([1] * 60, 100), self.request([2], 64)])
 
+    def test_prompt_with_one_token_left(self):
+        """The engine's own _draft, with an MTP that is right or wrong. A prompt of a full step and one token has nothing
+        after its first step that a draft could follow: this failed, and ended all other requests as well."""
+        class Batch(list):
+            padded_tokens = 16
+        m = self.engine()
+        e, room = self.e, 32
+        del e._draft
+        e.config.max_num_batched_tokens, e.draft_head, m.experts = room, None, SimpleNamespace(maintain=lambda: None)
+
+        def mtp_step(batch, cache, hidden, rows, head):
+            running = {r.slot: r for r in e.running}
+            ids = [running[s.slot].all_ids + running[s.slot].drafts for s in batch if s.logit_rows]
+            return SimpleNamespace(logits=[next_token(x) if self.rng.random() < 0.8 else 1 for x in ids], hidden=None)
+        m.mtp_step, m.read_ahead = mtp_step, lambda cache, items: self.assertTrue(all(t for _, t in items))
+        e._greedy_p = lambda logits, n, ids: [(t, 0.9) for t in logits[:n]]
+        step = m.step
+        m.step = lambda *a, **k: SimpleNamespace(**vars(step(*a, **k)), hidden=None)
+        with mock.patch.object(E, "ForwardBatch", lambda seqs, bs: Batch(seqs)), mock.patch.object(E, "_padded"):
+            for n in (1, 2, 31, 32, 33, 34, 63, 64, 65, 66, 97, 129):
+                self.run_all([self.request([7] * n, 20)])
+                self.run_all([self.request([7] * k, 40) for k in (5, n, 3)], [0, 3, 3])
+        self.assertGreater(e.stats["spec_accepted"], 200)
+
     def test_extra_slots(self):
         for seqs, extra in ((1, 2), (2, 2), (8, 8), (12, 4), (16, 0), (64, 0)):
             self.engine(seqs)

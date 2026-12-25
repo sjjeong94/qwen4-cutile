@@ -509,11 +509,12 @@ def _moe_align_decode(IDX, EXP, ROWS, POS, n_pairs: int, P: ct.Constant[int], K:
 
 
 def moe_align_decode(idx: DeviceTensor, n_pairs: int, rows: DeviceTensor, K: int, BM: int = 16):
-    """idx [P] expert of each pair (P = padded tokens * K) -> (exp [P] per tile, pos [P] row of each
-    pair); rows [P * BM] gets the token of every used row (the others keep what they held: rows must
-    start as valid token indices, e.g. zeros)."""
-    P = idx.shape[0]
-    exp, pos = DeviceTensor.empty((P,), "i32"), DeviceTensor.empty((P,), "i32")
+    """idx [N] expert of each pair (N = padded tokens * K) -> (exp [N] per tile, pos [N] row of each
+    pair), both only written for as many pairs as the kernel compares; rows [N * BM] gets the token of
+    every used row (the others keep what they held: rows must start as valid token indices, e.g. zeros)."""
+    N = idx.shape[0]
+    P = 64 if n_pairs <= 64 < N else N      # every pair with every other: 9.5 us for 128 pairs, 6.3 for up to 64
+    exp, pos = DeviceTensor.empty((N,), "i32"), DeviceTensor.empty((N,), "i32")
     launch(_moe_align_decode, 1, idx, exp, rows, pos, n_pairs, P, K, BM)
     return exp, pos
 

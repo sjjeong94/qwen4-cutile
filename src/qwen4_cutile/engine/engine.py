@@ -317,6 +317,10 @@ class Engine:
                                            self.config.block_size), self.cache)
         lg = pre.logits
         self.model.forward(ForwardBatch([SeqInput([5], 70, slot, blocks)], self.config.block_size), self.cache)
+        if spare >= 0:      # a few prompt tokens beside a request that decodes, together more than 8
+            prompt = SeqInput(list(range(100, 109)), 0, spare, blocks[-1:])
+            self.model.forward(ForwardBatch([SeqInput([5], 71, slot, blocks), prompt], self.config.block_size), self.cache)
+            self.cache.reset_slot(spare)
         P = lg.shape[0]
         out = DT.empty((P,), "i32")
         for temp, top_p, top_k in [(0.0, 1.0, 0), (0.7, 0.9, 20)]:
@@ -346,7 +350,7 @@ class Engine:
         log.info("warmup %.1fs", time.perf_counter() - t)
 
     # Kernels have variants for ranges of tokens per step. The longest also takes the sparse attention path
-    # (from about 2050 tokens on).
+    # (from about 2050 tokens on), with both kernels for prefill.
     WARMUP_TOKENS = (30, 60, 100, 200, 300, 600, 2400)
 
     def _warmup_sizes(self, slot: int, spare: int):
@@ -841,7 +845,8 @@ class Engine:
             m = r.num_cached - start                     # positions committed this step
             if m <= 0:
                 continue
-            want = r.num_cached == r.num_tokens - 1
+            # (with one token left of a prompt there is no output yet that a draft could follow)
+            want = r.num_cached == r.num_tokens - 1 and len(r.output_ids) > 0
             # row p pairs the hidden state at p with the token at p + 1
             seqs.append(self._seq(r, r.ids(start + 1, start + m + 1), start, decode=bool(r.verify) or None,
                                   logit_rows=int(want)))

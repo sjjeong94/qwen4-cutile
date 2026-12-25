@@ -145,7 +145,7 @@ class Qwen4KernelTest(unittest.TestCase):
     def test_moe_align_decode(self):
         """Pairs grouped by expert in order of first use, one BM-row tile each, unused tiles -1."""
         K, BM, T = 8, 16, 16
-        for nT in (1, 3, 16):
+        for nT in (1, 3, 8, 9, 16):       # (up to 8 tokens are compared among 64 pairs, more among 128)
             idx = np.zeros(T * K, np.int32)
             for t in range(nT):   # distinct experts per token, overlapping across tokens
                 idx[t * K : (t + 1) * K] = rng.choice(20, K, replace=False)
@@ -154,7 +154,7 @@ class Qwen4KernelTest(unittest.TestCase):
             exp, pos, rows = exp.numpy(), pos.numpy(), rows.numpy()
             uniq = list(dict.fromkeys(idx[: nT * K].tolist()))
             np.testing.assert_array_equal(exp[: len(uniq)], uniq)
-            self.assertTrue((exp[len(uniq):] == -1).all())
+            self.assertTrue((exp[len(uniq) : nT * K] == -1).all())
             for i in range(nT * K):
                 g, o = divmod(pos[i], BM)
                 self.assertEqual(exp[g], idx[i])

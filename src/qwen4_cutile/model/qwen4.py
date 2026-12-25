@@ -179,14 +179,15 @@ def dequantize_expert(arrays: dict, i: int, e: int):
     arrays: ExpertStore.host (packed bf16 scales) or open_expert_cache (f32 scales, rounded here)."""
     def deq(p, sc):
         sc = np.asarray(sc)
-        sc = Q.unpack_scales(sc if sc.dtype == np.int32 else Q.pack_scales(sc))
-        b = np.asarray(p).astype(np.int16)
-        n, k2 = b.shape
-        lo = ((b & 15) - 8).reshape(n, k2 // G4, G4)
-        hi = ((b >> 4) - 8).reshape(n, k2 // G4, G4)
-        s = sc.T.reshape(n, -1, 1)                             # [N, K/G, 1]
-        w = np.stack([lo * s[:, 0::2], hi * s[:, 1::2]], axis=2)   # [N, K/2G, 2, G]
-        return bf16_to_f32(f32_to_bf16(w.reshape(n, -1).astype(np.float32)))
+        sc = Q.unpack_scales(sc if sc.dtype == np.int32 else Q.pack_scales(sc)).T       # [N, K/G]
+        n, k2 = p.shape
+        w = np.empty((n, 2 * k2), np.float32)
+        for r in range(0, n, 64):       # (64 rows stay in the CPU's cache: 5 ms per expert, all at once 17)
+            b = np.asarray(p[r : r + 64]).reshape(-1, k2 // G4, 1, G4)
+            x = np.concatenate([b & 15, b >> 4], axis=2).astype(np.float32) - 8         # [R, K/2G, 2, G]
+            x *= sc[r : r + 64].reshape(len(b), -1, 2, 1)
+            w[r : r + 64] = bf16_to_f32(f32_to_bf16(x.reshape(len(b), -1)))
+        return w
     a = arrays
     return deq(a["gu_p"][i, e], a["gu_s"][i, e]), deq(a["dn_p"][i, e], a["dn_s"][i, e])
 
@@ -1046,15 +1047,10 @@ class Qwen4Cache:
 
 class _DecodeGraph:
     """Input buffers of one captured decode step (see Qwen4Model._graph_step)."""
-    ARRAYS = ("tokens", "positions", "slot_mapping", "tok_info", "seq_info", "gdn_decode", "decode_info",
-              "logit_rows", "block_tables", "tok_seq")
 
     def __init__(self, batch: ForwardBatch, emb: np.ndarray, ngram: dict):
-        self.batch = copy.copy(batch)   # same counts; the arrays below replace the batch's own
-        for name in self.ARRAYS:
-            src = getattr(batch, name)
-            if src is not None:
-                setattr(self.batch, name, DT.empty(src.shape, src.dtype))
+        self.batch = copy.copy(batch)   # same counts, but arrays of its own
+        self.batch.place(DT.empty(batch.arrays.shape, "i32"))
         T = batch.padded_tokens
         self.staging, self._bufs = {}, []
         self.emb = self._input("emb", (T, emb.shape[1]))
@@ -1070,10 +1066,8 @@ class _DecodeGraph:
 
     def feed(self, batch: ForwardBatch, emb: np.ndarray, ngram: dict):
         """Copy this step's arrays and host lookups into the input buffers (on the stream, before the graph)."""
-        for name in self.ARRAYS:
-            src = getattr(batch, name)
-            if src is not None:
-                getattr(self.batch, name).copy_(src)
+        assert batch.layout == self.batch.layout
+        self.batch.arrays.copy_(batch.arrays)
         n = len(emb)
         for key, rows, dst in [("emb", emb, self.emb)] + [(i, ngram[i], self.ngram[i]) for i in ngram]:
             st = self.staging[key]
@@ -1147,11 +1141,16 @@ class Qwen4Model:
     def host_tier_bytes(cfg: Qwen4Config, block_size: int, mtp: bool, blocks: int, kv_dtype: str = "bf16") -> int:
         return HostTier.gpu_bytes(cfg, block_size, mtp, blocks, kv_dtype)
 
+    @property
+    def _selects_from(self) -> int:
+        """The first position whose query has more complete key groups than the indexer budget (the ones before it see
+        every key)."""
+        G = self.cfg.indexer_group
+        return (self.cfg.indexer_budget // G + 1) * G - 1
+
     def _sparse(self, batch: ForwardBatch) -> bool:
-        """Does any query of the step have more complete key groups than the indexer budget? (Else
-        every key is selected: the selection is skipped.)"""
-        c = self.cfg
-        return (batch.max_pos + 1) // c.indexer_group > c.indexer_budget // c.indexer_group
+        """Does any query of the step see a selection of the keys? (Else the selection is skipped.)"""
+        return batch.max_pos >= self._selects_from
 
     def forward(self, batch: ForwardBatch, cache: Qwen4Cache, return_hidden: bool = False):
         res = self.step(batch, cache, collect=return_hidden)
@@ -1297,11 +1296,13 @@ class Qwen4Model:
         return out
 
     def _decode_plan(self, batch: ForwardBatch, max_blocks: int | None = None):
-        """max_blocks: plan for up to this many KV blocks (a graph serves every context up to it)."""
+        """How decode attention over all keys is split, and its workspace, which grows with the context; a step that sees
+        a selection of the keys needs neither. max_blocks: plan for up to this many KV blocks (a graph serves every
+        context up to it)."""
         c = self.cfg
         H, Hkv, D = c.num_attention_heads, c.num_key_value_heads, c.head_dim
         splits, ws = (1, 0), None
-        if batch.decode_info is not None:
+        if batch.decode_info is not None and not self._sparse(batch):
             splits = attention.decode_splits(max_blocks or batch.max_decode_blocks)
             if splits[0] > 1:
                 G, Bp, Sp = H // Hkv, pad16(batch.num_decode), pad16(splits[0])
@@ -1335,9 +1336,8 @@ class Qwen4Model:
         staged = None
         if tier and batch.prefill_blocks:
             staged = tier.stage(i, tier.runs(batch.prefill_blocks))
-        prefill = lambda **kw: attention.attention_prefill(
-            q, kc, vc, gate, attn, batch.block_tables, batch.prefill_tiles, D ** -0.5, BQ=PREFILL_BQ,
-            mask_group=c.indexer_group, host=staged or host, **kw)
+        prefill = lambda f, **kw: f(q, kc, vc, gate, attn, batch.block_tables, batch.prefill_tiles, D ** -0.5,
+                                    host=staged or host, **kw)
         sel = None
         if self._sparse(batch):
             budget = c.indexer_budget // c.indexer_group
@@ -1347,11 +1347,15 @@ class Qwen4Model:
                                           G=c.indexer_group, prefill_tiles=batch.prefill_tiles,
                                           decode_info=batch.decode_info, BQ=PREFILL_BQ, parts=parts, mask_rows=rows,
                                           out=sel)
-                if tiles:
-                    prefill(mask=mask, n_tiles=tiles, tile0=tile0, mask_row0=row0)
+                for t0, nt, selects in batch.tile_runs(tile0, tiles, self._selects_from):
+                    if selects:
+                        prefill(attention.attention_prefill_sparse, n_tiles=nt, tile0=t0, mask=mask, mask_row0=row0,
+                                budget=budget, mask_group=c.indexer_group)
+                    else:
+                        prefill(attention.attention_prefill, n_tiles=nt, tile0=t0)
                 del mask
         elif batch.prefill_tiles is not None:
-            prefill(n_tiles=batch.num_prefill_tiles)
+            prefill(attention.attention_prefill, n_tiles=batch.num_prefill_tiles)
         if batch.decode_info is not None and sel:   # only the selected keys are read
             attention.attention_decode_sparse(q, kc, vc, gate, attn, batch.block_tables, batch.decode_info, *sel,
                                               D ** -0.5, batch.num_decode, group=c.indexer_group, host=host)
@@ -1747,7 +1751,7 @@ class Qwen4Model:
     def _graph_step(self, batch: ForwardBatch, cache: Qwen4Cache, emb: np.ndarray, ngram: dict) -> StepResult:
         """A decode step as one CUDA graph launch (instead of ~950 kernel launches from Python).
 
-        One graph per (tokens, sequences, block table width, sparse attention): which tokens belong to which
+        One graph per (tokens, sequences, block table width, sparse attention, no logits): which tokens belong to which
         sequence is in the arrays. Every graph records the addresses of the same
         cache and weights and of its own input buffers, and they share one arena for temporaries
         (graphs never run at the same time). The batch's arrays and the host lookups are copied into
@@ -1756,7 +1760,7 @@ class Qwen4Model:
         if self._graph_cache is not cache:   # graphs hold the cache's addresses: new cache, new graphs
             self._graphs.clear()
             self._graph_cache = cache
-        key = batch.num_tokens, batch.num_seqs, batch.block_tables.shape, self._sparse(batch)
+        key = batch.num_tokens, batch.num_seqs, batch.block_tables.shape, self._sparse(batch), batch.logit_rows is None
         bak = self._backups(cache, batch)
         g = self._graphs.get(key)
         if g is None:

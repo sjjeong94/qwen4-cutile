@@ -2,6 +2,7 @@
 forward step processes (any mix of prefill chunks, decodes and speculative verifies)."""
 
 from dataclasses import dataclass
+from itertools import groupby
 
 import numpy as np
 
@@ -109,33 +110,50 @@ class ForwardBatch:
         self.max_decode_blocks = max_dec_blocks
         self.padded_tokens, self.padded_seqs = pad16(row), pad16(B)
 
-        def up(rows, width=None):
-            n = pad16(len(rows))
-            a = np.zeros((n,) if width is None else (n, width), np.int32)
-            if rows:
-                a[: len(rows)] = rows
-            # H2D from pageable memory is staged before the call returns, so no sync needed
-            return DT.from_numpy(a, sync=False)
-
-        self.tokens = up(tokens)
-        self.positions = up(positions, 3)
-        self.slot_mapping = up(slots)
-        self.tok_info = up(tok_info, 2)
-        self.tok_seq = up(tok_seq, 2)    # (block table row, position) per token (Qwen4's indexer)
         self.max_pos = max(p for _, p in tok_seq)
-        self.seq_info = up(seq_info, 6)
         gdn_prefill, chunks = gdn.chunk_table(gdn_prefill)
-        self.gdn_prefill = up(gdn_prefill, 7) if gdn_prefill else None
-        self.gdn_chunks = up(chunks, 2) if chunks else None
         self.num_gdn_chunks = len(chunks)
+        self.host_tiles = tiles
         self.mask_parts = self._mask_parts(tiles, decode, max_blocks * block_size // 4)
-        self.gdn_decode = up(gdn_decode, 5) if gdn_decode else None
         self.num_gdn_prefill, self.num_gdn_decode = len(gdn_prefill), len(gdn_decode)
-        self.prefill_tiles = up(tiles, 4) if tiles else None
-        self.decode_info = up(decode, 3) if decode else None
-        self.logit_rows = up(logit_rows) if logit_rows else None
         self.num_logit_rows = len(logit_rows)
-        self.block_tables = DT.from_numpy(bt, sync=False)
+        self._upload(tokens=(tokens, None), positions=(positions, 3), slot_mapping=(slots, None), tok_info=(tok_info, 2),
+                     tok_seq=(tok_seq, 2),     # (block table row, position) per token (Qwen4's indexer)
+                     seq_info=(seq_info, 6), gdn_prefill=(gdn_prefill, 7), gdn_chunks=(chunks, 2),
+                     gdn_decode=(gdn_decode, 5), prefill_tiles=(tiles, 4), decode_info=(decode, 3),
+                     logit_rows=(logit_rows, None), block_tables=(bt, max_blocks))
+
+    def _upload(self, **tables):
+        """Make each (rows, width; None: 1-D) a GPU array of that name, or None if there are no rows. They are parts of one
+        buffer (self.arrays): one copy, which takes half the time of ten small ones."""
+        self.layout, size = {}, 0                      # name -> (offset, shape), in elements
+        for name, (rows, width) in tables.items():
+            n = pad16(len(rows)) if len(rows) else 0
+            self.layout[name] = size, (n,) if width is None else (n, width)
+            size += -(-n * (width or 1) // 64) * 64    # (each starts at a multiple of 256 bytes)
+        host = np.zeros(size, np.int32)
+        for (rows, width), (at, shape) in zip(tables.values(), self.layout.values()):
+            if shape[0]:
+                host[at : at + len(rows) * (width or 1)].reshape(-1, *shape[1:])[:] = rows
+        # H2D from pageable memory is staged before the call returns, so no sync needed
+        self.place(DT.from_numpy(host, sync=False))
+
+    def place(self, arrays: DT):
+        """Take the arrays from this buffer (see _upload)."""
+        self.arrays = arrays
+        for name, (at, shape) in self.layout.items():
+            strides = (1,) if len(shape) == 1 else (shape[1], 1)
+            setattr(self, name, arrays.as_strided(shape, strides, at) if shape[0] else None)
+
+    def tile_runs(self, first: int, n: int, pos: int) -> list[tuple[int, int, bool]]:
+        """Prefill tiles first .. first + n - 1 in runs of those with a query at position `pos` or later and of the
+        others: [(first tile, tiles, whether they have one)]."""
+        out = []
+        for far, run in groupby(self.host_tiles[first : first + n], lambda t: t[3] + t[2] > pos):
+            k = len(list(run))
+            out.append((first, k, far))
+            first += k
+        return out
 
     @staticmethod
     def _mask_parts(tiles, decode, groups) -> list[tuple]:

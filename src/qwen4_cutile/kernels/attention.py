@@ -9,6 +9,7 @@ Layouts
 
 import cuda.tile as ct
 
+from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.tensor import DeviceTensor
 
@@ -55,16 +56,22 @@ def _nvfp4_pack(x):
 
 
 @ct.function
+def _kv_stored(Cache, index, shape):
+    """A tile of a KV cache: fp8 as bf16, NVFP4 as it is stored."""
+    x = ct.load(Cache, index, shape=shape)
+    if Cache.dtype == ct.uint8:
+        return ct.bitcast(x, ct.float8_e4m3fn).astype(ct.bfloat16)
+    return x
+
+
+@ct.function
 def _kv_load(Cache, index, shape):
     if Cache.dtype == ct.int8:
         b, h, j = index
         R, D = shape[2], shape[3]
-        return _nvfp4_unpack(ct.load(Cache, (b, h, j, 0), shape=(1, 1, R, D // 2)).reshape((R, D // 2)),
-                             ct.load(Cache, (b, h, j, 8), shape=(1, 1, R, D // 16)).reshape((R, D // 16))).reshape(shape)
-    x = ct.load(Cache, (*index, 0), shape=shape)
-    if Cache.dtype == ct.uint8:
-        return ct.bitcast(x, ct.float8_e4m3fn).astype(ct.bfloat16)
-    return x
+        return _nvfp4_unpack(_kv_stored(Cache, (b, h, j, 0), (1, 1, R, D // 2)).reshape((R, D // 2)),
+                             _kv_stored(Cache, (b, h, j, 8), (1, 1, R, D // 16)).reshape((R, D // 16))).reshape(shape)
+    return _kv_stored(Cache, (*index, 0), shape)
 
 
 @ct.function
@@ -199,16 +206,14 @@ def qk_norm_rope_store(qkv, positions, slot_mapping, q_norm_w, k_norm_w, inv_fre
 
 
 @ct.kernel(occupancy=2)
-def _attn_prefill(Q, Kc, Vc, KH, VH, G, Out, BT, TI, MASK, scale: float, NG: int, t0: int, m0: int,
+def _attn_prefill(Q, Kc, Vc, KH, VH, G, Out, BT, TI, scale: float, NG: int, t0: int,
                   BQ: ct.Constant[int], BS: ct.Constant[int], D: ct.Constant[int],
                   GQA: ct.Constant[int], BK: ct.Constant[int], GATED: ct.Constant[bool], WIN: ct.Constant[int],
-                  SPARSE: ct.Constant[bool], KG: ct.Constant[int], HOSTED: ct.Constant[bool]):
+                  HOSTED: ct.Constant[bool]):
     """One block per (query tile from t0 on, head). Keys and values are read in BK-row slices of the BS-row cache
     blocks. Small tiles (BQ = BK = 32, D = 256) keep two blocks per SM; tiles run last-first, so the
     longest (latest queries) start first and the short ones fill the tail.
-    GATED: multiply by sigmoid(G) (Qwen3.5); WIN: a query at p sees keys in (p - WIN, p].
-    SPARSE: also only the keys whose group (KG positions) has MASK[query row, group] set (Qwen4's
-    indexer, kernels/indexer.py; its rows start at query row m0); key slices no query of the tile selected are skipped."""
+    GATED: multiply by sigmoid(G) (Qwen3.5); WIN: a query at p sees keys in (p - WIN, p]."""
     ti = t0 + ct.num_blocks(0) - 1 - ct.bid(0)
     h = ct.bid(1)
     seq = ct.load(TI, (ti, 0), shape=())
@@ -225,29 +230,20 @@ def _attn_prefill(Q, Kc, Vc, KH, VH, G, Out, BT, TI, MASK, scale: float, NG: int
     l = ct.zeros((BQ, 1), ct.float32)
     acc = ct.zeros((BQ, D), ct.float32)
     R = BS // BK
-    Ms = MASK.slice(0, q0 - m0, q0 - m0 + qlen) if SPARSE else MASK
     for j in range(ct.maximum(pos0 - WIN + 1, 0) // BK, (pos0 + qlen + BK - 1) // BK):
         kpos = (j * BK + ct.arange(BK, dtype=ct.int32)).reshape((1, BK))
         ok = (kpos <= qpos) & (kpos > qpos - WIN)
-        go = True
-        if SPARSE:
-            # one load per tile, each group's flag repeated KG times: a gather per (query, key) took 45% of
-            # the kernel's time. (ct.where, not a broadcast sum: `flag + zeros` gave some rows wrong flags.)
-            sel = ct.load(Ms, (0, j), shape=(BQ, BK // KG), padding_mode=ZERO).reshape((BQ, BK // KG, 1)) > 0
-            go = ct.sum(ct.where(sel, 1, 0)) > 0
-            ok = ok & (ct.where(sel, ct.ones((BQ, BK // KG, KG), ct.int32), 0).reshape((BQ, BK)) > 0)
-        if go:
-            blk = ct.load(BT, (seq, j // R), shape=())
-            k = _kv_tile(Kc, KH, NG, blk, kvh, j % R, (1, 1, BK, D), HOSTED).reshape((BK, D))
-            s = ct.mma(q, ct.transpose(k), ct.zeros((BQ, BK), ct.float32)) * scale
-            s = ct.where(ok, s, NEG)
-            m_new = ct.maximum(m, ct.max(s, axis=1, keepdims=True))
-            p = ct.exp(s - m_new)
-            alpha = ct.exp(m - m_new)
-            l = l * alpha + ct.sum(p, axis=1, keepdims=True)
-            v = _kv_tile(Vc, VH, NG, blk, kvh, j % R, (1, 1, BK, D), HOSTED).reshape((BK, D))
-            acc = ct.mma(p.astype(ct.bfloat16), v, acc * alpha)
-            m = m_new
+        blk = ct.load(BT, (seq, j // R), shape=())
+        k = _kv_tile(Kc, KH, NG, blk, kvh, j % R, (1, 1, BK, D), HOSTED).reshape((BK, D))
+        s = ct.mma(q, ct.transpose(k), ct.zeros((BQ, BK), ct.float32)) * scale
+        s = ct.where(ok, s, NEG)
+        m_new = ct.maximum(m, ct.max(s, axis=1, keepdims=True))
+        p = ct.exp(s - m_new)
+        alpha = ct.exp(m - m_new)
+        l = l * alpha + ct.sum(p, axis=1, keepdims=True)
+        v = _kv_tile(Vc, VH, NG, blk, kvh, j % R, (1, 1, BK, D), HOSTED).reshape((BK, D))
+        acc = ct.mma(p.astype(ct.bfloat16), v, acc * alpha)
+        m = m_new
 
     o = acc / l
     if GATED:
@@ -256,6 +252,122 @@ def _attn_prefill(Q, Kc, Vc, KH, VH, G, Out, BT, TI, MASK, scale: float, NG: int
         o = o.astype(ct.bfloat16).astype(ct.float32) * (1.0 / (1.0 + ct.exp(-g)))
     Os = Out.slice(0, q0, q0 + qlen)
     ct.store(Os, (0, h, 0), tile=o.reshape((BQ, 1, D)).astype(Out.dtype))
+
+
+# Prefill attention where each query sees a selection of the keys (Qwen4's indexer, kernels/indexer.py). A tile of 32
+# queries together selects most of a long prompt, so only SQ neighbouring queries share the keys that any of them
+# selected, which are listed first.
+SQ = 4        # queries per block: 8 read fewer keys, but took 165 ms instead of 93 (see below), 2 took 135
+NGC = 8       # groups of keys per tile (4 or 16: slower)
+
+
+@ct.kernel
+def _shared_keys(MASK, BT, TI, AT, SEES, CNT, t0: int, m0: int, BQ: ct.Constant[int], SQ: ct.Constant[int],
+                 BS: ct.Constant[int], KG: ct.Constant[int], BC: ct.Constant[int]):
+    """Block b: SQ queries of prefill tile t0 + b // (BQ // SQ) (MASK's first row: query m0). AT[b, :CNT[b]]: where the
+    groups of KG keys that one or more of them see lie in the KV cache (cache block * (BS // KG) + group within it), in the
+    order of their positions. Bit i * KG + r of SEES[b, j]: query i sees key r of the group."""
+    b = ct.bid(0)
+    ti = t0 + b // (BQ // SQ)
+    sub = b % (BQ // SQ)
+    seq = ct.load(TI, (ti, 0), shape=())
+    q0 = ct.load(TI, (ti, 1), shape=())
+    qlen = ct.load(TI, (ti, 2), shape=())
+    pos = ct.load(TI, (ti, 3), shape=()) + sub * SQ
+    n = 0
+    if sub * SQ < qlen:
+        M = MASK.slice(0, q0 - m0, q0 - m0 + qlen)       # (rows past the tile's last query: no flags)
+        i = ct.arange(SQ, dtype=ct.int32).reshape((SQ, 1))
+        R = BS // KG
+        for c in range((pos + SQ - 1) // KG // BC + 1):
+            g = c * BC + ct.arange(BC, dtype=ct.int32).reshape((1, BC))
+            seen = ct.minimum(ct.maximum(pos + i + 1 - g * KG, 0), KG)       # keys up to the query's own position
+            flags = ct.load(M, (sub, c), shape=(SQ, BC), padding_mode=ZERO).astype(ct.int32)
+            keys = ct.bitwise_lshift(ct.bitwise_lshift(ct.ones((SQ, BC), ct.int32), seen) - 1, i * KG)
+            sees = ct.sum(ct.where(flags > 0, keys, 0), axis=0, keepdims=True)
+            take = sees > 0
+            blk = ct.load(BT, (seq, c), shape=(1, BC // R), padding_mode=ZERO).reshape((BC // R, 1))
+            at = (ct.where(ct.ones((BC // R, R), ct.int32) > 0, blk, 0) * R).reshape((1, BC)) + g % R
+            j = n + ct.cumsum(ct.where(take, 1, 0), axis=1) - 1
+            ct.scatter(AT, (b, j), at, mask=take)
+            ct.scatter(SEES, (b, j), sees, mask=take)
+            n = n + ct.sum(ct.where(take, 1, 0))
+    ct.store(CNT, (b,), tile=n)
+
+
+@ct.function
+def _group(Cache, Host, NG, at, x, kvh, R, c, KG, W: ct.Constant[int], HOSTED: ct.Constant[bool]):
+    """[KG, W]: the group of keys (or values) at[x], columns c * W to (c + 1) * W of its rows (see _kv_stored)."""
+    a = ct.extract(at, (x,), shape=(1,)).reshape(())
+    if HOSTED:
+        if a // R < NG:
+            y = _kv_stored(Cache, (a // R, kvh, a % R, c), (1, 1, KG, W))
+        else:
+            y = _kv_stored(Host, (a // R - NG, kvh, a % R, c), (1, 1, KG, W))
+        return y.reshape((KG, W))
+    return _kv_stored(Cache, (a // R, kvh, a % R, c), (1, 1, KG, W)).reshape((KG, W))
+
+
+@ct.function
+def _eight(Cache, Host, NG, at, kvh, R, c, KG, W: ct.Constant[int], HOSTED: ct.Constant[bool]):
+    g = lambda x: _group(Cache, Host, NG, at, x, kvh, R, c, KG, W, HOSTED)
+    two = lambda x: ct.cat((g(x), g(x + 1)), axis=0)
+    four = lambda x: ct.cat((two(x), two(x + 2)), axis=0)
+    return ct.cat((four(0), four(4)), axis=0)
+
+
+@ct.function
+def _groups(Cache, Host, NG, at, kvh, R, KG, D: ct.Constant[int], HOSTED: ct.Constant[bool]):
+    """[8 * KG, D] bf16: the keys (or values) of the 8 groups at[8]. A tile load per group: gathering the rows one by one
+    took three times as long. (NVFP4 is unpacked for all of them at once: 163 ms instead of 278, see below.)"""
+    if Cache.dtype == ct.int8:
+        return _nvfp4_unpack(_eight(Cache, Host, NG, at, kvh, R, 0, KG, D // 2, HOSTED),
+                             _eight(Cache, Host, NG, at, kvh, R, 8, KG, D // 16, HOSTED))
+    return _eight(Cache, Host, NG, at, kvh, R, 0, KG, D, HOSTED)
+
+
+@ct.kernel(occupancy=8)      # 4: 166 ms instead of 93 for 4,096 queries (10 layers) at 28K tokens, 2: 203
+def _attn_prefill_sparse(Q, Kc, Vc, KH, VH, G, Out, TI, AT, SEES, CNT, scale: float, NG: int, t0: int,
+                         BQ: ct.Constant[int], SQ: ct.Constant[int], BS: ct.Constant[int], D: ct.Constant[int],
+                         GQA: ct.Constant[int], KG: ct.Constant[int], NGC: ct.Constant[int], GATED: ct.Constant[bool],
+                         HOSTED: ct.Constant[bool]):
+    """Block (b, KV head): the SQ queries of _shared_keys' block b with all heads of that KV head, over the keys listed
+    for them."""
+    b = ct.bid(0)
+    kvh = ct.bid(1)
+    cnt = ct.load(CNT, (b,), shape=())
+    if cnt > 0:
+        ti = t0 + b // (BQ // SQ)
+        sub = b % (BQ // SQ)
+        q0 = ct.load(TI, (ti, 1), shape=())
+        qlen = ct.load(TI, (ti, 2), shape=())
+        R0, CK, R = SQ * GQA, NGC * KG, BS // KG
+        q = ct.load(Q.slice(0, q0, q0 + qlen), (sub, kvh, 0), shape=(SQ, GQA, D), padding_mode=ZERO).reshape((R0, D))
+        bit = (ct.arange(SQ, dtype=ct.int32).reshape((SQ, 1, 1)) * KG + ct.arange(KG, dtype=ct.int32).reshape((1, 1, KG)))
+        m = ct.full((R0, 1), NEG, ct.float32)
+        l = ct.zeros((R0, 1), ct.float32)
+        acc = ct.zeros((R0, D), ct.float32)
+        for j in range((cnt + NGC - 1) // NGC):
+            real = j * NGC + ct.arange(NGC, dtype=ct.int32) < cnt
+            at = ct.where(real, ct.load(AT, (b, j), shape=(1, NGC)).reshape((NGC,)), 0)
+            sees = ct.where(real, ct.load(SEES, (b, j), shape=(1, NGC)).reshape((NGC,)), 0)
+            ok = ct.bitwise_and(ct.bitwise_rshift(sees.reshape((1, NGC, 1)), bit), 1).reshape((SQ, 1, CK))
+            ok = ct.where(ok > 0, ct.ones((SQ, GQA, CK), ct.int32), 0).reshape((R0, CK)) > 0
+            k = _groups(Kc, KH, NG, at, kvh, R, KG, D, HOSTED)
+            s = ct.mma(q, ct.transpose(k), ct.zeros((R0, CK), ct.float32)) * scale
+            s = ct.where(ok, s, NEG)
+            m_new = ct.maximum(m, ct.max(s, axis=1, keepdims=True))
+            p = ct.exp(s - m_new)
+            alpha = ct.exp(m - m_new)
+            l = l * alpha + ct.sum(p, axis=1, keepdims=True)
+            v = _groups(Vc, VH, NG, at, kvh, R, KG, D, HOSTED)
+            acc = ct.mma(p.astype(ct.bfloat16), v, acc * alpha)
+            m = m_new
+        o = acc / l
+        if GATED:
+            g = ct.load(G.slice(0, q0, q0 + qlen), (sub, kvh, 0), shape=(SQ, GQA, D), padding_mode=ZERO)
+            o = o.astype(ct.bfloat16).astype(ct.float32) * (1.0 / (1.0 + ct.exp(-g.reshape((R0, D)).astype(ct.float32))))
+        ct.store(Out.slice(0, q0, q0 + qlen), (sub, kvh, 0), tile=o.reshape((SQ, GQA, D)).astype(Out.dtype))
 
 
 @ct.kernel
@@ -478,19 +590,36 @@ PREFILL_BQ = 32   # query rows per prefill tile (callers build tile_info with th
 
 
 def attention_prefill(q, k_cache, v_cache, gate, out, block_tables, tile_info, scale, BQ=PREFILL_BQ, n_tiles=None,
-                      BK=32, window=None, mask=None, mask_group=4, host=None, tile0=0, mask_row0=0):
+                      BK=32, window=None, host=None, tile0=0):
     """tile_info: int32 [NT, 4] = (seq_row, q_start, q_len<=BQ, pos_of_first_q).
-    gate: [T, H, D] output gates (sigmoid) or None; window: sliding window length or None;
-    mask: u8 [T, groups] key groups (of mask_group positions) each query may see, or None (all).
-    tile0, mask_row0: compute n_tiles tiles from tile0 on; the mask's first row is query row mask_row0.
+    gate: [T, H, D] output gates (sigmoid) or None; window: sliding window length or None.
+    tile0: compute n_tiles tiles from this one on.
     host: (keys, values) of the blocks beyond the caches' own; read many times, so they should be on the GPU."""
     T, H, D = q.shape
     Hkv, BS = k_cache.shape[1], k_cache.shape[2]
     assert BS % BK == 0
     KH, VH, NG = _host(host, k_cache, v_cache)
     launch(_attn_prefill, (n_tiles or tile_info.shape[0], H), q, k_cache, v_cache, KH, VH,
-           q if gate is None else gate, out, block_tables, tile_info, q if mask is None else mask, scale, NG, tile0,
-           mask_row0, BQ, BS, D, H // Hkv, BK, gate is not None, window or NO_WINDOW, mask is not None, mask_group,
+           q if gate is None else gate, out, block_tables, tile_info, scale, NG, tile0,
+           BQ, BS, D, H // Hkv, BK, gate is not None, window or NO_WINDOW, host is not None)
+
+
+def attention_prefill_sparse(q, k_cache, v_cache, gate, out, block_tables, tile_info, scale, mask, n_tiles, budget,
+                             mask_group=4, host=None, tile0=0, mask_row0=0):
+    """attention_prefill where the queries see only some of the keys: the time depends on how many, and hardly on the
+    length of the context. mask: u8 [rows, groups] key groups (of mask_group positions) that each query sees, at most
+    budget and the last, incomplete one; its first row is query row mask_row0."""
+    T, H, D = q.shape
+    Hkv, BS = k_cache.shape[1], k_cache.shape[2]
+    n = n_tiles * (PREFILL_BQ // SQ)
+    cap = pad16(SQ * budget + -(-SQ // mask_group) + 1)      # (SQ positions lie in that many groups)
+    at, sees = DeviceTensor.empty((pad16(n), cap), "i32"), DeviceTensor.empty((pad16(n), cap), "i32")
+    cnt = DeviceTensor.empty((pad16(n),), "i32")
+    launch(_shared_keys, n, mask, block_tables, tile_info, at, sees, cnt, tile0, mask_row0, PREFILL_BQ, SQ, BS,
+           mask_group, 1024)
+    KH, VH, NG = _host(host, k_cache, v_cache)
+    launch(_attn_prefill_sparse, (n, Hkv), q, k_cache, v_cache, KH, VH, q if gate is None else gate, out, tile_info,
+           at, sees, cnt, scale, NG, tile0, PREFILL_BQ, SQ, BS, D, H // Hkv, mask_group, NGC, gate is not None,
            host is not None)
 
 
@@ -500,7 +629,8 @@ def attention_decode(q, k_cache, v_cache, gate, out, block_tables, decode_info, 
 
     splits = (n_splits, blocks_per_split); with n_splits > 1 the KV range is split across blocks
     (flash-decoding) using `workspace` = (M [Bp, Hkv, Sp, G], L same, O [Bp, Hkv, Sp, G, D]) f32.
-    mask: as in attention_prefill; host: as in attention_decode_sparse.
+    mask: u8 [T, groups] key groups (of mask_group positions) each token may see, or None (all); host: as in
+    attention_decode_sparse.
     """
     T, H, D = q.shape
     Hkv, BS = k_cache.shape[1], k_cache.shape[2]

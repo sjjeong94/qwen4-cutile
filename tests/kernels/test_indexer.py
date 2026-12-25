@@ -161,13 +161,52 @@ class IndexerTest(unittest.TestCase):
         bt = np.zeros((16, nblk), np.int32)
         bt[0] = np.arange(nblk)
         tiles = np.array([(0, o, min(32, n - o), start + o) for o in range(0, n, 32)], np.int32)
+        args = (DT.zeros((n + 3, H, D), "bf16"), DT.zeros(v.shape, "bf16"), up(v), None)
         out = DT.zeros((n + 3, H, D), "bf16")
-        attention.attention_prefill(DT.zeros((n + 3, H, D), "bf16"), DT.zeros(v.shape, "bf16"), up(v), None, out,
-                                    up(bt, "i32"), up(tiles, "i32"), 1.0, mask=up(mask, "u8"), n_tiles=len(tiles))
+        attention.attention_prefill_sparse(*args, out, up(bt, "i32"), up(tiles, "i32"), 1.0, up(mask, "u8"), len(tiles), NG)
         self.assertLess(np.abs(out.numpy()[:n] - want[:, None]).max(), 5e-4)    # one wrong key: 2e-3
 
+    def test_shared_keys(self):
+        """The keys that 4 queries see together, for tiles of two sequences, some with fewer than 32 or 4 queries."""
+        from qwen4_cutile.kernels import attention
+        SQ, nblk = attention.SQ, 72
+        NG = nblk * BS // G
+        tiles, row = [], 5                             # (sequence, first row, rows, first position)
+        for seq, start, n in ((0, 4090, 70), (2, 4001, 33), (2, 100, 2), (0, 0, 7)):
+            tiles += [(seq, row + o, min(32, n - o), start + o) for o in range(0, n, 32)]
+            row += n
+        bt = rng.integers(0, 5000, (16, nblk)).astype(np.int32)
+        mask = np.zeros((row + 11, NG), np.uint8)
+        for seq, q0, n, pos in tiles:
+            for i in range(n):
+                near = rng.integers(0, (pos + i) // G + 1, 300)       # clustered, as real selections are, and others
+                mask[q0 + i, np.unique(np.concatenate([near[:20], near[0] // 2 + np.arange(30)]))] = 1
+                mask[q0 + i, (pos + i + 1) // G :] = 1
+        mask[row:] = 1                                 # rows of no query
+        for t0, m0 in ((0, 0), (2, 40)):
+            nt, cap = len(tiles) - t0, SQ * 64
+            n = nt * (32 // SQ)
+            at, sees = DT.zeros((n, cap), "i32"), DT.zeros((n, cap), "i32")
+            cnt = DT.zeros((n,), "i32")
+            dev.launch(attention._shared_keys, n, up(mask[m0:], "u8"), up(bt, "i32"), up(np.array(tiles, np.int32), "i32"),
+                       at, sees, cnt, t0, m0, 32, SQ, BS, G, 1024)
+            at, sees, cnt = at.numpy(), sees.numpy(), cnt.numpy()
+            for b in range(n):
+                seq, q0, qlen, pos = tiles[t0 + b // (32 // SQ)]
+                first = b % (32 // SQ) * SQ
+                want = {}                              # group -> bits
+                for i in range(first, min(qlen, first + SQ)):
+                    for p in range(pos + i + 1):
+                        if mask[q0 + i, p // G]:
+                            want[p // G] = want.get(p // G, 0) | 1 << ((i - first) * G + p % G)
+                groups = sorted(want)
+                self.assertEqual(cnt[b], len(groups))
+                R = BS // G
+                self.assertEqual(at[b, : cnt[b]].tolist(), [bt[seq, g // R] * R + g % R for g in groups])
+                self.assertEqual(sees[b, : cnt[b]].tolist(), [want[g] for g in groups])
+
     def test_sparse_attention(self):
-        """Prefill and decode attention with a random group mask against numpy."""
+        """Prefill and decode attention with a random group mask, and prefill over all keys, against numpy."""
         from qwen4_cutile.kernels import attention
         H, Hkv, D, S = 16, 2, 256, 300
         blocks = rng.permutation(16)[:16]
@@ -183,21 +222,28 @@ class IndexerTest(unittest.TestCase):
             mask[p, p // G:] = 1    # own group on, as the indexer does
         bf = lambda x: DT.from_numpy(x, "bf16").numpy().astype(np.float64)
         qb, kb, vb = bf(q), bf(k), bf(v)
-        want = np.zeros((S, H, D))
+        want, full = np.zeros((S, H, D)), np.zeros((S, H, D))
         for p in range(S):
-            sel = np.nonzero(mask[p, np.arange(p + 1) // G])[0]
-            for h in range(H):
-                sc = kb[sel, h // (H // Hkv)] @ qb[p, h] / np.sqrt(D)
-                w = np.exp(sc - sc.max())
-                want[p, h] = (w / w.sum()) @ vb[sel, h // (H // Hkv)]
+            for out, sel in ((want, np.nonzero(mask[p, np.arange(p + 1) // G])[0]), (full, np.arange(p + 1))):
+                for h in range(H):
+                    sc = kb[sel, h // (H // Hkv)] @ qb[p, h] / np.sqrt(D)
+                    w = np.exp(sc - sc.max())
+                    out[p, h] = (w / w.sum()) @ vb[sel, h // (H // Hkv)]
         bt = np.zeros((16, 16), np.int32)
         bt[0] = blocks
         args = (up(q), up(kc), up(vc), None)
-        out = DT.zeros((S + 4, H, D), "bf16")   # padded like a batch
         tiles = np.array([(0, o, min(32, S - o), o) for o in range(0, S, 32)], np.int32)
-        attention.attention_prefill(*args, out, up(bt, "i32"), up(tiles, "i32"), D ** -0.5, mask=up(mask, "u8"))
-        got = out.numpy()[:S].astype(np.float64)
-        self.assertLess(np.abs(got - want).max(), 0.03)
+        for sparse in (False, True):
+            out = DT.zeros((S + 4, H, D), "bf16")   # padded like a batch
+            if sparse:                              # in two parts, as past 128K tokens: the second mask starts at row 128
+                for t0, nt, row0 in ((0, 4, 0), (4, len(tiles) - 4, 128)):
+                    attention.attention_prefill_sparse(*args, out, up(bt, "i32"), up(tiles, "i32"), D ** -0.5,
+                                                       up(mask[row0:], "u8"), nt, NG, tile0=t0, mask_row0=row0)
+            else:
+                attention.attention_prefill(*args, out, up(bt, "i32"), up(tiles, "i32"), D ** -0.5)
+            got = out.numpy().astype(np.float64)
+            self.assertLess(np.abs(got[:S] - (want if sparse else full)).max(), 0.03, sparse)
+            self.assertFalse(got[S:].any())
         # decode: the last 16 positions as 16 one-token "sequences" of the same table
         n = 16
         di = np.array([(S - n + j, S - n + j + 1, 0) for j in range(n)], np.int32)

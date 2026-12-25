@@ -14,8 +14,7 @@ import unittest
 
 import numpy as np
 
-MODEL = os.environ.get("SERVE_QWEN4_MODEL", "models/Qwen4-35B-A3B")
-LONG = "bench/results/qwen4-golden-long.npz"
+from tests.test_qwen4_model import MODEL, text_ids
 
 
 def cos_rows(a, b):
@@ -72,10 +71,9 @@ class Qwen4PrefixTest(unittest.TestCase):
         self.assertGreater(c.min(), 0.999)
         self.assertGreaterEqual(same, 0.95)
 
-    @unittest.skipUnless(os.path.exists(LONG), "no long prompt")
     def test_sparse(self):
-        """~2400 tokens (the indexer selects past 2051), snapshot at 2304 after a 2048-token chunk."""
-        ids = np.load(LONG)["ids"].tolist()
+        """2400 tokens (the indexer selects past 2051), snapshot at 2304 after a 2048-token chunk."""
+        ids = text_ids(2400)
         blocks = [int(b) for b in np.random.default_rng(2).permutation(48)[:40]]
         c, same = self.resume(ids, 2304, blocks)
         print(f"\nprefix 2304/{len(ids)}: cosine min {c.min():.6f}, argmax agree {same:.3f}")

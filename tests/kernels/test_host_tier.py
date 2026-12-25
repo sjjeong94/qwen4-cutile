@@ -111,11 +111,13 @@ class HostTierTest(unittest.TestCase):
                 attention.qk_norm_rope_store(up(qkv), up(pos, "i32"), up(slots, "i32"), DT.zeros((D,), "bf16"),
                                              DT.zeros((D,), "bf16"), DT.zeros((128,), "f32"), q, k, v, 0.0, H, Hkv, D, 256,
                                              host=host)
-            out = []
-            for m in (None, up(mask, "u8")):
-                o = DT.zeros((S, H, D), "bf16")
-                attention.attention_prefill(q, k, v, None, o, up(bt, "i32"), tiles, D ** -0.5, mask=m, host=host)
-                out.append(o.numpy(raw=True))
+            o = DT.zeros((S, H, D), "bf16")
+            attention.attention_prefill(q, k, v, None, o, up(bt, "i32"), tiles, D ** -0.5, host=host)
+            out = [o.numpy(raw=True)]
+            o = DT.zeros((S, H, D), "bf16")
+            attention.attention_prefill_sparse(q, k, v, None, o, up(bt, "i32"), tiles, D ** -0.5, up(mask, "u8"),
+                                               tiles.shape[0], mask.shape[1], host=host)
+            out.append(o.numpy(raw=True))
             last = up(q.numpy()[S - n :].repeat(4, 0)[:16])
             for splits in ((1, 0), (6, 8)):
                 ws = [DT.empty((16, Hkv, 16, 4, *x), "f32") for x in ((), (), (D,))]

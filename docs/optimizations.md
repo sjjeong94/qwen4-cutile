@@ -63,6 +63,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [Split-K GEMM for hyper-connections](#split-k-gemm) | decode | 31.5 -> 5.3 us per GEMM |
 | [More blocks for the hyper-connection kernels](#hyper-connection-kernels) | decode | 16.1 -> 15.3 ms per one-token step |
 | [Three more fused kernels](#smaller-kernel-choices) | decode | 1 request: 118 -> 121 tok/s |
+| [One upload per step](#cuda-graphs), [fewer pairs to group](#grouping-by-expert) | decode | 1 request: 131.5 -> 134.5 tok/s |
 | [Copy each missing expert once, some a layer ahead](#missing-experts) | prefill | 1K prompt: 0.71 -> 0.54 s; 8K prompt: 3.7 -> 3.1 s |
 | [Keep only the experts a prompt uses often](#which-experts-stay-cached) | prefill, decode after it | 8K prompt: 8.5-9.1 -> 5.3-5.5 s; decode after 512 tokens: 84 -> 100 tok/s |
 | [int8 activations](#int8-activations) | prefill | 8K prompt: 2.8 -> 2.0 s; four int4 weights unpacked per operation: a layer's expert GEMMs 5.1 -> 4.0 ms |
@@ -70,6 +71,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [N-gram rows read ahead](#6-host-lookups) | prefill, 1 request | 8K prompt: 5.0 -> 4.3 s; decode +3% to +6% |
 | [Attention over selected keys only](#5-attention-and-long-contexts) | long contexts | 0.17 -> 0.04 ms per layer at 30K tokens |
 | [Faster key selection, one mask load per tile](#selecting-the-keys) | prompts over 2K tokens | 28K prompt: 12.2 -> 11.0 s; 126K: 90.9 -> 76.8 s, decode after it: 38 -> 46 tok/s |
+| [Queries that share their keys](#queries-that-share-their-keys) | prompts over 4K tokens | 28K prompt: 7.6 -> 6.2 s; 126K: 55.7 -> 34.8 s |
 | [Prefix caching](#prefix-caching) | multi-turn chat | second turn over 30K tokens: 0.22 s to first token |
 | [Answers in the prefix cache](#answers) | multi-turn chat | first token after an answer of 300 tokens: 140 -> 59 ms; 1,200 tokens: 290 -> 86 ms |
 | [Conversations replace their own entries](#which-entry-goes) | several conversations | 8 at once: 272 -> 113 ms to the first token, 260 -> 327 tok/s |
@@ -122,7 +124,8 @@ for them, with bit-identical results.
   streams, the outputs of the PLE layers. The expert GEMMs write their output over their gathered input
   rows. For a 4,096-token chunk the peak fell from 868 to 564 MB in the MTP pass, and from 859 to 529 MB in
   the main layers.
-- **Decode graphs.** At most 32 are kept (`MAX_GRAPHS`), and their attention workspace is in the shared arena.
+- **Decode graphs.** At most 32 are kept (`MAX_GRAPHS`), and their attention workspace is in the shared arena. (Only
+  steps that read all keys get one: it grows with the context, and for 60K tokens it did not fit into the arena.)
   Each took about 11 MB, without a limit: a server that saw many combinations of batch size and context length
   could run out of memory (estimated, not reproduced). Now all of them take about 80 MB.
 - **Reserve** (`_plan_offload_model`; since then most of it [holds experts](#memory-that-is-only-sometimes-used)): 0.3 GiB + 170 KB per token of `--max-num-batched-tokens`, instead of
@@ -274,7 +277,8 @@ was another 2-4% faster with 8 and 16 requests and equal with 4. The last row us
   weights are read once per tile and not once per token.
 - **Decode steps with several tokens**: `moe_align_decode` does the grouping on the GPU, without a
   synchronization. A 3-token verify step has 24 (token, expert) pairs but only about 17 distinct experts
-  per layer.
+  per layer. The kernel compares every pair with every other: 64 pairs suffice for up to 8 tokens and take 6.3 us
+  per layer, 128 took 9.5.
 
 ## 3. Decode
 
@@ -293,6 +297,8 @@ single launch.
 - Graphs record addresses, so inputs are copied into fixed buffers and temporaries come from a bump
   allocator (`Arena`) that all graphs share.
 - The results are bit-identical to eager execution.
+- **One upload.** The ten small arrays that describe a step are parts of one buffer. To build them takes 40 instead of
+  87 us, and one copy instead of ten puts them in a graph's buffers: 3 instead of 32 us.
 
 ### Speculative decoding with MTP
 
@@ -586,7 +592,8 @@ incomplete group.
 - **Decode gathers only the selected keys** (`attention_decode_sparse`). The selection is spread over
   nearly all KV blocks, so skipping unselected blocks saved nothing; reading a list of keys did. One
   token at 30K context: 0.17 -> 0.04 ms per layer.
-- **Prefill masks**, and skips slices of 32 keys that no query of the tile selected.
+- **In prefill, 4 neighbouring queries share the keys that any of them selected**
+  ([below](#queries-that-share-their-keys)). Before the selection starts, 32 queries at a time read all keys.
 - **Prefill scores are GEMMs** over 32 queries x 64 groups instead of per-token kernels. A 2048-token
   chunk at 30K context: 36 -> 7.8 ms per layer, selection included.
 - **No sort**: the 512th best score is searched on the scores' bits ([below](#selecting-the-keys)).
@@ -600,8 +607,9 @@ In long prompts, two kernels spent most of their time on the selection rather th
   the token 33 times. In real prompts the threshold lies within about two octaves of the largest score, so the
   search starts there and counts 8 thresholds per pass. When at most 1,024 groups are left, they are gathered
   and searched alone: about 4 passes. Same groups, ties included; if ties leave more, it works as before.
-- **The mask in `_attn_prefill`** was gathered per (query, key) and took 45% of the kernel. Now a tile loads its 32 x 8
-  group flags at once and repeats each for the group's 4 keys. Attention over a 28K prompt: 2.36 -> 1.90 s.
+- **The mask of prefill attention** was gathered per (query, key) and took 45% of the kernel. One load per tile instead
+  made attention over a 28K prompt 1.90 instead of 2.36 s. (That kernel has made way for the one
+  [below](#queries-that-share-their-keys).)
 - **Scores of 1,024 tokens at a time** (`mask_parts` in `model/batch.py`), as fast as 4,096 at once with a
   quarter of the memory: 134 MB instead of 537 MB at 128K tokens. The memory plan now counts what grows
   with `--max-model-len`.
@@ -620,8 +628,55 @@ In long prompts, two kernels spent most of their time on the selection rather th
 text was found at every length.
 
 Two results against larger changes. Leaving out the softmax's exponentials altogether, which is what
-FlashAttention-4 speeds up on data center GPUs, makes this kernel 0.6% faster. FlashAttention-4 itself (4.0.0b45)
-takes 11.8 ms for 2,048 queries over 26K keys without a mask, this kernel 12.5 ms.
+FlashAttention-4 speeds up on data center GPUs, makes `_attn_prefill` 0.6% faster. FlashAttention-4 itself (4.0.0b45)
+takes 11.8 ms for 2,048 queries over 26K keys without a mask, `_attn_prefill` 12.5 ms.
+
+### Queries that share their keys
+
+Code: `_shared_keys` and `_attn_prefill_sparse` in `kernels/attention.py`.
+
+Attention is fast when many queries use each key that is read. Prefill used to compute 32 neighbouring queries at a time
+and to skip slices of 32 keys that none of them selected. But every query selects its own 512 groups, so a tile of 32
+read more and more: 6 times the keys of one query at 12K tokens of context, 11.5 times at 61K.
+
+Now a block has 4 queries, with all 8 heads that use the same keys. Together 4 queries select 1.6 to 1.9 times the
+groups of one, however long the context is. A small kernel first lists these groups, with a bit for each (query, key).
+
+| Attention over 4,096 tokens (10 layers) | Before | Now |
+|---|---|---|
+| after 4K tokens of context | 147 ms | 82 ms |
+| 12K | 305 ms | 90 ms |
+| 28K | 433 ms | 89 ms |
+| 61K | 709 ms | 107 ms |
+| 118K | 1,064 ms | 118 ms |
+
+| Time to first token | Before | Now |
+|---|---|---|
+| 8,188 tokens | 1.79 s | 1.71 s |
+| 16,000 | 3.85 s | 3.46 s |
+| 28,000 | 7.58 s | 6.18 s |
+| 126,000 (`--max-model-len 131072`) | 55.7 s | 34.8 s |
+| 250,000 (`--kv-offload --max-model-len 262144`) | 178 s | 110 s |
+
+- **A tile load per group.** An earlier attempt with a list of keys gathered them row by row, which took three times as
+  long, and was dropped.
+- **8 blocks per SM**: 93 ms per 4,096 tokens at 28K, with 4 blocks 166. The kernel for 32 queries is fastest with 2.
+- **NVFP4 is unpacked for 8 groups at once**: 163 ms, one group at a time 278.
+- 2 or 8 queries per block and 4 or 16 groups per tile were slower.
+- **Which tiles**: all with a query that sees a selection, from 2,052 tokens on. Up to 3K tokens both ways take the same time.
+
+The sums are rounded in another order, so the output is not bit-identical. The likelihood of the next token stays the
+same, and the distributions move less than with prompt chunks of 2,048 instead of 4,096 tokens (28K tokens, 1,536
+positions each):
+
+| | Loss (NLL) | KL divergence | KL of the other chunk size |
+|---|---|---|---|
+| English | 1.081 (+0.001 +- 0.004) | 0.010 | 0.013 |
+| Code | 0.753 (-0.003 +- 0.003) | 0.006 | 0.009 |
+| Korean | 3.188 (-0.002 +- 0.005) | 0.011 | 0.015 |
+
+Numbers hidden in long documents are found as often: 114 of 120 in English at 100K tokens (before 112), 103 of 120 in
+Korean at 72K (103), and 33 of 40 at 250K (34).
 
 ### Contexts beyond the GPU
 
@@ -641,17 +696,16 @@ Measured with documents of this length in which 40 numbers were hidden, asked fo
 
 | | 250K tokens (`--max-model-len 262144`) | 510K tokens (`524288`) |
 |---|---|---|
-| Time to first token | 202 s | 579 s |
-| Asked again (prefix cache) | 0.4 s | 0.7 s |
-| Decode | 50 tok/s | 42 tok/s |
-| Numbers found | 36 of 40 | 36 of 40 |
+| Time to first token | 110 s | 260 s |
+| Asked again (prefix cache) | 0.3 s | 0.6 s |
+| Decode | 58 tok/s | 56 tok/s |
+| Numbers found | 33 of 40 | 35 of 40 |
 | Host memory for KV | 3.7 GB | 7.4 GB |
-| Expert slots (7,099 by default) | 6,367 | 6,088 |
+| Expert slots (7,767 by default) | 7,323 | 7,043 |
 
-(Times and speeds were measured with 165 more expert slots, before 0.25 GiB more was set aside for safety.)
-
-Keeping the blocks on the host costs 11% of the time to the first token and 14% of the decode speed at 126K tokens
-(fp8 in both places, same output tokens). The misses are mostly numbers of a similarly named object; at 97K tokens
+Keeping the blocks on the host cost 11% of the time to the first token and 14% of the decode speed at 126K tokens
+(fp8 in both places, same output tokens). Since then everything but the copies got faster: 126K tokens take 44 s, and
+35 s with the blocks on the GPU in bf16. The misses are mostly numbers of a similarly named object; at 97K tokens
 bf16 on the GPU misses some as well (131 of 144 found, fp8 133).
 
 fp8 against bf16, both on the GPU, in Korean (an encyclopedia and novels): 101 and 102 of 120 numbers found in
@@ -681,8 +735,8 @@ shows what rounding alone does: the same model with prompt chunks of 512 instead
 Of 120 [similar facts](#similar-facts-in-long-documents) in two English documents (about 100K tokens) NVFP4 found 112,
 like bf16; of 120 in two Korean ones (72K) 100, bf16 103 (2 fixed, 5 broken).
 
-It is not faster. Unpacking makes prefill attention slower (4,096 tokens at 28K of context: 0.90 s, bf16 0.45 s, fp8
-0.76 s), and only bf16 blocks [hold experts](#kv-memory-as-expert-cache) while they are free.
+It is not faster. Unpacking makes prefill attention slower (4,096 tokens at 28K of context: 0.16 s, bf16 0.09 s, fp8
+0.10 s), and only bf16 blocks [hold experts](#kv-memory-as-expert-cache) while they are free.
 
 ### Similar facts in long documents
 
@@ -870,8 +924,8 @@ The defaults favor quality and one to a few requests.
 | `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
 | `--long-prompt-share 0.8` | long prompts matter more than the requests next to them (0.2: the other way round) | those get a fifth of the time while a long prompt is computed |
 | `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
-| `--max-model-len 131072` | prompts of up to 128K tokens | 77 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
-| `--kv-offload --max-model-len 524288` | prompts of up to 512K tokens | 7.4 GB more RAM (25 GB in all), ~10 minutes to the first token at 510K tokens; [see above](#contexts-beyond-the-gpu) |
+| `--max-model-len 131072` | prompts of up to 128K tokens | 35 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
+| `--kv-offload --max-model-len 524288` | prompts of up to 512K tokens | 7.4 GB more RAM (25 GB in all), 4.3 minutes to the first token at 510K tokens; [see above](#contexts-beyond-the-gpu) |
 | `--max-num-seqs 4` | few simultaneous requests: 160 more expert slots | requests beyond 4 wait |
 | `--prefix-cache-slots 16` | more than 8 conversations or system prompts in turn | 33 MB of RAM each |
 | `--no-answer-cache` | the same conversation has to give the same answer at temperature 0, whether it is cached or not | slower [first token](#answers) of the next turn |
@@ -909,12 +963,15 @@ Korean and code text:
 | Reading decode n-gram rows on background threads | decode about 5% slower, probably from competing for the GIL |
 | [Copies](#prompt-lookup) after matches of 3 or 4 tokens instead of 8 | code up to 4% faster, JSON 6 to 11% slower: after `"city":` a match says little about the next value. No gain either if three MTP drafts have to agree with them |
 | Other tiles or occupancy for the dense GEMMs, gate and up in blocks of their own, prefetching in the gate kernel | no gain |
+| Expert GEMMs that convert two weights per operation, or have one loop for hits and misses | no gain; the path for misses costs nothing (34.2 and 34.3 us) |
+| Short prompts as decode steps of 16 tokens, which need no copies | 64 tokens: 86 -> 146 ms |
+| Accepting drafts by the ratio of probabilities (speculative sampling) instead of comparing them with the sampled token | 0.656 instead of 0.642 accepted at temperature 1, 0.729 and 0.728 at 0.6; drafts drawn with the model's own noise: 0.657 and 0.659 |
+| The draft head in int4 | 126.7 -> 127.2 tok/s, at temperature 1 128.6 -> 128.4 |
 | Smaller prefill chunks, reading the n-gram rows with io_uring | no gain |
 | MTP passes as CUDA graphs | same bits, but only 0.17 ms (0.9%) per step: launching from Python (1.1 ms per step) mostly overlaps the GPU's work |
 | Launching decode kernels with programmatic dependent launch | 7% slower for all kernels (117 -> 108 tok/s), 1% slower for only the small ones |
 | Fusing the routing's top-k with the slot plan, and the DeltaNet convolution with its state update | 0.1% and 0% |
 | Copying a decode step's misses a layer ahead | the next router, applied to this layer's MoE input, names 44% of the misses in its first 8 guesses and 68% in 16, for 21 and 71 copies per step; with the state after this layer it is 72% in 8, but then only the attention's time is left for the copy |
-| Prefill attention over a packed list of the keys a tile selected | a tile reads 1.7 (12K tokens of context) to 2.2 times (28K) the keys it needs, but gathering them costs more: 0.44 -> 0.88 s per 4,096 tokens at 28K |
 | Dense weights in 6 bits | about 300 more expert slots (estimated), but KL 0.020 (English), 0.027 (code) and 0.064 (Korean) against int8, where rounding alone gives 0.010, 0.011 and 0.028; the same top token in 89% of the Korean positions |
 | One key selection for all MTP passes of a step | saves at most 0.1 ms of an 18.6 ms step at 32K tokens, and this checkpoint's configuration does not ask for it |
 | Sharing the draft head's rows with the full LM head (138 MB) | choosing whole tiles of tokens covers 80% instead of 97% of Korean output; reordering the head was estimated at under 1% |
@@ -931,7 +988,7 @@ better drafts would help most. The dense weights do not go below int8 without a 
 - **Many requests**: expert misses over PCIe. More cache slots help directly: 5% more gave 8 requests
   10%.
 - **PCIe itself**: the GPU can do 5.0 x8, but this board's slot is 4.0. On a board with 5.0 every miss would cost half.
-- **Prefill**: the GEMMs take about half of a chunk's GPU time, attention an eighth. Short prompts still wait
-  mostly for PCIe: fewer or smaller misses are what would help them. At 28K tokens of context,
-  attention and key selection add about a fifth. Copying in popular experts while idle would save 20 to 45 ms of a short
-  prompt (not done). N-gram rows that are not in the page cache yet cost more: 2,048 tokens take 0.80 instead of 0.46 s.
+- **Prefill**: the GEMMs take about half of a chunk's GPU time, attention and key selection a tenth at 28K tokens of
+  context and a sixth at 118K. Short prompts still wait mostly for PCIe: fewer or smaller misses are what would help
+  them. Copying in popular experts while idle would save 20 to 45 ms of a short prompt (not done). N-gram rows that are
+  not in the page cache yet cost more: 2,048 tokens take 0.80 instead of 0.46 s.

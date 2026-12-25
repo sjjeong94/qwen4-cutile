@@ -18,12 +18,22 @@ against the bf16 checkpoint is printed against the HF logits (bench/results/qwen
 import gc
 import os
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
 MODEL = os.environ.get("SERVE_QWEN4_MODEL", "models/Qwen4-35B-A3B")
 GOLDEN = "bench/results/qwen4-golden.npz"
 GOLDEN_LONG = "bench/results/qwen4-golden-long.npz"   # ~2400 tokens: past the indexer budget
+
+
+def text_ids(n):
+    """The first n tokens of a text of this repository."""
+    from tokenizers import Tokenizer
+
+    from qwen4_cutile.model.registry import tokenizer_dir
+    with open("docs/optimizations.md") as f:
+        return Tokenizer.from_file(str(tokenizer_dir(MODEL) / "tokenizer.json")).encode(f.read()).ids[:n]
 
 
 def cos(a, b):
@@ -77,6 +87,7 @@ class Qwen4ModelTest(unittest.TestCase):
             g["sparse"] += cls.run_seq([b], start=len(a), cache=cache, blocks=cls.SPARSE_BLOCKS, logits_all=True)
             g["sparse"] += [cls.run_seq([[t]], start=len(sparse_ids) - 3 + j, cache=cache, blocks=cls.SPARSE_BLOCKS)[0]
                             for j, t in enumerate(sparse_ids[-3:])]
+        g["attention"] = cls.run_attention()
         g["hf"] = []
         if os.path.exists(GOLDEN):
             z = np.load(GOLDEN)
@@ -119,6 +130,10 @@ class Qwen4ModelTest(unittest.TestCase):
             st = RefState()
             parts = [sparse_ids[:2048], sparse_ids[2048:-3]] + [[t] for t in sparse_ids[-3:]]
             r["sparse"] = [run(p, rt, st) for p, (_, rt) in zip(parts, g["sparse"])]
+        ref.cfg, st, r["attention"] = replace(ref.cfg, indexer_budget=256), RefState(), []
+        for part, layers in zip(cls.attention_parts(), g["attention"]):
+            r["attention"].append({i: ref.attention(i, x, st) for i, (x, _) in layers.items()})
+            st.pos += len(part)
         del ref, experts
 
     SPARSE_BLOCKS = tuple(int(b) for b in np.random.default_rng(1).permutation(48)[:40])
@@ -148,6 +163,33 @@ class Qwen4ModelTest(unittest.TestCase):
             lg, _ = cls.model.forward(b, cache, return_hidden=True)
             out.append((lg.numpy()[:rows], dict(cls.model._routes)))
             pos += len(chunk)
+        return out
+
+    @staticmethod
+    def attention_parts():
+        """Two prefill chunks and three decode steps."""
+        ids = text_ids(1000)
+        return [ids[:600], ids[600:-3]] + [[t] for t in ids[-3:]]
+
+    @classmethod
+    def run_attention(cls):
+        """{layer: (input, output)} of the attention layers for each of attention_parts. The queries from 259 on see 256
+        keys (64 groups) that the indexer selects."""
+        cfg, run, out = cls.model.cfg, cls.model._attention, []
+
+        def record(i, L, cache, h, batch, plan):
+            y = run(i, L, cache, h, batch, plan)
+            out[-1][i] = [t.numpy()[: batch.num_tokens] for t in (h, y)]
+            return y
+
+        cls.model.cfg, cls.model._attention = replace(cfg, indexer_budget=256), record
+        cache, pos = cls.new_cache(blocks=48), 0
+        for part in cls.attention_parts():
+            out.append({})
+            cls.run_seq([part], start=pos, cache=cache, blocks=cls.SPARSE_BLOCKS)
+            pos += len(part)
+        cls.model.cfg = cfg
+        del cls.model._attention      # (the method again)
         return out
 
     @staticmethod
@@ -199,6 +241,20 @@ class Qwen4ModelTest(unittest.TestCase):
     def test_chunked_prefill(self):
         cs = [self.check(g[0][0], r) for g, r in zip(self.gpu["chunked"], self.ref["chunked"])]
         print("\nchunked cosine:", " ".join(f"{c:.5f}" for c in cs))
+
+    def test_attention_layers(self):
+        """Attention with the indexer's selection, every layer with the input it had in the GPU model: errors do not add up
+        over the layers, so all tokens can be compared. (Up to 1.5% differ more than the others, because groups of keys
+        with nearly the same score changed places. With the mask of the next query it would be 75%.)"""
+        cs = []
+        for got, want in zip(self.gpu["attention"], self.ref["attention"]):
+            cs.append(np.array([[cos(a, b) for a, b in zip(got[i][1], want[i])] for i in got]))
+        for c in cs[:2]:
+            print(f"\nattention cosine: median {np.median(c):.5f}, below 0.998: {100 * np.mean(c < 0.998):.1f}%", end="")
+            self.assertGreater(np.median(c), 0.999)
+            self.assertLess(np.mean(c < 0.998), 0.05)
+        print(f"\nattention cosine, decode: min {np.min(cs[2:]):.5f}")
+        self.assertGreater(np.min(cs[2:]), 0.99)
 
     @unittest.skipUnless(os.path.exists(GOLDEN_LONG), "no long prompt (bench/qwen4_hf_stream.py golden --long-file)")
     def test_sparse_attention(self):

@@ -1,11 +1,14 @@
-"""Which captured decode graphs are kept (Qwen4Model._graph_step), with a fake device. Host only."""
+"""Which captured decode graphs are kept (Qwen4Model._graph_step), and the attention workspace they need
+(_decode_plan), with a fake device. Host only."""
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 
+from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.model import qwen4
 from qwen4_cutile.model.qwen4 import Qwen4Model
 
@@ -26,10 +29,11 @@ class DecodeGraphsTest(unittest.TestCase):
         m._body = mock.MagicMock(return_value=("logits", "hidden"))
         self.cache = object()
 
-    def step(self, n):
-        batch = SimpleNamespace(block_tables=np.zeros((16, 16)), padded_tokens=16, num_tokens=n, num_seqs=1)
+    def step(self, n, logits=True):
+        batch = SimpleNamespace(block_tables=np.zeros((16, 16)), padded_tokens=16, num_tokens=n, num_seqs=1,
+                                logit_rows=np.zeros(16) if logits else None)
         self.m._graph_step(batch, self.cache, None, {})
-        return self.m._graphs[next(k for k in self.m._graphs if k[0] == n)]
+        return self.m._graphs[next(k for k in self.m._graphs if k[0] == n and k[-1] == (not logits))]
 
     def test_captured_at_the_second_step(self):
         self.assertEqual(self.step(1), "seen")
@@ -37,6 +41,14 @@ class DecodeGraphsTest(unittest.TestCase):
         g.graph.launch.assert_called_once()
         self.assertIs(self.step(1), g)
         self.assertEqual(g.graph.launch.call_count, 2)
+
+    def test_steps_without_logits_have_their_own(self):
+        """A single token in the middle of a prompt."""
+        self.step(1)
+        g = self.step(1)
+        self.assertEqual(self.step(1, logits=False), "seen")
+        self.assertIsNot(self.step(1, logits=False), g)
+        self.assertIs(self.step(1), g)
 
     def test_the_least_recently_used_graph_makes_room(self):
         with mock.patch.object(Qwen4Model, "MAX_GRAPHS", 3):
@@ -54,6 +66,22 @@ class DecodeGraphsTest(unittest.TestCase):
                 self.assertIs(self.step(n), graphs[n])
             self.assertEqual(sum(g != "seen" for g in self.m._graphs.values()), 3)
             self.assertEqual(self.step(2), "seen")              # starts over
+
+
+class DecodePlanTest(unittest.TestCase):
+    def test_workspace_of_long_contexts(self):
+        """Only attention over all keys has a workspace. From about 60K tokens on it did not fit into the graphs' arena."""
+        m = Qwen4Model.__new__(Qwen4Model)
+        m.cfg = SimpleNamespace(num_attention_heads=16, num_key_value_heads=2, head_dim=256, indexer_budget=2048,
+                                indexer_group=4)
+        sizes = []
+        with mock.patch.object(qwen4.DT, "empty", lambda shape, dtype: sizes.append(4 * math.prod(shape))):
+            for tokens in (1, 2051, 2052, 60000, 126000, 500000):
+                sizes.clear()
+                batch = SimpleNamespace(decode_info=object(), num_decode=16, max_pos=tokens - 1)
+                (splits, _), ws = m._decode_plan(batch, pad16(-(-tokens // 64)))
+                self.assertEqual((splits > 1, bool(sizes), ws is not None), (tokens <= 2051,) * 3, tokens)
+                self.assertLess(sum(sizes), 8 * 2**20)
 
 
 if __name__ == "__main__":

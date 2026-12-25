@@ -1,5 +1,5 @@
 """KV blocks on the GPU and in host memory (TieredPool), what of the latter prefill copies (HostTier.runs), and how
-a step's selection is split for long contexts (ForwardBatch._mask_parts). Host only."""
+a step's selection and attention are split for long contexts (ForwardBatch._mask_parts, tile_runs). Host only."""
 import random
 import unittest
 from collections import Counter
@@ -76,6 +76,15 @@ class MaskPartsTest(unittest.TestCase):
                     at = [at[0] + p[1], at[1] + p[3], at[2] + p[5]]
                 self.assertEqual(at[0], r0 + nr)
             self.assertEqual(at, [row, len(tiles), len(decode)])
+
+    def test_tile_runs(self):
+        b = ForwardBatch.__new__(ForwardBatch)
+        tiles = [(8000, 32), (8160, 32), (8191, 32), (8192, 5), (0, 32), (32, 9), (90000, 32), (8191, 1), (8192, 1)]
+        b.host_tiles = [(0, 32 * i, n, p) for i, (p, n) in enumerate(tiles)]        # of several sequences
+        self.assertEqual(b.tile_runs(0, 9, 8192),
+                         [(0, 2, False), (2, 2, True), (4, 2, False), (6, 1, True), (7, 1, False), (8, 1, True)])
+        self.assertEqual(b.tile_runs(3, 4, 8192), [(3, 1, True), (4, 2, False), (6, 1, True)])
+        self.assertEqual(b.tile_runs(3, 0, 8192), [])
 
 
 if __name__ == "__main__":

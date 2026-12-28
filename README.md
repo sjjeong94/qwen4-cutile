@@ -37,6 +37,8 @@ the prompt), prefix caching, 32K context by default (tested up to 128K with
 - Decode, several requests: ~190 tok/s with 2, ~300 with 8
 - Time to first token: 0.3 s for 1,000 tokens, 1.7 s for 8,000
 - Next turn of a chat: 0.06 to 0.1 s to first token, 0.22 s over a 30K-token document, because of prefix caching
+- With at most 8 GB of the GPU's memory (`--gpu-memory-utilization 0.5`): the same output, ~77 tok/s for one request,
+  and 0.9 s to the first token for 1,000 tokens
 
 How it gets there, the settings that trade quality or latency for speed, and what did not work:
 [docs/optimizations.md](docs/optimizations.md). The GPU runtime APIs in use:
@@ -45,11 +47,13 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch
+uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_memory_limit tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
-# same output wherever the KV blocks are (~40 s each; one after the other, as an engine takes the whole GPU)
+# same output wherever the KV blocks are (~1 min each; one after the other, as an engine takes most of the GPU)
 uv run python -m unittest tests.test_kv_offload.KvOffloadTest
 uv run python -m unittest tests.test_kv_offload.KvOffloadNvfp4Test
+# with half of the GPU's memory: stays within it, and the output does not depend on what the memory holds (~1.5 min)
+uv run python -m unittest tests.test_small_cache
 ```
 
 ## Benchmarks

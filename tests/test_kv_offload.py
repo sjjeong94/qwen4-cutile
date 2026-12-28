@@ -1,7 +1,8 @@
 """--kv-offload with the real model: the output of a request, and of the next turn, which goes on from its last state,
 does not depend on where the KV blocks are (GPU, host memory, or some in each). The same format (fp8 or NVFP4) in both
-places, so that the values are the same. Skipped without the checkpoint. An engine takes the whole GPU: run each class
-in a process of its own."""
+places, so that the values are the same. And the buffers for the blocks in host memory are part of what
+--gpu-memory-utilization limits. Skipped without the checkpoint. Run each class in a process of its own: an engine keeps
+its memory."""
 import os
 import threading
 import unittest
@@ -9,6 +10,7 @@ import unittest
 from qwen4_cutile.engine.engine import Engine, EngineConfig
 from qwen4_cutile.engine.request import Request, SamplingParams
 from qwen4_cutile.runtime import device as dev
+from tests.test_small_cache import gpu_memory
 
 MODEL = os.environ.get("SERVE_QWEN4_MODEL", os.path.join(os.path.dirname(__file__), "..", "models", "Qwen4-35B-A3B"))
 SOURCE = os.path.join(os.path.dirname(__file__), "..", "src", "qwen4_cutile", "model", "qwen4.py")
@@ -20,7 +22,7 @@ class KvOffloadTest(unittest.TestCase):
 
     def test_same_tokens_wherever_the_blocks_are(self):
         engine = Engine(EngineConfig(MODEL, max_model_len=16384, num_kv_blocks=128, kv_cache_dtype=self.KV,
-                                     kv_offload=True, prefix_cache_slots=2))
+                                     kv_offload=True, prefix_cache_slots=2, gpu_memory_utilization=0.75))
         engine.start()
         pool, first = engine.pool, engine.config.num_kv_blocks
         with open(SOURCE) as f:
@@ -70,6 +72,11 @@ class KvOffloadTest(unittest.TestCase):
             pass
         self.assertEqual(len(pool), first + engine.config.num_host_kv_blocks)     # all given back
         dev.sync()
+        dev.device().set_current()
+        used, limit = gpu_memory(), 0.75 * engine._mem_info()[1] / 2**20
+        print(f"\n{used} MiB used, limit {limit:.0f}")
+        self.assertLess(used, limit)
+        self.assertGreater(used, limit - 512)              # (and it does not waste much of it)
 
 
 @unittest.skipUnless(os.path.isdir(MODEL), "no checkpoint")

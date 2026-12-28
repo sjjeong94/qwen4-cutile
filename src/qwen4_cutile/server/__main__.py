@@ -11,6 +11,7 @@ from pathlib import Path
 from qwen4_cutile.chat_template import ChatTemplate
 from qwen4_cutile.engine.engine import Engine, EngineConfig
 from qwen4_cutile.model.registry import tokenizer_dir
+from qwen4_cutile.server import logs
 from qwen4_cutile.server.http import HTTPServer
 from qwen4_cutile.server.openai_api import OpenAIAPI, generation_defaults
 
@@ -42,7 +43,9 @@ def main(argv=None):
     p.add_argument("--kv-offload", action="store_true",
                    help="keep the KV cache of long requests in host memory (fp8, or nvfp4 with --kv-cache-dtype nvfp4), for a --max-model-len that does not fit "
                         "on the GPU: 0.9 GB of RAM per 64K tokens")
-    p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    p.add_argument("--gpu-memory-utilization", type=float, default=None,
+                   help="share of the GPU's memory that the server uses at most, such as 0.5 (default: all that is free); "
+                        "with less memory fewer experts are on the GPU: slower, but the same output")
     p.add_argument("--prefix-cache-slots", type=int, default=8,
                    help="DeltaNet state snapshots kept for prefix caching, ~33 MB of RAM each with a bf16 state (0 disables)")
     p.add_argument("--no-answer-cache", action="store_true",
@@ -73,10 +76,11 @@ def main(argv=None):
     p.add_argument("--generation-config", choices=["auto", "none"], default="auto",
                    help="auto: requests that leave out temperature / top_p / top_k get the model's recommended "
                         "values from generation_config.json; none: OpenAI's defaults (1.0, 1.0, no top-k)")
-    p.add_argument("--log-level", default="info")
+    p.add_argument("--log-level", default="info",
+                   help="debug: also successful completions as HTTP requests, health checks and decode graph captures")
     args = p.parse_args(argv)
 
-    logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logs.setup(args.log_level)
     log = logging.getLogger("qwen4_cutile")
 
     engine = Engine(EngineConfig(
@@ -94,10 +98,10 @@ def main(argv=None):
     name = args.served_model_name or Path(args.model).resolve().name
     defaults = generation_defaults(args.model) if args.generation_config == "auto" else {}
     if defaults:
-        log.info("default sampling from generation_config.json: %s",
+        log.info("default sampling: %s (generation_config.json)",
                  ", ".join(f"{k}={v}" for k, v in defaults.items()))
     api = OpenAIAPI(engine, name, ChatTemplate.from_file(tokenizer_dir(args.model)), sampling_defaults=defaults)
-    log.info("serving %s on http://%s:%d/v1", name, args.host, args.port)
+    log.info("ready: %s on http://%s:%d/v1", name, args.host, args.port)
     try:
         asyncio.run(serve(HTTPServer(api.routes()), engine, args.host, args.port))
     except KeyboardInterrupt:

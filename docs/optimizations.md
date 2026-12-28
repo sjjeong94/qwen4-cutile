@@ -182,6 +182,9 @@ and 512 of the expert slots are therefore the same memory:
 - **No waiting.** Table updates, zeroing and KV writes are ordered on the compute stream, and copies of experts wait
   for the kernels before them. The slots that the GEMMs fill themselves ([below](#storing-misses-on-the-way)) are
   never shared ones, because the host learns what they hold only at the next step.
+- **Free blocks are not harmless.** The bytes of an expert can be infinite numbers when read as keys or values, and
+  0 * inf is NaN. So a kernel may read only blocks of its own sequence, also for keys that get no weight. (A first version
+  of `_attn_prefill_sparse` read block 0 for them: long prompts got wrong answers once an expert was there.)
 
 The GPU holds up to 7,099 experts instead of 6,587, and still 6,587 when the KV cache is full. Same output tokens in
 every row:
@@ -221,6 +224,39 @@ and `rollback` in `model/qwen4.py`, `delta_rule_replay` in `kernels/gdn.py`; `Pr
 | 8 requests | 231.5 tok/s | 246.1 tok/s |
 
 Same output tokens in every row.
+
+### Less GPU memory
+
+Code: `Engine._memory_limits`, `free_memory` in `runtime/device.py`, `ExpertStore.slots_in`.
+
+Without an option the server takes all free GPU memory but 0.3 GiB. `--gpu-memory-utilization 0.5` is the most it may use
+in all, here half of the GPU's memory. What other programs use does not count. Everything but the expert cache keeps its
+size, so there are fewer experts on the GPU and more reads over PCIe. The host still needs ~18 GB of RAM.
+
+| `--gpu-memory-utilization` | not given | 0.75 | 0.5 | 0.375 |
+|---|---|---|---|---|
+| Most memory used (limit), MiB | 15,440 | 11,786 (11,887) | 7,818 (7,925) | 5,866 (5,944) |
+| Experts on the GPU | 7,767 (74%) | 5,412 (52%) | 2,851 (27%) | 1,570 (15%) |
+| 1 request, greedy, tok/s | 135 | 115 | 77 | 43 |
+| 2 requests | 194 | 141 | 60 | 39 |
+| 8 requests | 303 | 116 | 54 | 40 |
+| Time to first token, 1,024 tokens | 0.27 s | 0.48 s | 0.89 s | 1.05 s |
+| 8,188 tokens | 1.71 s | 2.27 s | 3.13 s | 3.35 s |
+| 32,068 tokens | 7.5 s | 9.9 s | 13.3 s | 13.7 s |
+
+- **The output is the same**: the same tokens in every row, and the same log probabilities to the last bit for prompts of
+  30 to 12,000 tokens at 0.5 and without a limit.
+- **Several requests** need more different experts per step than fit into a small cache, and at 0.5 they are slower
+  together than one alone. There it helps to draft for a single request only (`--spec-max-batch 1`: 2 requests 71 instead
+  of 60 tok/s), and to let the others wait (`--max-num-seqs 2` as well: 8 requests 66 instead of 54).
+- **What counts** is what `nvidia-smi` shows for the process: the memory pool, and up to 206 MiB outside of it (the CUDA
+  context, the kernels' code, graphs), for which 256 MiB are set aside.
+- **The least** is what any step may need at once: the 512 slots that the KV cache may take back, 430 for the temporaries of
+  a prefill step, and 576 for decode steps and copies under way. That is 0.37 of this GPU. With less the server does not
+  start, and says how much is missing. At 0.371 the heaviest mixes (16 requests at once with prompts of 1 to 4,097 tokens,
+  4 with 5,000, one with 32,000) ran within the limit.
+- **Longer contexts** need more memory for keys and values. `--max-model-len 131072` works from 0.54 on, and with
+  `--kv-offload` also at 0.5: a prompt of 56,000 tokens takes 29 s to the first token there, then 55 tok/s.
 
 ### Bookkeeping
 
@@ -927,6 +963,7 @@ The defaults favor quality and one to a few requests.
 | `--max-model-len 131072` | prompts of up to 128K tokens | 35 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
 | `--kv-offload --max-model-len 524288` | prompts of up to 512K tokens | 7.4 GB more RAM (25 GB in all), 4.3 minutes to the first token at 510K tokens; [see above](#contexts-beyond-the-gpu) |
 | `--max-num-seqs 4` | few simultaneous requests: 160 more expert slots | requests beyond 4 wait |
+| `--gpu-memory-utilization 0.5` | other programs need GPU memory: the server uses at most this share of it | the same output, [slower](#less-gpu-memory): 1 request 77 instead of 135 tok/s |
 | `--prefix-cache-slots 16` | more than 8 conversations or system prompts in turn | 33 MB of RAM each |
 | `--no-answer-cache` | the same conversation has to give the same answer at temperature 0, whether it is cached or not | slower [first token](#answers) of the next turn |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |

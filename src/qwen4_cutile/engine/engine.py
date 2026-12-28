@@ -6,7 +6,6 @@ import queue
 import random
 import threading
 import time
-import traceback
 from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,7 +51,7 @@ class EngineConfig:
     num_kv_blocks: int | None = None       # None: size from free GPU memory
     kv_offload: bool = False               # contexts longer than the GPU's KV blocks: more blocks in host memory
     num_host_kv_blocks: int = 0            # (set by the engine)
-    gpu_memory_utilization: float = 0.90
+    gpu_memory_utilization: float | None = None     # share of the GPU's memory to use at most (None: all that is free)
     eos_token_ids: tuple[int, ...] | None = None
     prefix_cache_slots: int = 8            # DeltaNet state snapshots for prefix caching (0: off)
     speculative: bool = True               # MTP speculative decoding (if the checkpoint has MTP)
@@ -77,6 +76,8 @@ class Engine:
         self.config = config
         if not 0 < config.long_prompt_share <= 1:
             raise ValueError("long_prompt_share must be above 0 and at most 1")
+        if config.gpu_memory_utilization is not None and not 0 < config.gpu_memory_utilization <= 1:
+            raise ValueError("gpu_memory_utilization must be above 0 and at most 1")
         self.model_dir = Path(config.model_dir)
         self.model_cfg = load_config(self.model_dir)
         self.model_cls, self.cache_cls = model_classes(self.model_cfg)
@@ -109,7 +110,7 @@ class Engine:
         if wait:
             self._ready.wait()
             if self._init_error:
-                raise RuntimeError("engine failed to start") from self._init_error
+                raise RuntimeError(f"engine failed to start: {self._init_error}") from self._init_error
 
     def shutdown(self):
         self._stop = True
@@ -148,7 +149,6 @@ class Engine:
                 log.exception("engine step failed")
                 for req in list(self.running) + list(self.waiting):
                     self._finish(req, "error", error=f"{type(e).__name__}: {e}")
-                traceback.print_exc()
 
     def _init_gpu(self):
         c = self.config
@@ -157,6 +157,7 @@ class Engine:
         extra = {}
         if getattr(self.model_cls, "takes_reserve", False):
             extra["reserve_bytes"], extra["shared_slots"], extra["work_bytes"] = self._plan_offload_model()
+            extra["margin_bytes"], extra["limit_bytes"] = self._memory_limits()
         self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
                                     weight_dtype=c.weight_dtype, **extra)
         c.speculative = c.speculative and self.model.has_mtp
@@ -178,10 +179,10 @@ class Engine:
                                     ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype,
                                     **({"experts": self.model.experts} if extra.get("shared_slots") else {}),
                                     **({"host_blocks": c.num_host_kv_blocks} if c.num_host_kv_blocks else {}))
-        log.info("model loaded in %.1fs; %d slots (%.2f GB), %d KV blocks x %d = %d tokens (%.2f GB)",
-                 time.perf_counter() - t, self.cache.num_slots, self.cache.num_slots * slot_bytes / 1e9,
-                 c.num_kv_blocks, c.block_size, c.num_kv_blocks * c.block_size,
-                 c.num_kv_blocks * block_bytes / 1e9)
+        log.info("model loaded in %.1f s", time.perf_counter() - t)
+        log.info("KV cache: %d tokens, %.2f GB (%d blocks of %d)", c.num_kv_blocks * c.block_size,
+                 c.num_kv_blocks * block_bytes / 1e9, c.num_kv_blocks, c.block_size)
+        log.info("DeltaNet states: %d slots, %.2f GB", self.cache.num_slots, self.cache.num_slots * slot_bytes / 1e9)
         # A request longer than the pool could never be scheduled: cap the context length so the API
         # rejects it up front (400 context_length_exceeded) and /v1/models reports the real limit.
         self.requested_max_model_len = c.max_model_len
@@ -203,6 +204,12 @@ class Engine:
         if hasattr(self.model, "workspace"):
             self.model.workspace(0)
         self.pool.lend_idle()     # only now: the warm-up uses free blocks without allocating them
+
+    def _memory_limits(self) -> tuple[int, int | None]:
+        """GPU memory to leave to other programs out of what is free, and the most to use in all (None: the rest)."""
+        share, (_, total) = self.config.gpu_memory_utilization, self._mem_info()
+        margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
+        return int(margin), None if share is None else int(share * total)
 
     def _plan_offload_model(self) -> tuple[int, int, int]:
         """For a model that keeps weights in host memory and caches what it can on the GPU (Qwen4):
@@ -238,7 +245,6 @@ class Engine:
         if c.num_host_kv_blocks:     # (a prompt of 510K tokens left 190 MiB free without the 0.25 GiB)
             workspace += 0.25 * 2**30 + self.model_cls.host_tier_bytes(mc, c.block_size, c.speculative,
                                                                        c.num_host_kv_blocks, c.kv_cache_dtype)
-        margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
         if c.draft_head == "auto":   # a full int4 copy's memory serves better as weight cache (8 requests:
             c.draft_head = "subset"  # 194 vs 183 tok/s without it); the subset takes half of that
         spec = 0
@@ -248,7 +254,7 @@ class Engine:
                 spec += mc.vocab_size * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * mc.vocab_size * 4
             elif c.draft_head == "subset":   # at most: rows as in the model's head
                 spec += SUBSET_TOKENS * mc.hidden_size * (2 if c.weight_dtype == "bf16" else 1.04)
-        return int(margin + workspace + (c.max_num_seqs + self._extra_slots()) * slot_bytes
+        return int(workspace + (c.max_num_seqs + self._extra_slots()) * slot_bytes
                    + c.num_kv_blocks * block_bytes + spec), c.num_kv_blocks if layout is not None else 0, int(work)
 
     def _lend_workspace(self, plan):
@@ -265,7 +271,7 @@ class Engine:
         c = self.config
         free, total = self._mem_info()
         workspace = 1.5 * 2**30 + c.max_num_batched_tokens * 200_000  # activations + logits
-        return (free - (1 - c.gpu_memory_utilization) * total - workspace
+        return (free - (1 - (c.gpu_memory_utilization or 0.90)) * total - workspace
                 - (c.max_num_seqs + self._extra_slots()) * slot_bytes)
 
     # "auto" makes the int4 draft head copy only if it takes at most this share of the KV cache memory
@@ -347,7 +353,7 @@ class Engine:
         self._warmup_sizes(slot, spare)
         dev.sync()
         self.cache.reset_slot(slot)
-        log.info("warmup %.1fs", time.perf_counter() - t)
+        log.info("warmed up in %.1f s", time.perf_counter() - t)
 
     # Kernels have variants for ranges of tokens per step. The longest also takes the sparse attention path
     # (from about 2050 tokens on), with both kernels for prefill.

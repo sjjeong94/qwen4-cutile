@@ -206,14 +206,16 @@ class IndexerTest(unittest.TestCase):
                 self.assertEqual(sees[b, : cnt[b]].tolist(), [want[g] for g in groups])
 
     def test_sparse_attention(self):
-        """Prefill and decode attention with a random group mask, and prefill over all keys, against numpy."""
+        """Prefill and decode attention with a random group mask, and prefill over all keys, against numpy. The cache blocks
+        that are not the sequence's hold infinite numbers, as the experts in free blocks can: 0 * inf would be NaN."""
         from qwen4_cutile.kernels import attention
         H, Hkv, D, S = 16, 2, 256, 300
-        blocks = rng.permutation(16)[:16]
+        blocks = rng.permutation(np.arange(1, 16))[: -(-S // BS)]      # (the rest of the block table says 0)
         q = rng.standard_normal((S, H, D)).astype(np.float32)
         k = rng.standard_normal((S, Hkv, D)).astype(np.float32)
         v = rng.standard_normal((S, Hkv, D)).astype(np.float32)
-        kc, vc = np.zeros((16, Hkv, BS, D), np.float32), np.zeros((16, Hkv, BS, D), np.float32)
+        kc, vc = np.full((16, Hkv, BS, D), np.inf, np.float32), np.full((16, Hkv, BS, D), np.inf, np.float32)
+        kc[blocks] = vc[blocks] = 0
         for p in range(S):
             kc[blocks[p // BS], :, p % BS], vc[blocks[p // BS], :, p % BS] = k[p], v[p]
         NG = 16 * BS // G
@@ -230,7 +232,7 @@ class IndexerTest(unittest.TestCase):
                     w = np.exp(sc - sc.max())
                     out[p, h] = (w / w.sum()) @ vb[sel, h // (H // Hkv)]
         bt = np.zeros((16, 16), np.int32)
-        bt[0] = blocks
+        bt[0, : len(blocks)] = blocks
         args = (up(q), up(kc), up(vc), None)
         tiles = np.array([(0, o, min(32, S - o), o) for o in range(0, S, 32)], np.int32)
         for sparse in (False, True):

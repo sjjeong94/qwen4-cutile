@@ -357,9 +357,9 @@ def _logged(put, rid: str, index: int | None):
             rate = (out.completion_tokens - 1) / gen if out.completion_tokens > 1 and gen > 0 else 0.0
             tag = rid if index is None else f"{rid}[{index}]"
             fn = log.warning if out.finish_reason in ("error", "abort") else log.info
-            fn("%s finished (%s): prompt %d tok (cached %d), completion %d tok, ttft %s, e2e %.3fs, decode %.1f tok/s%s",
-               tag, out.finish_reason, out.prompt_tokens, out.cached_tokens, out.completion_tokens,
-               f"{ttft:.3f}s" if ttft is not None else "-", e2e, rate, f" | error: {out.error}" if out.error else "")
+            fn("%s %-6s | in %6d (cached %6d) | out %5d | %5.1f tok/s | first token %s | total %6.2f s%s",
+               tag, out.finish_reason, out.prompt_tokens, out.cached_tokens, out.completion_tokens, rate,
+               f"{ttft:5.2f} s" if ttft is not None else "      -", e2e, f" | {out.error}" if out.error else "")
         put(out)
     return cb
 
@@ -414,8 +414,8 @@ class OpenAIAPI:
             put = (lambda out, i=i: loop.call_soon_threadsafe(q.put_nowait, (i, out)))
             reqs.append(Request(list(prompt_ids), p, _logged(put, rid, i if n > 1 else None)))
         e = self.engine
-        log.info("%s queued: prompt %d tok, max_tokens %d, temperature %g, top_p %g%s%s | running %d, waiting %d",
-                 rid, len(prompt_ids), params.max_tokens,
+        log.info("%s %-6s | in %6d | max out %d | temperature %g, top_p %g%s%s | %d running, %d waiting",
+                 rid, "start", len(prompt_ids), params.max_tokens,
                  params.temperature, params.top_p, f", n={n}" if n > 1 else "", ", stream" if stream else "",
                  len(e.running), len(e.waiting))
         for r in reqs:
@@ -468,7 +468,7 @@ class OpenAIAPI:
         reasoning = prompt.rstrip("\n").endswith(self.fmt.prompt_reasoning)
         rid = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
-        q, reqs = self._submit(prompt_ids, params, n, rid[:17], bool(body.get("stream")))
+        q, reqs = self._submit(prompt_ids, params, n, rid[9:17], bool(body.get("stream")))
         parsers = [ChatOutputParser(reasoning, tools, self.fmt) for _ in range(n)]
         base = {"id": rid, "created": created, "model": self.model_name}
 
@@ -573,7 +573,7 @@ class OpenAIAPI:
         n = self._n(body)
         rid = f"cmpl-{uuid.uuid4().hex}"
         base = {"id": rid, "object": "text_completion", "created": int(time.time()), "model": self.model_name}
-        q, reqs = self._submit(prompt_ids, params, n, rid=rid[:13], stream=bool(body.get("stream")))
+        q, reqs = self._submit(prompt_ids, params, n, rid=rid[5:13], stream=bool(body.get("stream")))
 
         if body.get("stream"):
             include_usage = bool((body.get("stream_options") or {}).get("include_usage"))

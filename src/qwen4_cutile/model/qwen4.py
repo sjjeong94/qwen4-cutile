@@ -277,6 +277,18 @@ class ExpertStore:
             b.close()
         self._bufs = []
 
+    def slots_in(self, room: int, shared: int = 0, work: int = 0) -> int:
+        """The slots that fit into this many bytes, if they suffice for any step. The KV cache and a prefill step may use
+        all of theirs (shared, work: see allocate). Of the others, SPARE per layer are empty, a decode step may fill
+        those and need as many new ones, and the copies of two steps may be under way."""
+        n = int(room // self.bytes_per_expert)
+        least = shared + work + 2 * self.main_layers * self.SPARE + 2 * self.MAX_ADMIT
+        if n < least:
+            raise MemoryError(f"the GPU memory for experts holds {max(0, n)} of them, and at least {least} are needed: "
+                              f"{(least * self.bytes_per_expert - room) / 2**30:.1f} GB more, or less for the rest with a "
+                              "smaller --max-num-batched-tokens, or --max-model-len and --max-num-seqs")
+        return n
+
     def allocate(self, num_slots: int, max_tokens: int = 16, shared: int = 0, work: int = 0):
         """GPU pools for num_slots experts, filled evenly across layers (the LRU takes over from there).
         max_tokens: the most tokens of a step that runs without syncing (routing buffer rows).
@@ -890,8 +902,8 @@ class HostTier:
             getattr(self, name)[i] = view
         shape, dtype = next(iter(self.k.values())).shape, next(iter(self.k.values())).dtype
         self.staging = DT.empty(shape, dtype), DT.empty(shape, dtype)
-        log.info("KV blocks in host memory: %d x %d = %d tokens (%.2f GB)", blocks, cache.block_size,
-                 blocks * cache.block_size, need / 1e9)
+        log.info("KV cache in host memory: %d tokens, %.2f GB (%d blocks of %d)", blocks * cache.block_size,
+                 need / 1e9, blocks, cache.block_size)
 
     @staticmethod
     def dtype(kv_dtype: str) -> str:
@@ -1088,11 +1100,12 @@ class Qwen4Model:
 
     def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
                  weight_dtype: str = "int8", reserve_bytes: int | None = None, shared_slots: int = 0,
-                 work_bytes: int = 0):
+                 work_bytes: int = 0, margin_bytes: int = 0, limit_bytes: int | None = None):
         """reserve_bytes: GPU memory to leave free for the KV cache, state slots and activations after
         the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB.
         shared_slots: expert slots whose memory is also KV blocks (Qwen4Cache's experts=).
-        work_bytes: memory in the expert cache that prefill steps use for temporaries (see workspace)."""
+        work_bytes: memory in the expert cache that prefill steps use for temporaries (see workspace).
+        margin_bytes, limit_bytes: what of the GPU memory the process may use, reserve included (dev.free_memory)."""
         dev.init()
         self.cfg = c = cfg or Qwen4Config.from_model_dir(model_dir)
         t = time.perf_counter()
@@ -1103,11 +1116,9 @@ class Qwen4Model:
         dev.trim()
         if reserve_bytes is None:
             reserve_bytes = int(float(os.environ.get("SERVE_QWEN4_RESERVE_GB", "3")) * 2**30)
-        from cuda.bindings import driver
-        _, free, _ = driver.cuMemGetInfo()
-        slots = int((free - reserve_bytes) // self.experts.bytes_per_expert)
-        self.experts.allocate(slots, self.decode_tokens, shared=shared_slots,
-                              work=-(-work_bytes // self.experts.bytes_per_expert))
+        work = -(-work_bytes // self.experts.bytes_per_expert)
+        slots = self.experts.slots_in(dev.free_memory(margin_bytes, limit_bytes) - reserve_bytes, shared_slots, work)
+        self.experts.allocate(slots, self.decode_tokens, shared=shared_slots, work=work)
         self._pairs = {}
         self.use_graphs = os.environ.get("SERVE_QWEN4_GRAPHS", "1") != "0"
         self._graphs, self._arena, self._graph_cache = {}, None, None
@@ -1117,7 +1128,7 @@ class Qwen4Model:
         self._ahead = {}      # (layer, slot) -> (context + tokens, [(rows getter, first row, rows)]): see read_ahead
         self._ahead_pool = ThreadPoolExecutor(1, thread_name_prefix="ngram-ahead")
         self._ones = {}
-        log.info("expert cache: %d of %d experts (%.0f%%, %.2f GB) on the GPU", slots, self.experts.L *
+        log.info("experts on the GPU: %d of %d (%.0f%%), %.2f GB", slots, self.experts.L *
                  c.num_experts, 100 * slots / (self.experts.L * c.num_experts),
                  slots * self.experts.bytes_per_expert / 1e9)
         self.load_seconds = time.perf_counter() - t
@@ -1798,7 +1809,7 @@ class Qwen4Model:
             g.logits, g.hidden = self._body(g.batch, cache, g.emb, dict(g.ngram), plan, bak)
         gb.end_building()
         g.graph = gb.complete()
-        log.info("captured a decode graph for %d tokens of %d sequences, block table %s (arena %.0f MB used)",
-                 batch.num_tokens, batch.num_seqs, batch.block_tables.shape, self._arena.peak / 2**20)
+        log.debug("captured a decode graph for %d tokens of %d sequences, block table %s (arena %.0f MB used)",
+                  batch.num_tokens, batch.num_seqs, batch.block_tables.shape, self._arena.peak / 2**20)
         return g
 

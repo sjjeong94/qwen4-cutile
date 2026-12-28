@@ -1,6 +1,7 @@
 """Process-wide CUDA device / stream and a cuTile launch helper."""
 
 import cuda.tile as ct
+from cuda.bindings import driver
 from cuda.core import Device
 
 _device = None
@@ -56,6 +57,21 @@ def trim():
     cuMemGetInfo, which sizes the KV cache."""
     sync()
     device().memory_resource.trim()
+
+
+# GPU memory of the process that is not the pool's: the context (128 MiB), the kernels' code, graphs (206 MiB in all
+# after requests of every size)
+OUTSIDE_POOL = 256 * 2**20
+
+
+def free_memory(margin: int = 0, limit: int | None = None) -> int:
+    """Bytes of GPU memory that this process may still allocate (trim() first: what the pool holds does not count as free).
+    margin: how much of the free memory to leave to other programs. limit: the most that the process may have in all."""
+    _, free, _ = driver.cuMemGetInfo()
+    room = free - margin
+    if limit is not None:
+        room = min(room, limit - OUTSIDE_POOL - device().memory_resource.attributes.reserved_mem_current)
+    return room
 
 
 def launch(kernel, grid, *args):

@@ -347,9 +347,13 @@ def _attn_prefill_sparse(Q, Kc, Vc, KH, VH, G, Out, TI, AT, SEES, CNT, scale: fl
         m = ct.full((R0, 1), NEG, ct.float32)
         l = ct.zeros((R0, 1), ct.float32)
         acc = ct.zeros((R0, D), ct.float32)
+        # The last tile is filled up with the last group (the queries' own, so it is on the GPU), which no query sees there.
+        # Any other place may not be the sequence's: free cache blocks hold experts, whose bytes can be infinite numbers,
+        # and 0 * inf is NaN.
+        last = ct.load(AT, (b, cnt - 1), shape=())
         for j in range((cnt + NGC - 1) // NGC):
             real = j * NGC + ct.arange(NGC, dtype=ct.int32) < cnt
-            at = ct.where(real, ct.load(AT, (b, j), shape=(1, NGC)).reshape((NGC,)), 0)
+            at = ct.where(real, ct.load(AT, (b, j), shape=(1, NGC)).reshape((NGC,)), last)
             sees = ct.where(real, ct.load(SEES, (b, j), shape=(1, NGC)).reshape((NGC,)), 0)
             ok = ct.bitwise_and(ct.bitwise_rshift(sees.reshape((1, NGC, 1)), bit), 1).reshape((SQ, 1, CK))
             ok = ct.where(ok > 0, ct.ones((SQ, GQA, CK), ct.int32), 0).reshape((R0, CK)) > 0

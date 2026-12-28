@@ -52,6 +52,7 @@ listed here.
 |---|---|---|
 | `DeviceMemoryResource.allocate(n, stream=)` | every GPU allocation, in stream order | `DeviceTensor.empty`, `Arena` |
 | `DeviceMemoryResource.trim()` | gives unused pool memory back to the driver | `runtime/device.py` `trim` |
+| `DeviceMemoryResource.attributes.reserved_mem_current` | what the pool holds, for `--gpu-memory-utilization` | `runtime/device.py` `free_memory` |
 | `LegacyPinnedMemoryResource().allocate(n)` | page-locked host memory (`cuMemAllocHost`), which kernels can also read and write over PCIe | `model/qwen4.py` `pinned` |
 | `Buffer.handle` | the address, for pointer arithmetic and numpy views | `runtime/tensor.py`, `pinned` |
 | `Buffer.from_handle(ptr, n)` | a view of any host or GPU address, so that a part of an allocation can be copied | every copy |
@@ -99,7 +100,7 @@ All in `Qwen4Model._capture` and `_graph_step` (`model/qwen4.py`).
 
 | API | What it does here | Where |
 |---|---|---|
-| `driver.cuMemGetInfo()` | free and total GPU memory, to size the expert cache and the KV cache | `Qwen4Model.__init__`, `Engine._mem_info` |
+| `driver.cuMemGetInfo()` | free and total GPU memory, to size the expert cache and for `--gpu-memory-utilization` | `runtime/device.py` `free_memory`, `Engine._mem_info` |
 
 ## The wrapper: qwen4_cutile.runtime
 
@@ -116,6 +117,7 @@ The rest of the code uses these instead of `cuda.core`, except for the expert co
 | `use_stream(s)` | context manager: launches and copies go to `s` (graph capture) |
 | `sync()` | the host waits for the current stream |
 | `trim()` | `sync()`, then gives unused pool memory back |
+| `free_memory(margin=0, limit=None)` | bytes that the process may still allocate: `margin` stays free for other programs, and the process gets no more than `limit` in all |
 
 ### `runtime/tensor.py`
 
@@ -210,5 +212,5 @@ Weights are read without a GPU API (no GPUDirect Storage):
 | `SERVE_QWEN4_GRAPHS` | `1` | `0`: launch every kernel from Python instead of using graphs |
 | `SERVE_QWEN4_GRAPH_ARENA_MB` | `64` | size of the arena for graphs |
 | `SERVE_QWEN4_RESERVE_GB` | `3` | GPU memory left free by the expert cache when `Qwen4Model` is used without the engine |
-| `SERVE_GPU_MARGIN_GB` | `0.3` | safety margin in the engine's memory plan |
+| `SERVE_GPU_MARGIN_GB` | `0.3` | GPU memory left free for other programs, if `--gpu-memory-utilization` does not leave more |
 | `CUDA_TILE_CACHE_DIR` | `~/.cache/cutile-python` | where cuTile keeps compiled kernels; `off` disables it |

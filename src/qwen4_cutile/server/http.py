@@ -161,7 +161,8 @@ class HTTPServer:
         finally:
             peer = writer.get_extra_info("peername")
             peer = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) else "-"
-            quiet = req.method == "OPTIONS" or req.path.rstrip("/") == "/health"
+            path = req.path.rstrip("/")      # a completion has its own line in the log when it ends
+            quiet = req.method == "OPTIONS" or path == "/health" or (status == 200 and path.endswith("/completions"))
             log.log(logging.DEBUG if quiet else logging.INFO, '%s "%s %s" %d %.3fs%s',
                     peer, req.method, req.path, status, time.monotonic() - t0,
                     f" | {error}" if error else "")

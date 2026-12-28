@@ -53,11 +53,11 @@ listed here.
 | `DeviceMemoryResource.allocate(n, stream=)` | every GPU allocation, in stream order | `DeviceTensor.empty`, `Arena` |
 | `DeviceMemoryResource.trim()` | gives unused pool memory back to the driver | `runtime/device.py` `trim` |
 | `DeviceMemoryResource.attributes.reserved_mem_current` | what the pool holds, for `--gpu-memory-utilization` | `runtime/device.py` `free_memory` |
-| `LegacyPinnedMemoryResource().allocate(n)` | page-locked host memory (`cuMemAllocHost`), which kernels can also read and write over PCIe | `model/qwen4.py` `pinned` |
+| `LegacyPinnedMemoryResource().allocate(n)` | page-locked host memory (`cuMemAllocHost`), which kernels can also read and write over PCIe | `model/qwen4.py` `pinned`, `HostBlocks` |
 | `Buffer.handle` | the address, for pointer arithmetic and numpy views | `runtime/tensor.py`, `pinned` |
 | `Buffer.from_handle(ptr, n)` | a view of any host or GPU address, so that a part of an allocation can be copied | every copy |
 | `Buffer.copy_from(src, stream=)` | host to GPU, and GPU to GPU | `DeviceTensor`, `HostTier.stage`, `_DecodeGraph.feed` |
-| `cuda.core.utils.copy_batch(stream, srcs, dsts)` | many copies with one call | `ExpertStore._copy`, `ExpertStore._move` |
+| `cuda.core.utils.copy_batch(stream, srcs, dsts)` | many copies with one call | `ExpertStore._copy`, `ExpertStore._move`, `HostBlocks.copy` |
 | `Buffer.copy_to(dst, stream=)` | GPU to host | `DeviceTensor.numpy`, `ExpertStore.finish_step` |
 | `Buffer.fill(0, stream=)` | clears memory | `DeviceTensor.zero_` |
 | `Buffer.close()` | frees the pinned experts at once | `ExpertStore.close` |

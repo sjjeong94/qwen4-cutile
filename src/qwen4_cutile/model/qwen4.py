@@ -277,17 +277,34 @@ class ExpertStore:
             b.close()
         self._bufs = []
 
+    def _least(self, shared: int, work: int) -> int:
+        """The slots that any step can do with. The KV cache and a prefill step may use all of theirs (shared, work: see
+        allocate). Of the others, SPARE per layer are empty, a decode step may fill those and need as many new ones, and the
+        copies of two steps may be under way."""
+        return shared + work + 2 * self.main_layers * self.SPARE + 2 * self.MAX_ADMIT
+
     def slots_in(self, room: int, shared: int = 0, work: int = 0) -> int:
-        """The slots that fit into this many bytes, if they suffice for any step. The KV cache and a prefill step may use
-        all of theirs (shared, work: see allocate). Of the others, SPARE per layer are empty, a decode step may fill
-        those and need as many new ones, and the copies of two steps may be under way."""
-        n = int(room // self.bytes_per_expert)
-        least = shared + work + 2 * self.main_layers * self.SPARE + 2 * self.MAX_ADMIT
+        """The slots that fit into this many bytes, if they suffice for any step."""
+        n, least = int(room // self.bytes_per_expert), self._least(shared, work)
         if n < least:
             raise MemoryError(f"the GPU memory for experts holds {max(0, n)} of them, and at least {least} are needed: "
                               f"{(least * self.bytes_per_expert - room) / 2**30:.1f} GB more, or less for the rest with a "
                               "smaller --max-num-batched-tokens, or --max-model-len and --max-num-seqs")
         return n
+
+    KV_SHARE = 0.3      # of the slots, at most, for KV blocks beyond those that have to be
+
+    def share(self, room: int, shared: int, work: int, most: int = 0, rest: int = 0) -> tuple[int, int]:
+        """(slots, shared ones) that fit into this many bytes, with up to `most` shared instead of `shared` if there are enough
+        of all. rest: bytes that each of those KV blocks takes outside of its slot."""
+        slots = self.slots_in(room, shared, work)
+        most = min(most, int(self.KV_SHARE * slots))
+        while most > shared:
+            n = int((room - (most - shared) * rest) // self.bytes_per_expert)
+            if n >= self._least(most, work):
+                return n, most
+            most -= 16
+        return slots, shared
 
     def allocate(self, num_slots: int, max_tokens: int = 16, shared: int = 0, work: int = 0):
         """GPU pools for num_slots experts, filled evenly across layers (the LRU takes over from there).
@@ -353,7 +370,10 @@ class ExpertStore:
         self.ring, self.staged = [], {}       # prefill slots: free ones, and layer -> (copy event, {expert: slot})
         self.uncopied = {}                    # (layer, expert) -> slot assigned by ensure(), copy not started
         self.ahead, self.last_layer = 0, -1   # experts prefetched per layer, and the last layer of the step
+        self.prefilling = False               # between begin_prefill() and end_prefill()
         self.usage = np.zeros((self.L, self.E), np.float32)      # how often recent prefill chunks used it
+        self.popular = np.zeros(self.L * self.E, np.float32)     # how often the last 100 requests or so did (see fill)
+        self.to_fill = 0                      # experts that fill() may still copy in before the next step
         self.step = 0                         # decode steps counted, and the last one that missed each expert
         self.last_miss = np.full(self.L * self.E, -(1 << 30), np.int64)
         self.taken = 0                        # work slots the workspace has now
@@ -412,8 +432,7 @@ class ExpertStore:
 
     # ---- slots shared with the KV cache
     # KV block b and slot first_shared + b are the same memory (Qwen4Cache), so KV blocks no request uses hold
-    # experts. Both calls come between steps, when no prefill ring is out. The spare slots are never shared:
-    # the last step's GEMMs may have stored an expert there that only the next maintain() learns about.
+    # experts. Both calls come between steps, when no prefill ring is out.
     def lend(self, blocks):
         """The KV cache does not use these blocks now: cache experts there. Copies into them wait for the
         kernels launched before (maintain, begin_prefill), which may still read the KV."""
@@ -425,7 +444,10 @@ class ExpertStore:
         assert not self.ring and not self.staged
         F = self.first_shared
         self._apply_done()
-        if sum(s >= F for s in self.free) + np.count_nonzero(self.used_at[F:] != self.NEVER) < n:
+        there = lambda: sum(s >= F for s in self.free) + np.count_nonzero(self.used_at[F:] != self.NEVER)
+        if there() < n:
+            self._move_spares(F, self.num_slots)
+        if there() < n:
             self._apply_done(wait=True)            # the others are being copied into
         slots = [s for s in self.free if s >= F][:n]
         taken = set(slots)
@@ -462,11 +484,23 @@ class ExpertStore:
             self.free += range(W, W + self.taken)
             self.taken = 0
             return
+        self._move_spares(W + self.taken, W + n)
         self._apply_done(wait=bool(self.pending))
         self._clear(np.arange(W + self.taken, W + n))
         self.taken = n
         Workspace.current = Workspace([(t.ptr + W * a * t.shape[1] * t.itemsize, n * a * t.shape[1] * t.itemsize)
                                        for t, (a, _) in zip(self.pool.values(), self.shapes.values())])
+
+    def _move_spares(self, first: int, end: int):
+        """Before slots first .. end - 1 are used for something else: the spare ones there become free, and others spare."""
+        there = lambda: np.nonzero((self.spare >= first) & (self.spare < end))
+        if len(there()[0]):
+            self.maintain()         # the last step's GEMMs may have stored experts in them
+            at = there()
+            old = self.spare[at].tolist()
+            self.spare[at] = self._take_slots(len(old), own=True)
+            self.free += old
+            self._upload()
 
     def _clear(self, slots: np.ndarray):
         """Take these slots out of use: free ones, or cached ones whose experts move or leave the cache."""
@@ -548,15 +582,20 @@ class ExpertStore:
     TOKENS_PER_AHEAD = 16
     MAX_AHEAD = 32
     USAGE_DECAY = 0.9
+    # Between two layers of a prefill step, decode steps of other sequences may run (Qwen4Model.step). The table is that of
+    # the layer before, whose experts are in place. An expert copied ahead for a later layer is not in the table yet: if the
+    # decode step uses it, its GEMMs store it a second time, and ensure() gives the ring's slot back.
 
     def begin_prefill(self, n_tokens: int, first: int = 0, last: int | None = None):
         """Before a step whose layers first .. last (default: every main layer) call ensure(): borrow the
         ring, and start prefetching the first layers (the step's host lookups come next)."""
         ring = min(self.RING_SLOTS, self.num_slots // 4)
+        self.prefilling = True
         self.last_layer = self.main_layers - 1 if last is None else last
         self.ahead = min(n_tokens // self.TOKENS_PER_AHEAD, self.MAX_AHEAD, ring // 2)
         self.n_tokens = n_tokens
         self.usage_weight = min(1.0, 200 / n_tokens)   # being used by a long chunk says less
+        self.popular *= self.POPULAR_DECAY
         self._apply_done(wait=bool(self.pending))
         self.ring = self._take_slots(ring).tolist()
         self._upload()                                 # the victims leave the table ...
@@ -590,10 +629,12 @@ class ExpertStore:
                 self.slot_of[l, e] = -1
                 self.ring.append(s)
         ev, staged = self.staged.setdefault(i, (None, {}))
+        self.ring += [staged.pop(e) for e in list(staged) if self.slot_of[i, e] >= 0]      # (stored by a decode step)
         used = np.zeros(self.E, np.float32)
         used[experts] = self.usage_weight
         self.usage[i] = self.USAGE_DECAY * self.usage[i] + used
         need = i * self.E + experts
+        self.popular[need] += self.usage_weight
         s = self.slot_of[i, experts]
         hit = s >= 0
         self.clock += 1
@@ -631,6 +672,13 @@ class ExpertStore:
         if group is not None:
             dev.stream().wait(group)
 
+    def settle(self, i: int):
+        """After layer i's GEMMs, before other kernels that may read any expert of the table: also those copied ahead for
+        layer i that it did not use, and so did not wait for."""
+        ev = self.staged[i][0]
+        if ev is not None:
+            dev.stream().wait(ev)
+
     def end_prefill(self):
         """After the step (also a failed one): the ring's slots go back to the cache, the experts still
         in it as its first victims."""
@@ -640,10 +688,12 @@ class ExpertStore:
             self.staged[i][1].pop(e, None)
             self.free.append(s)
         for i, (ev, slots) in self.staged.items():
+            self.ring += [slots.pop(e) for e in list(slots) if self.slot_of[i, e] not in (-1, slots[e])]
             self._enter(i * self.E + np.array(list(slots), np.int64), list(slots.values()), first_out=True)
         dev.stream().wait(self.copy_stream.record())   # copies no GEMM waited for (a failed step)
         self.free += self.ring
         self.ring, self.staged, self.uncopied = [], {}, {}
+        self.prefilling, self.to_fill = False, self.FILL
         self._upload()
 
     # ---- asynchronous path (decode)
@@ -655,6 +705,7 @@ class ExpertStore:
             Buffer.from_handle(self.fill_host.ctypes.data, self.fill_host.nbytes), stream=dev.stream())
         self.routes_event = dev.stream().record()
         self.routes_n, self.routes_seqs = n_tokens, n_seqs
+        self.to_fill = self.FILL
 
     def _admit(self, missed: np.ndarray) -> np.ndarray:
         """Which of a decode step's missed experts to copy in.
@@ -670,14 +721,17 @@ class ExpertStore:
         if self.routes_seqs >= self.FILTER_SEQS:
             new = new[self.step - self.last_miss[new] <= self.ADMIT_WINDOW]
         self.last_miss[missed] = self.step
-        if len(new) > self.MAX_ADMIT:      # from all layers
-            new = new[np.linspace(0, len(new) - 1, self.MAX_ADMIT).astype(int)]
+        # (not more than two steps' copies under way, also if PCIe is slow: see _least)
+        most = min(self.MAX_ADMIT, 2 * self.MAX_ADMIT - np.count_nonzero(self.inflight))
+        if len(new) > most:      # from all layers
+            new = new[np.linspace(0, len(new) - 1, most).astype(int)]
         return new
 
     def maintain(self):
         """After a decode step's logits were read, or before the next step: count its hits and misses, enter
         finished copies and the experts its GEMMs stored in spare slots, and start copying the other missed
-        experts in. With MTP the engine calls it while the device drafts, which hides its time."""
+        experts in (not in the middle of a prefill step, whose own copies go first). With MTP the engine calls it while the
+        device drafts, which hides its time."""
         changed = False
         if self.routes_event is not None:
             self.routes_event.sync()   # done already: the engine read that step's logits
@@ -686,10 +740,12 @@ class ExpertStore:
             used = np.zeros(self.L * self.E, bool)
             used[self.routes_host[:, : self.routes_n * self.K] + np.arange(self.L)[:, None] * self.E] = True
             used = np.nonzero(used)[0]
+            self.popular[used] += 1 / 40            # (an answer of 40 tokens counts as much as the prompt)
             slots = table[used]
             hit = slots >= 0
             self.clock += 1
-            self.used_at[slots[hit]] = self.clock
+            at = slots[hit]
+            self.used_at[at[self.used_at[at] != self.NEVER]] = self.clock      # (not of the ring's)
             missed = used[~hit]
             self.hits += len(used) - len(missed)
             self.misses += len(missed)
@@ -698,14 +754,14 @@ class ExpertStore:
             changed = self._apply_done()
             if len(filled):
                 got = self.spare[i, r].astype(np.int64)
-                self.spare[i, r] = self._take_slots(len(filled), keep=used, own=True)
+                self.spare[i, r] = self._take_slots(len(filled), keep=used)
                 new = ~self.inflight[filled] & (table[filled] < 0)    # not: an older miss's copy, keep that one
                 self.free += got[~new].tolist()
                 self._enter(filled[new], got[new])
                 changed = True
             # not cached by now: neither filled, nor by a copy that has just finished
             admit = self._admit(missed[table[missed] < 0])
-            if len(admit):
+            if len(admit) and not self.prefilling:
                 slots = self._take_slots(len(admit), keep=used)
                 self._upload()                 # the victims leave the table first ...
                 self.copy_stream.wait(dev.stream().record())   # ... after every kernel that may still read them
@@ -717,6 +773,43 @@ class ExpertStore:
             changed = self._apply_done()
         if changed:
             self._upload()
+
+    # ---- while nothing runs
+    # The experts of the last request are cached, and those that the next prompt needs may be others. In a replay of 70
+    # chats about mixed topics, this left 128 instead of 224 misses in the first step of prompts of up to 200 tokens with
+    # 7,600 slots, and no more than before in the steps after it. (With 5,400 slots and no limit on the copies there were
+    # more in those: 54 instead of 48.)
+    FILL = 256              # experts copied in at most from one step to the next (35 ms)
+    FILL_GAIN = 2           # how much more popular than the one it replaces
+    POPULAR_DECAY = 0.993   # per prefill step
+
+    def fill(self, n: int = 32) -> bool:
+        """Copy up to n of the most popular experts in that are not cached: to free slots, or in the place of the least
+        popular ones. Waits for the copies (4 ms). False if there is nothing left to do."""
+        self.maintain()
+        if self._apply_done(wait=bool(self.pending)):
+            self._upload()
+        n = min(n, self.to_fill)
+        new = np.nonzero(self.slot_of.reshape(-1) < 0)[0]
+        new = new[np.argsort(-self.popular[new], kind="stable")][:n]
+        new = new[self.popular[new] > 0]
+        slots = [self.free.pop() for _ in range(min(len(new), len(self.free)))]
+        old = np.nonzero(self.used_at != self.NEVER)[0]
+        old = old[np.argsort(self.popular[self.key_at[old]], kind="stable")][: len(new) - len(slots)]
+        rest = new[len(slots) : len(slots) + len(old)]
+        old = old[self.popular[rest] > self.FILL_GAIN * self.popular[self.key_at[old]]]
+        new, slots = new[: len(slots) + len(old)], np.array(slots + old.tolist(), np.int64)
+        self.to_fill = self.to_fill - len(new) if len(new) == n else 0
+        if len(new) == 0:
+            return False
+        self._drop(old)
+        self._upload()                                 # the victims leave the table first ...
+        self.copy_stream.wait(dev.stream().record())   # ... after every kernel that may still read them
+        self._copy(new, slots, self.copy_stream)
+        self.copy_stream.record().sync()
+        self._enter(new, slots)
+        self._upload()
+        return True
 
 
 # --------------------------------------------------------------------- weights
@@ -888,8 +981,7 @@ class HostTier:
         self.first, self.blocks = cache.num_blocks, blocks
         arrays = [a for a in Qwen4Cache._block_arrays(cfg, cache.block_size, mtp, self.dtype(kv_dtype)) if a[0] != "ig"]
         need = blocks * sum(math.prod(shape) * DTYPES[dt][0] for _, _, shape, dt in arrays)
-        with open("/proc/meminfo") as f:
-            free = next(int(l.split()[1]) * 1024 for l in f if l.startswith("MemAvailable"))
+        free = dev.available_ram()
         if need > free - self.HOST_FREE:
             raise MemoryError(f"the KV cache's host part needs {need / 1e9:.1f} GB of RAM for {blocks * cache.block_size} "
                               f"tokens, and {max(0, free - self.HOST_FREE) / 1e9:.1f} GB can be used: lower "
@@ -968,6 +1060,7 @@ class Qwen4Cache:
             else:
                 t = DT.zeros((num_blocks + (host_blocks if name == "ig" else 0),) + shape, dtype)
             getattr(self, name)[i] = t
+        self.experts = experts
         self.host = HostTier(self, cfg, host_blocks, mtp, kv_dtype) if host_blocks else None
         Hv, Dk, Dv = cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim
         for i in cfg.linear_layers:
@@ -1006,6 +1099,20 @@ class Qwen4Cache:
             left[pool] -= n
             used += n
         return (place, rest) if used >= 0.9 * sum(size.values()) else None
+
+    def regions(self) -> list[tuple[int, int, int]]:
+        """What the KV blocks on the GPU consist of: (address in block 0, bytes, bytes from one block to the next). With shared
+        slots, those as a whole."""
+        out = []
+        if self.experts is not None:
+            for k, t in self.experts.pool.items():
+                n = self.experts.slot_bytes(k)
+                out.append((t.ptr + self.experts.first_shared * n, n, n))
+        for t in (t for d in (self.k, self.v, self.ik, self.ig) for t in d.values()):
+            n, step = math.prod(t.shape[1:]) * t.itemsize, t.strides[0] * t.itemsize
+            if not any(at <= t.ptr < at + m for at, m, _ in out):
+                out.append((t.ptr, n, step))
+        return out
 
     @staticmethod
     def _ple_state_rows(cfg):
@@ -1093,6 +1200,9 @@ class Qwen4Model:
     # Steps of at most this many tokens take the decode path: no wait for the routing (_moe), and a captured graph.
     decode_tokens = 16
     spec_max_batch = 8       # MTP while at most this many requests run: then a draft for each fits into such a step
+    # With a small expert cache, the experts of the drafts push out those that the next tokens need. (requests, expert slots
+    # from which on so many gain from drafts; from a replay of recorded routing)
+    DRAFT_SLOTS = (8, 6500), (4, 5700), (2, 3700)
     # Captured decode graphs kept, by last use. Each takes 2.5 MB of GPU memory, which the driver keeps for
     # later graphs when one is closed. n requests need up to 17 - n of them; a new capture costs 35 ms.
     MAX_GRAPHS = 32
@@ -1100,10 +1210,12 @@ class Qwen4Model:
 
     def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
                  weight_dtype: str = "int8", reserve_bytes: int | None = None, shared_slots: int = 0,
-                 work_bytes: int = 0, margin_bytes: int = 0, limit_bytes: int | None = None):
+                 work_bytes: int = 0, margin_bytes: int = 0, limit_bytes: int | None = None,
+                 more_shared: tuple[int, int] = (0, 0)):
         """reserve_bytes: GPU memory to leave free for the KV cache, state slots and activations after
         the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB.
-        shared_slots: expert slots whose memory is also KV blocks (Qwen4Cache's experts=).
+        shared_slots: expert slots whose memory is also KV blocks (Qwen4Cache's experts=). more_shared: up to so many if the
+        expert cache is large enough, and what each of them takes besides (ExpertStore.share); experts.shared says how many.
         work_bytes: memory in the expert cache that prefill steps use for temporaries (see workspace).
         margin_bytes, limit_bytes: what of the GPU memory the process may use, reserve included (dev.free_memory)."""
         dev.init()
@@ -1117,7 +1229,8 @@ class Qwen4Model:
         if reserve_bytes is None:
             reserve_bytes = int(float(os.environ.get("SERVE_QWEN4_RESERVE_GB", "3")) * 2**30)
         work = -(-work_bytes // self.experts.bytes_per_expert)
-        slots = self.experts.slots_in(dev.free_memory(margin_bytes, limit_bytes) - reserve_bytes, shared_slots, work)
+        room = dev.free_memory(margin_bytes, limit_bytes) - reserve_bytes
+        slots, shared_slots = self.experts.share(room, shared_slots, work, *more_shared)
         self.experts.allocate(slots, self.decode_tokens, shared=shared_slots, work=work)
         self._pairs = {}
         self.use_graphs = os.environ.get("SERVE_QWEN4_GRAPHS", "1") != "0"
@@ -1549,24 +1662,31 @@ class Qwen4Model:
         matmul(sel, head, logits)
         return logits
 
+    @property
+    def draft_requests(self) -> int:
+        """How many requests at once gain from drafts with this expert cache, and not only from almost certain ones."""
+        return next((n for n, slots in self.DRAFT_SLOTS if self.experts.num_slots >= slots), 1)
+
     def workspace(self, share: float):
         """Before a step: give its temporaries this share of the work_bytes (0: the step needs none, a decode step).
         They keep it until the next call."""
         self.experts.workspace(math.ceil(share * self.experts.work))
 
-    def step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool = False, snapshots=None) -> StepResult:
-        """collect: keep each layer's residual streams ([num_tokens, 4H] f32) and expert choices."""
+    def step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool = False, snapshots=None, between=None) -> StepResult:
+        """collect: keep each layer's residual streams ([num_tokens, 4H] f32) and expert choices.
+        between: called after each layer but the last of a step that does not take the decode path. Decode steps of other
+        sequences may run in there, with their rollbacks and MTP passes (not with collect)."""
         nT = batch.num_tokens
         self.experts.maintain()
         if self._decode_moe(batch):
             return self._step(batch, cache, collect, snapshots)
         self.experts.begin_prefill(nT)
         try:
-            return self._step(batch, cache, collect, snapshots)
+            return self._step(batch, cache, collect, snapshots, between)
         finally:
             self.experts.end_prefill()
 
-    def _step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool, snapshots) -> StepResult:
+    def _step(self, batch: ForwardBatch, cache: Qwen4Cache, collect: bool, snapshots, between=None) -> StepResult:
         c, T, nT = self.cfg, batch.padded_tokens, batch.num_tokens
         emb, ngram = self._host_inputs(batch, cache)
         if self.use_graphs and not collect and self._graphable(batch):
@@ -1576,7 +1696,7 @@ class Qwen4Model:
         snap = snapshots if batch.has_snapshot else ({}, {}, {})
         logits, h = self._body(batch, cache, self._host_rows(emb, T),
                                {i: self._host_rows(a, T) for i, a in ngram.items()}, self._decode_plan(batch),
-                               self._backups(cache, batch), collect, snap)
+                               self._backups(cache, batch), collect, snap, between)
         if self._decode_moe(batch):
             self.experts.finish_step(nT, batch.num_seqs)
             if collect:
@@ -1701,10 +1821,10 @@ class Qwen4Model:
         return self.w.embed[batch.host_tokens], ngram
 
     def _body(self, batch: ForwardBatch, cache: Qwen4Cache, e: DT, ngram: dict, plan, bak=None,
-              collect: bool = False, snap=({}, {}, {})):
+              collect: bool = False, snap=({}, {}, {}), between=None):
         """The step on the device: no host work (while an Arena is active each layer's temporaries
         are given back at its end). Returns (logits, final residual streams [T, 4H] f32: the MTP's
-        input). bak: a verify step's state backups (_backups)."""
+        input). bak: a verify step's state backups (_backups). between: see step."""
         c, w = self.cfg, self.w
         T, nT, eps = batch.padded_tokens, batch.num_tokens, c.rms_norm_eps
         HC = c.hc_count * c.hidden_size
@@ -1751,6 +1871,9 @@ class Qwen4Model:
                 self._collected.append(x.numpy()[:nT])
             if arena:
                 arena.reset(mark)
+            if between is not None and i + 1 < len(w.layers):
+                self.experts.settle(i)
+                between()
         h = self._hc_mix(w.mixer, hn, T, nT, None)
         return self._logits(h, batch), x
 

@@ -56,7 +56,7 @@ class Qwen4PrefixTest(unittest.TestCase):
         k = snap_at // bs
         own = [b + 1 for b in range(max(blocks), max(blocks) + len(blocks) - k)]
         cache.reset_slot(1)
-        pc.load(Entry(snap_at, list(blocks[:k]), row), 1, ids)
+        pc.load(Entry(snap_at, list(blocks[:k]), row), 1, ids[:snap_at])
         b = ForwardBatch([SeqInput(ids[snap_at:], snap_at, 1, list(blocks[:k]) + own, logit_rows=rows)], bs)
         res = m.step(b, cache).logits.numpy()[:rows]
         c = cos_rows(full, res)

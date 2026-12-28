@@ -10,6 +10,7 @@ from unittest import mock
 from qwen4_cutile.engine import engine as E
 from qwen4_cutile.engine.prefix_cache import BlockPool, PrefixCache
 from qwen4_cutile.engine.request import Request, SamplingParams
+from qwen4_cutile.model.qwen4 import Qwen4Model
 
 
 def next_token(tokens) -> int:
@@ -17,15 +18,23 @@ def next_token(tokens) -> int:
 
 
 class FakeModel:
+    """40 layers, 1 ms each for a decode step, and 25 ms for a step that computes prompts."""
     decode_tokens = 16
 
     def __init__(self):
         self.state, self.rows, self.verified, self.steps = {}, {}, {}, []      # rows: the prefix cache's
+        self.now, self.prompts = 0.0, []        # prompts: slots of the prefill step under way
+        self.between = 0                        # steps between the layers of another one
 
-    def step(self, seqs, cache, snapshots=None):
+    def step(self, seqs, cache, snapshots=None, between=None):
         verify = [s for s in seqs if len(s.tokens) > 1 and s.decode]
         spares = [s.spare for s in verify]
-        assert len({*spares, *(s.slot for s in seqs)}) == len(spares) + len(seqs), "a spare slot is in use"
+        assert len({*self.prompts, *spares, *(s.slot for s in seqs)}) == len(self.prompts) + len(spares) + len(seqs), \
+            "a spare slot is in use"
+        assert all(s.snapshot is None or s.decode is False or s.decode is None and len(s.tokens) > 1 for s in seqs)
+        prefill = sum(len(s.tokens) for s in seqs) > self.decode_tokens
+        assert not prefill or not self.prompts
+        self.between += bool(self.prompts)
         self.verified, logits = {s.slot: (s.spare, s.tokens) for s in verify}, []
         self.steps.append([len(s.tokens) for s in seqs])
         for s in seqs:
@@ -38,6 +47,14 @@ class FakeModel:
                 self.rows[s.snapshot[0]] = state + s.tokens[: s.snapshot[1]]
             n = len(s.tokens)
             logits += [next_token(state + s.tokens[: j + 1]) for j in range(n - s.logit_rows, n)]
+        if prefill:
+            self.prompts = [s.slot for s in seqs]
+            for _ in range(39):
+                self.now += 0.025
+                if between is not None:
+                    between()
+            self.prompts = []
+        self.now += 0.025 if prefill else 0.040
         return SimpleNamespace(logits=logits)
 
     def rollback(self, cache, res, kept):
@@ -67,17 +84,26 @@ class FakeEngineTest(unittest.TestCase):
         e.free_slots, e.spare_slots, e.copies = deque(range(seqs)), range(seqs, seqs + spare), {}
         e.waiting, e.running = deque(), []
         e._sample = lambda logits, rows: (logits, [None] * len(rows))
+        alloc = e.pool.alloc
+
+        def outside(n, long=False):
+            assert not n or not m.prompts, "blocks taken in the middle of a prefill step"
+            return alloc(n, long)
+        e.pool.alloc = outside
 
         def draft(plan, res, starts):
             for r in e.running:
+                if r.slot in m.prompts:
+                    continue
                 r.drafts, ids = [], r.all_ids
                 for _ in range(self.rng.randint(*drafts)):
                     r.drafts.append(next_token(ids) if self.rng.random() > wrong else -1)
                     ids.append(r.drafts[-1])
         e._draft = draft
-        p = mock.patch.object(E, "ForwardBatch", lambda seqs, bs: seqs)
-        p.start()
-        self.addCleanup(p.stop)
+        for name, new in (("ForwardBatch", lambda seqs, bs: seqs), ("time", SimpleNamespace(monotonic=lambda: m.now))):
+            p = mock.patch.object(E, name, new)
+            p.start()
+            self.addCleanup(p.stop)
         return m
 
     def request(self, prompt, max_tokens):
@@ -115,19 +141,39 @@ class DraftsTest(FakeEngineTest):
                 self.run_all(self.random_requests(n, (1, 200)), sorted(self.rng.randrange(1 + 3 * n) for _ in range(n)))
                 self.assertGreater(self.e.stats["spec_accepted"], 5 * n)
 
+    def test_decode_steps_between_the_layers_of_a_prefill_step(self):
+        """Requests that decode go on while the prompts of others are computed, and end in the middle of that."""
+        between = 0
+        for n in (2, 5, 12):
+            m = self.engine(rows=4, drafts=(0, 5))
+            reqs = self.random_requests(n, (1, 200))
+            for r in reqs[::2]:
+                r.prompt_ids += [self.rng.randrange(1000) for _ in range(self.rng.randrange(9000))]
+            self.run_all(reqs, sorted(self.rng.randrange(1 + 3 * n) for _ in range(n)))
+            self.assertEqual((self.e._prompts, self.e._between), ([], False))
+            between += m.between
+        self.assertGreater(between, 15)
+
+    def test_a_snapshot_after_one_token(self):
+        """Another prompt leaves so little of a step that it ends one token before the next snapshot point."""
+        m = self.engine(rows=4, drafts=(0, 0))
+        self.run_all([self.request([1] * 65, 5), self.request([2] * 4500, 5)])
+        self.assertEqual(m.steps[:2], [[65, 4031], [1, 1]])
+        self.assertEqual(sorted(x.pos for x in self.e.prefix.entries.values()), [64, 4032, 4480])
+
     def test_they_fit_into_a_decode_step(self):
         for n in range(1, 9):
             m = self.engine(wrong=0, drafts=(19, 19))
-            self.run_all(self.random_requests(n, (65, 65)))
+            self.run_all([self.request([j] * 20, 65) for j in range(n)])
             most, rest = 16 // n, 64 % (16 // n)
             self.assertEqual(m.steps[1:], [[most] * n] * (64 // most) + [[rest] * n] * (rest > 0))
 
     def test_new_requests_may_take_the_last_free_slot(self):
         # 4 requests verify drafts with the 4 slots that are free, until 4 more requests come
         m = self.engine(8, drafts=(3, 3))
-        self.run_all(self.random_requests(8, (80, 80)), [0] * 4 + [6] * 4)
-        self.assertEqual([s[:4] for s in m.steps[1:7]], [[4] * 4] * 5 + [[1] * 4])
-        self.assertEqual(len(m.steps[6]), 8)
+        self.run_all([self.request([j] * 20, 80) for j in range(8)], [0] * 4 + [6] * 4)
+        self.assertEqual(m.steps[1:7], [[4] * 4] * 5 + [[1] * 4])
+        self.assertEqual(len(m.steps[7]), 4)        # the prompts
 
     def test_drafts_take_no_blocks_from_other_requests(self):
         """The first request needs a third block 5 steps after the second one's end, but with drafts 3 steps before."""
@@ -135,29 +181,49 @@ class DraftsTest(FakeEngineTest):
         self.e._preempt = lambda r: self.fail("preempted")
         self.run_all([self.request([1] * 60, 100), self.request([2], 64)])
 
-    def test_prompt_with_one_token_left(self):
-        """The engine's own _draft, with an MTP that is right or wrong. A prompt of a full step and one token has nothing
-        after its first step that a draft could follow: this failed, and ended all other requests as well."""
+    def own_drafts(self, right, probability):
+        """An engine with its own _draft. right: how often the MTP is, probability: what it gives each draft."""
         class Batch(list):
             padded_tokens = 16
         m = self.engine()
-        e, room = self.e, 32
+        e = self.e
         del e._draft
-        e.config.max_num_batched_tokens, e.draft_head, m.experts = room, None, SimpleNamespace(maintain=lambda: None)
+        e.draft_head, m.experts = None, SimpleNamespace(maintain=lambda: None)
 
         def mtp_step(batch, cache, hidden, rows, head):
             running = {r.slot: r for r in e.running}
             ids = [running[s.slot].all_ids + running[s.slot].drafts for s in batch if s.logit_rows]
-            return SimpleNamespace(logits=[next_token(x) if self.rng.random() < 0.8 else 1 for x in ids], hidden=None)
+            return SimpleNamespace(logits=[next_token(x) if self.rng.random() < right else 1 for x in ids], hidden=None)
         m.mtp_step, m.read_ahead = mtp_step, lambda cache, items: self.assertTrue(all(t for _, t in items))
-        e._greedy_p = lambda logits, n, ids: [(t, 0.9) for t in logits[:n]]
+        e._greedy_p = lambda logits, n, ids: [(t, probability) for t in logits[:n]]
         step = m.step
         m.step = lambda *a, **k: SimpleNamespace(**vars(step(*a, **k)), hidden=None)
-        with mock.patch.object(E, "ForwardBatch", lambda seqs, bs: Batch(seqs)), mock.patch.object(E, "_padded"):
-            for n in (1, 2, 31, 32, 33, 34, 63, 64, 65, 66, 97, 129):
-                self.run_all([self.request([7] * n, 20)])
-                self.run_all([self.request([7] * k, 40) for k in (5, n, 3)], [0, 3, 3])
-        self.assertGreater(e.stats["spec_accepted"], 200)
+        for name, new in (("ForwardBatch", lambda seqs, bs: Batch(seqs)), ("_padded", mock.Mock())):
+            p = mock.patch.object(E, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        return m
+
+    def test_prompt_with_one_token_left(self):
+        """A prompt of a full step and one token has nothing after its first step that a draft could follow: this failed, and
+        ended all other requests as well."""
+        self.own_drafts(right=0.8, probability=0.9)
+        self.e.config.max_num_batched_tokens = 32
+        for n in (1, 2, 31, 32, 33, 34, 63, 64, 65, 66, 97, 129):
+            self.run_all([self.request([7] * n, 20)])
+            self.run_all([self.request([7] * k, 40) for k in (5, n, 3)], [0, 3, 3])
+        self.assertGreater(self.e.stats["spec_accepted"], 200)
+
+    def test_only_sure_drafts_with_a_small_expert_cache(self):
+        """With more requests than Qwen4Model.draft_requests each gets one draft at most, from a probability of SURE_P on."""
+        for n, probability, drafts in ((1, 0.8, 2), (2, 0.8, 2), (3, 0.89, 0), (3, 0.99, 1), (6, 0.89, 0), (6, 0.99, 1)):
+            m = self.own_drafts(right=1, probability=probability)
+            m.draft_requests = 2
+            self.run_all([self.request([j] * 20, 61) for j in range(n)])
+            self.assertEqual(m.steps[1], [1 + drafts] * n, (n, probability))
+        model = SimpleNamespace(DRAFT_SLOTS=Qwen4Model.DRAFT_SLOTS, experts=SimpleNamespace())
+        for model.experts.num_slots, n in ((1570, 1), (2851, 1), (4500, 2), (5800, 4), (6902, 8), (7600, 8)):
+            self.assertEqual(Qwen4Model.draft_requests.fget(model), n)
 
     def test_extra_slots(self):
         for seqs, extra in ((1, 2), (2, 2), (8, 8), (12, 4), (16, 0), (64, 0)):
@@ -218,6 +284,22 @@ class AnswersTest(FakeEngineTest):
                 r = self.turn(ids, 150, more=100)
                 self.assertEqual(r.cached_tokens > 0, turn > 0)
                 chats[i] = r.all_ids
+
+    def test_conversations_without_their_thoughts(self):
+        """The next turns leave the answers out: they start from the end of the last prompt, so that is what stays."""
+        self.engine(rows=16)
+        chats = [[] for _ in range(8)]
+        for turn in range(8):
+            for i, ids in enumerate(chats):
+                r = self.turn(ids, 150, more=100)
+                if turn > 2:
+                    self.assertEqual(r.cached_tokens, (len(ids) - 1) // 64 * 64)
+                chats[i] = r.prompt_ids
+                self.assertEqual(self.e.prefix.answers_come_back, turn == 0)
+        self.turn(r.all_ids, 5)
+        self.assertTrue(self.e.prefix.answers_come_back)
+        self.turn(r.prompt_ids, 5, more=0)       # the same question again tells nothing
+        self.assertTrue(self.e.prefix.answers_come_back)
 
     def test_last_turn_again(self):
         """In a long conversation the entries of the first turns make room for new ones, not those of the last turn."""

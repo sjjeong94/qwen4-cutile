@@ -32,22 +32,29 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--max-num-seqs", type=int, default=16, help="max concurrent sequences")
     p.add_argument("--max-num-batched-tokens", type=int, default=4096,
-                   help="token budget per step (prefill chunk size; smaller: shorter decode stalls, slower prefill)")
+                   help="token budget per step (prefill chunk size; smaller: new requests wait less for the step of a long "
+                        "prompt, which gets slower)")
     p.add_argument("--decode-prefill-tokens", type=int, default=0,
                    help="prefill tokens per step while some request decodes (0: no cap)")
     p.add_argument("--long-prompt-share", type=float, default=0.5,
                    help="share of the time that prompts longer than a step get while there are other requests "
                         "(1: a chunk of them in every step)")
     p.add_argument("--max-model-len", type=int, default=32768, help="max prompt + completion tokens")
-    p.add_argument("--num-kv-blocks", type=int, default=None, help="KV cache blocks (default: from free memory)")
+    p.add_argument("--num-kv-blocks", type=int, default=None,
+                   help="KV cache blocks of 64 tokens for all requests and the prefix cache together (default: 2048, or up "
+                        "to 30%% of a smaller expert cache, but enough for one context). Blocks that nobody uses hold experts")
     p.add_argument("--kv-offload", action="store_true",
                    help="keep the KV cache of long requests in host memory (fp8, or nvfp4 with --kv-cache-dtype nvfp4), for a --max-model-len that does not fit "
                         "on the GPU: 0.9 GB of RAM per 64K tokens")
     p.add_argument("--gpu-memory-utilization", type=float, default=None,
                    help="share of the GPU's memory that the server uses at most, such as 0.5 (default: all that is free); "
                         "with less memory fewer experts are on the GPU: slower, but the same output")
-    p.add_argument("--prefix-cache-slots", type=int, default=8,
-                   help="DeltaNet state snapshots kept for prefix caching, ~33 MB of RAM each with a bf16 state (0 disables)")
+    p.add_argument("--prefix-cache-slots", type=int, default=16,
+                   help="DeltaNet state snapshots kept for prefix caching, ~33 MB of RAM each with a bf16 state (0 disables). A "
+                        "long document or a conversation takes 1 to 3 of them")
+    p.add_argument("--prefix-cache-ram", type=float, default=4.0, metavar="GB",
+                   help="RAM at most for the KV of conversations and documents in the prefix cache that make room on the GPU, "
+                        "0.5 GB per 19,000 tokens; taken as it is needed (0: they are dropped)")
     p.add_argument("--no-answer-cache", action="store_true",
                    help="compute an answer again as part of the next turn's prompt, instead of going on from the state after it: "
                         "slower, but the next answer does not depend on what is in the cache")
@@ -88,7 +95,8 @@ def main(argv=None):
         max_num_batched_tokens=args.max_num_batched_tokens, max_model_len=args.max_model_len,
         decode_prefill_tokens=args.decode_prefill_tokens, long_prompt_share=args.long_prompt_share,
         num_kv_blocks=args.num_kv_blocks, kv_offload=args.kv_offload, gpu_memory_utilization=args.gpu_memory_utilization,
-        prefix_cache_slots=args.prefix_cache_slots, cache_answers=not args.no_answer_cache,
+        prefix_cache_slots=args.prefix_cache_slots, prefix_cache_ram=args.prefix_cache_ram,
+        cache_answers=not args.no_answer_cache,
         speculative=not args.no_speculative, prompt_lookup=not args.no_prompt_lookup,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
         spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head,

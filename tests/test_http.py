@@ -1,17 +1,24 @@
-"""Ctrl+C (SIGINT) ends the HTTP server at once, whatever its clients are doing. Host only."""
+"""Ctrl+C (SIGINT) ends the HTTP server at once, whatever its clients are doing, and a client that goes away ends its
+request. Host only."""
 
 import asyncio
+import json
+import logging
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
+from qwen4_cutile.engine.request import Output
 from qwen4_cutile.server import __main__ as M
-from qwen4_cutile.server.http import HTTPServer
+from qwen4_cutile.server.http import HTTPError, HTTPRequest, HTTPServer
+from qwen4_cutile.server.openai_api import OpenAIAPI
 
 SERVER = """
 import asyncio, logging, sys
@@ -29,6 +36,17 @@ async def slow(req):
     finally:
         print("slow cancelled", flush=True)
 
+async def short(req):
+    print("short started", flush=True)
+    await asyncio.sleep(0.2)
+    return Response.json({"path": req.path, "body": req.body.decode()})
+
+async def silent(req):
+    async def produce(sse):
+        print("silent started", flush=True)
+        await asyncio.sleep(60)
+    return SSEStream(produce, on_disconnect=lambda: print("silent cut off", flush=True))
+
 async def stream(req):
     async def produce(sse):
         print("stream started", flush=True)
@@ -37,7 +55,7 @@ async def stream(req):
     return SSEStream(produce, on_disconnect=lambda: print("stream cut off", flush=True))
 
 try:
-    asyncio.run(HTTPServer({("GET", "/quick"): quick, ("GET", "/slow"): slow, ("GET", "/stream"): stream}).serve(
+    asyncio.run(HTTPServer({("GET", "/" + f.__name__): f for f in (quick, slow, short, silent, stream)}).serve(
         "127.0.0.1", int(sys.argv[1])))
 except KeyboardInterrupt:
     print("end", flush=True)
@@ -50,7 +68,7 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-class CtrlCTest(unittest.TestCase):
+class ServerTest(unittest.TestCase):
     def setUp(self):
         self.port = free_port()
         self.server = subprocess.Popen([sys.executable, "-c", SERVER, str(self.port)], stdout=subprocess.PIPE,
@@ -58,7 +76,6 @@ class CtrlCTest(unittest.TestCase):
         self.addCleanup(self.server.stdout.close)
         self.addCleanup(self.server.wait)
         self.addCleanup(self.server.kill)
-        self.clients = []
 
     def get(self, path):
         """Send a request on a connection that stays open. -> its socket"""
@@ -72,6 +89,12 @@ class CtrlCTest(unittest.TestCase):
         s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         return s
 
+    def line(self) -> str:
+        """The next line that the server prints, as in ctrl_c."""
+        return re.sub(r'^\S+ "(.*)" (\d+) \S+$', r"\1 \2", self.server.stdout.readline().rstrip())
+
+
+class CtrlCTest(ServerTest):
     def ctrl_c(self) -> list[str]:
         """-> the lines that the server has printed (requests: method, path, status) and were not read yet, sorted"""
         self.server.send_signal(signal.SIGINT)
@@ -104,6 +127,81 @@ class CtrlCTest(unittest.TestCase):
         self.assertEqual(self.ctrl_c(), ["GET /slow 499"] + ["GET /stream 499"] * 2 + ["end", "slow cancelled"] +
                          ["stream cut off"] * 2)
         self.assertEqual(slow.recv(1000), b"")
+
+
+class DisconnectTest(ServerTest):
+    def test_request_without_a_response_yet(self):
+        for path, started, end in (("/slow", "slow started", "slow cancelled"), ("/silent", "silent started", "silent cut off")):
+            s = self.get(path)
+            self.assertEqual(self.line(), started)
+            s.close()
+            self.assertEqual([self.line(), self.line()], [end, f"GET {path} 499"])
+
+    def test_reset_connection(self):
+        s = self.get("/slow")
+        self.assertEqual(self.line(), "slow started")
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))      # RST instead of FIN
+        s.close()
+        self.assertEqual([self.line(), self.line()], ["slow cancelled", "GET /slow 499"])
+
+    def test_requests_sent_ahead(self):
+        """The next request may come while one is in progress, also in pieces."""
+        s = self.get("/short")
+        self.assertEqual(self.line(), "short started")
+        s.sendall(b"GET /short HTTP/1.1\r\nContent-Length: 5\r\n\r\nab")
+        time.sleep(0.02)
+        s.sendall(b"cdeGET /quick HTTP/1.1\r\nConnection: close\r\n\r\n")
+        got = b""
+        while part := s.recv(1000):
+            got += part
+        self.assertEqual([r.split(b"\r\n\r\n")[-1] for r in got.split(b"HTTP/1.1 200 OK")[1:]],
+                         [b'{"path": "/short", "body": ""}', b'{"path": "/short", "body": "abcde"}', b"{}"])
+
+
+class APITest(unittest.TestCase):
+    """The API's part: a cancelled handler ends its requests in the engine."""
+
+    def setUp(self):
+        self.added, self.aborted = [], []
+        self.engine = SimpleNamespace(
+            tokenizer=SimpleNamespace(encode=lambda text, add_special_tokens: SimpleNamespace(ids=[1, 2, 3])),
+            config=SimpleNamespace(max_model_len=1000), running=[], waiting=[],
+            add_request=self.added.append, abort=self.aborted.append)
+        self.api = OpenAIAPI(self.engine, "x", SimpleNamespace(render=lambda messages, **kwargs: "x<think>"))
+
+    def request(self, **body):
+        return HTTPRequest("POST", "", "", {}, json.dumps(body).encode())
+
+    def run_api(self, coroutine):
+        with mock.patch.object(logging.getLogger("qwen4_cutile.api"), "disabled", True):
+            return asyncio.run(coroutine)
+
+    def test_cancelled(self):
+        chat = self.request(messages=[{"role": "user", "content": "hi"}], n=2)
+        for handler, req in ((self.api.chat, chat), (self.api.completions, self.request(prompt=[1, 2], n=2))):
+            async def leave():
+                task = asyncio.create_task(handler(req))
+                while len(self.added) < 2:
+                    await asyncio.sleep(0)
+                self.assertEqual(self.aborted, [])
+                task.cancel()
+                await asyncio.wait({task})
+                self.assertTrue(task.cancelled())
+            self.run_api(leave())
+            self.assertEqual(self.aborted, self.added)
+            self.added.clear()
+            self.aborted.clear()
+
+    def test_error_of_one_ends_the_others(self):
+        async def fail():
+            task = asyncio.create_task(self.api.completions(self.request(prompt=[1, 2], n=2)))
+            while len(self.added) < 2:
+                await asyncio.sleep(0)
+            self.added[1].callback(Output("", [], True, "error", error="too long"))
+            with self.assertRaisesRegex(HTTPError, "too long"):
+                await task
+        self.run_api(fail())
+        self.assertEqual(self.aborted, self.added)
 
 
 class EngineTest(unittest.TestCase):

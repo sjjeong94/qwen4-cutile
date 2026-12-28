@@ -22,13 +22,18 @@ class LongPromptTest(unittest.TestCase):
         e.cache, e.pool, e.prefix = SimpleNamespace(reset_slot=lambda s: None), BlockPool(blocks), None
         e.free_slots, e.spare_slots, e.copies, e.waiting, e.running = deque(range(slots)), (), {}, deque(), []
         self.now, self.steps, self.ends, self.preempted = 0.0, [], {}, 0
+        self.times = {}         # of each request's tokens
 
-        def step(seqs, *a, **k):        # 1 ms per token, and 5 ms
+        def step(seqs, *a, between=None, **k):        # 1 ms per token, and 5 ms
             self.steps.append({s.slot: len(s.tokens) for s in seqs})
-            self.assertLessEqual(sum(self.steps[-1].values()), BUDGET)
-            self.now += 0.005 + 0.001 * sum(self.steps[-1].values())
+            n = sum(self.steps[-1].values())
+            self.assertLessEqual(n, BUDGET)
+            for layer in range(40):
+                self.now += (0.005 + 0.001 * n) / 40
+                if between is not None and layer < 39:
+                    between()
             return SimpleNamespace(logits=None)
-        e.model = SimpleNamespace(step=step)
+        e.model, e.model_cls = SimpleNamespace(step=step), SimpleNamespace(decode_tokens=16)
         e._sample = lambda logits, rows: ([5] * len(rows), [None] * len(rows))
         preempt = e._preempt
 
@@ -45,6 +50,7 @@ class LongPromptTest(unittest.TestCase):
     def add(self, tokens, max_tokens=1):
         def done(out):
             self.assertIsNone(out.error)
+            self.times.setdefault(r.id, []).append(self.now)
             if out.finished:
                 self.ends[r.id] = self.now
         r = Request([7] * tokens, SamplingParams(max_tokens=max_tokens), done)
@@ -82,9 +88,43 @@ class LongPromptTest(unittest.TestCase):
             self.engine(share=share)
             self.add(40 * BUDGET)
             self.add(10, 10**6)                   # decodes all the time
-            while sum(sum(s.values()) > 500 for s in self.steps) < 40:
+            chunks = seen = 0
+            while chunks < 40:
                 self.e.step()
+                chunks += sum(sum(s.values()) > 500 for s in self.steps[seen:])
+                seen = len(self.steps)
             self.assertAlmostEqual(40 * 1.029 / self.now, share, delta=0.05)
+
+    def test_streams_do_not_pause_for_a_prompt(self):
+        """Not for a long one, nor for shorter ones, which come one after the other."""
+        self.engine()
+        streams = [self.add(10, 400) for _ in range(3)]
+        for _ in range(3):
+            self.e.step()
+        self.add(5 * BUDGET)
+        while len(self.ends) < 4:
+            if not self.e.waiting:
+                self.add(1000)
+            self.e.step()
+        self.drain()
+        for r in streams:
+            t = self.times[r.id]
+            self.assertLess(max(b - a for a, b in zip(t, t[1:])), E.Engine.PAUSE + 0.026 + 0.008 + 0.001)
+
+    def test_streams_without_blocks_to_spare(self):
+        """They wait for the end of the prefill step if they need a block."""
+        self.engine(blocks=20)
+        streams = [self.add(60, 100) for _ in range(2)]
+        self.e.step()
+        self.add(BUDGET)
+        self.drain()
+        self.assertEqual(self.preempted, 0)
+        for r in streams:
+            t = self.times[r.id]
+            self.assertEqual(len(t), 100)
+            waits = [b - a for a, b in zip(t, t[1:]) if b - a > 0.2]
+            self.assertEqual(len(waits), 1)
+            self.assertAlmostEqual(waits[0], 0.7, delta=0.05)           # after three steps between the layers
 
     def test_stream_of_short_prompts_does_not_starve_it(self):
         self.engine()

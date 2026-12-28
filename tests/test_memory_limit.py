@@ -92,6 +92,24 @@ class SlotsTest(unittest.TestCase):
         with self.assertRaisesRegex(MemoryError, rf"holds 0 of them.* {(least * 1_000_000 + 2 * GB) / GB:.1f} GB more"):
             st.slots_in(-2 * GB, 512, 430)
 
+    def test_more_blocks_where_the_cache_is_large_enough(self):
+        st, rest = ExpertStore.__new__(ExpertStore), 45_000
+        st.main_layers, st.bytes_per_expert = 40, 1_620_000
+        for slots, want in ((7600, 2048), (6900, 2048), (2851, 855), (1700, 512), (1518, 512)):
+            room = slots * st.bytes_per_expert + 1000
+            n, shared = st.share(room, 512, 430, 2048, rest)
+            self.assertEqual(shared, want)
+            self.assertLessEqual(n * st.bytes_per_expert + (shared - 512) * rest, room)
+            self.assertLess(slots - n, 44)
+        room = 7600 * st.bytes_per_expert
+        self.assertEqual(st.share(room, 512, 430), (7600, 512))                     # (as many as were asked for)
+        self.assertEqual(st.share(room, 4096, 430, 2048, rest), (7600, 4096))       # a context of 262,144 tokens
+        for work in (430, 860, 1720):       # there is always enough left for any step
+            for slots in range(st._least(512, work), 4000, 7):
+                n, shared = st.share(slots * st.bytes_per_expert, 512, work, 2048, rest)
+                self.assertGreaterEqual(shared, 512)
+                self.assertGreaterEqual(n, st._least(shared, work))
+
 
 if __name__ == "__main__":
     unittest.main()

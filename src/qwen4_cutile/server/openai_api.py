@@ -527,7 +527,7 @@ class OpenAIAPI:
                 lps[i] += out.logprobs or []
                 if out.finished:
                     finals[i] = out
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, HTTPError):      # the client has gone, or one of them failed
             self._abort(reqs)
             raise
         choices = []
@@ -615,7 +615,7 @@ class OpenAIAPI:
                 lps[i] += out.logprobs or []
                 if out.finished:
                     finals[i] = out
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, HTTPError):      # the client has gone, or one of them failed
             self._abort(reqs)
             raise
         choices = [{"index": i, "text": "".join(texts[i]),

@@ -7,6 +7,7 @@ import random
 import threading
 import time
 from collections import Counter, deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,7 +17,8 @@ from tokenizers import Tokenizer
 from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
 from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, select_tokens, take_rows
 from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
-from qwen4_cutile.engine.prefix_cache import BlockPool, LendingPool, PrefixCache, TieredPool
+from qwen4_cutile.engine.prefix_cache import (BlockPool, HostBlocks, LendingPool, PrefixCache, TieredPool,
+                                              common_blocks)
 from qwen4_cutile.engine.prompt_lookup import PromptLookup
 from qwen4_cutile.engine.request import Output, Request, Status
 from qwen4_cutile.kernels import gemm, sampling
@@ -48,12 +50,14 @@ class EngineConfig:
                                            # requests (1: a chunk of them in every step)
     max_model_len: int = 32768
     block_size: int = 64
-    num_kv_blocks: int | None = None       # None: size from free GPU memory
+    num_kv_blocks: int | None = None       # None: one context of max_model_len, and more if there is room (_plan_offload_model)
     kv_offload: bool = False               # contexts longer than the GPU's KV blocks: more blocks in host memory
     num_host_kv_blocks: int = 0            # (set by the engine)
     gpu_memory_utilization: float | None = None     # share of the GPU's memory to use at most (None: all that is free)
     eos_token_ids: tuple[int, ...] | None = None
-    prefix_cache_slots: int = 8            # DeltaNet state snapshots for prefix caching (0: off)
+    prefix_cache_slots: int = 16           # DeltaNet state snapshots for prefix caching (0: off)
+    prefix_cache_ram: float = 4.0          # GB of host memory at most for KV of the prefix cache that makes room on the GPU,
+                                           # taken as it is needed (0: none)
     speculative: bool = True               # MTP speculative decoding (if the checkpoint has MTP)
     spec_max_batch: int = 16               # speculate only while at most this many requests run (no gain above 16)
     num_spec_tokens: int = 3               # MTP drafts per request and step at most (MTP applied recursively), 1 to 3;
@@ -126,6 +130,14 @@ class Engine:
         req.aborted = True
         self._wake.set()
 
+    def call(self, f):
+        """f() on the engine's thread, between two steps: for what must not change under it, such as the prefix cache.
+        -> its result"""
+        done = Future()
+        self._inbox.put(("call", (f, done)))
+        self._wake.set()
+        return done.result(timeout=60)
+
     # ------------------------------------------------------------ engine thread
 
     def _run(self):
@@ -137,18 +149,34 @@ class Engine:
             self._ready.set()
             return
         self._ready.set()
+        done = False                # nothing more to do before the next step?
         while not self._stop:
             self._drain_inbox()
-            if not self.running and not self.waiting:
-                self._wake.wait(timeout=0.5)
-                self._wake.clear()
-                continue
             try:
-                self.step()
+                if self.running or self.waiting:
+                    self.step()
+                    done = False
+                    continue
+                done = done or not self._idle()
             except Exception as e:  # noqa: BLE001
                 log.exception("engine step failed")
                 for req in list(self.running) + list(self.waiting):
                     self._finish(req, "error", error=f"{type(e).__name__}: {e}")
+                done = True
+            if done:
+                self._wake.wait(timeout=0.5)
+                self._wake.clear()
+
+    def _idle(self) -> bool:
+        """No requests: up to 5 ms of work for the next ones. KV that only the prefix cache holds goes to host memory, and
+        popular experts are copied to the GPU. False if there is nothing left to do."""
+        if self._move_idle_blocks():
+            return True
+        self.pool.lend_idle()
+        if not hasattr(self.model, "workspace"):
+            return False
+        self.model.workspace(0)
+        return self.model.experts.fill()
 
     def _init_gpu(self):
         c = self.config
@@ -158,18 +186,20 @@ class Engine:
         if getattr(self.model_cls, "takes_reserve", False):
             extra["reserve_bytes"], extra["shared_slots"], extra["work_bytes"] = self._plan_offload_model()
             extra["margin_bytes"], extra["limit_bytes"] = self._memory_limits()
+            extra["more_shared"] = self._more_blocks
         self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
                                     weight_dtype=c.weight_dtype, **extra)
         c.speculative = c.speculative and self.model.has_mtp
         mc = self.model_cfg
         slot_bytes = self.cache_cls.bytes_per_slot(mc, c.gdn_state_dtype)
         block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=c.speculative, kv_dtype=c.kv_cache_dtype)
+        if extra.get("shared_slots"):
+            c.num_kv_blocks = self.model.experts.shared
         dev.trim()   # load-time temporaries, see dev.trim
         self.draft_head = self._make_draft_head(slot_bytes) if c.speculative else None
         if c.num_kv_blocks is None:
-            c.num_kv_blocks = max(16, int(self._kv_budget(slot_bytes) // block_bytes))
-        max_blocks_needed = c.max_num_seqs * -(-c.max_model_len // c.block_size)
-        c.num_kv_blocks = min(c.num_kv_blocks, max_blocks_needed)
+            c.num_kv_blocks = min(max(16, int(self._kv_budget(slot_bytes) // block_bytes)),
+                                  c.max_num_seqs * -(-c.max_model_len // c.block_size))
         # Free slots also take copies of states: for a step, of requests that verify drafts, and those of _copy_states
         self.free_slots = deque(range(c.max_num_seqs))
         self.spare_slots = range(c.max_num_seqs, c.max_num_seqs + self._extra_slots())     # for nothing but copies
@@ -196,13 +226,16 @@ class Engine:
         self.pool = LendingPool(c.num_kv_blocks, self.model.experts) if lending else BlockPool(c.num_kv_blocks)
         if c.num_host_kv_blocks:
             self.pool = TieredPool(self.pool, c.num_host_kv_blocks)
-        self.prefix = (PrefixCache(mc, self.cache, self.pool, c.prefix_cache_slots, c.block_size)
+        ram = c.prefix_cache_ram > 0 and not c.num_host_kv_blocks       # (TieredPool: the KV is in host memory already)
+        self.prefix = (PrefixCache(mc, self.cache, self.pool, c.prefix_cache_slots, c.block_size,
+                                   HostBlocks(self.cache.regions(), int(c.prefix_cache_ram * 1e9)) if ram else None)
                        if c.prefix_cache_slots > 0 else None)
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self._warmup()
         if hasattr(self.model, "workspace"):
             self.model.workspace(0)
+            self.model.experts.popular[:] = 0       # (the warm-up's prompts are no text)
         self.pool.lend_idle()     # only now: the warm-up uses free blocks without allocating them
 
     def _memory_limits(self) -> tuple[int, int | None]:
@@ -210,6 +243,9 @@ class Engine:
         share, (_, total) = self.config.gpu_memory_utilization, self._mem_info()
         margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
         return int(margin), None if share is None else int(share * total)
+
+    MORE_KV_BLOCKS = 2048       # 131,072 tokens
+    _more_blocks = 0, 0         # up to so many instead of num_kv_blocks if there is room, and bytes each (more_shared)
 
     def _plan_offload_model(self) -> tuple[int, int, int]:
         """For a model that keeps weights in host memory and caches what it can on the GPU (Qwen4):
@@ -225,7 +261,8 @@ class Engine:
         c.prefix_cache_slots = 0 if not getattr(self.model_cls, "prefix_cache", True) else c.prefix_cache_slots
         slot_bytes = self.cache_cls.bytes_per_slot(mc, c.gdn_state_dtype)
         block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=c.speculative, kv_dtype=c.kv_cache_dtype)
-        if c.num_kv_blocks is None:
+        given = c.num_kv_blocks is not None
+        if not given:
             # a shared pool (requests are preempted when it runs out): one request of the full context,
             # or 2048 tokens for every slot, whichever is more; the rest of the GPU caches experts
             c.num_kv_blocks = -(-max(min(c.max_model_len, 32768) if c.kv_offload else c.max_model_len,
@@ -236,6 +273,8 @@ class Engine:
         layout = self.cache_cls.shared_layout(mc, c.block_size, c.speculative, c.kv_cache_dtype)
         if layout is not None:
             block_bytes = layout[1]     # what does not fit into the shared slot
+            if not given and not c.kv_offload:      # blocks that nobody uses hold experts
+                self._more_blocks = self.MORE_KV_BLOCKS, block_bytes
         # work: activations of a prefill chunk (its peak is in the MTP pass over it). workspace: graphs, small
         # buffers. Fitted to the worst mixes tried with chunks of 1024, 4096 and 8192 tokens: everything fit
         # into the work slots, and about the margin stayed free.
@@ -400,6 +439,12 @@ class Engine:
                 req.detok = IncrementalDetokenizer(self.tokenizer, req.params.stop, self.skip_special_tokens)
                 self._find_shared_prefix(req)
                 self.waiting.append(req)
+            elif kind == "call":
+                f, done = req
+                try:
+                    done.set_result(f())
+                except Exception as e:  # noqa: BLE001
+                    done.set_exception(e)
         for req in [r for r in self.waiting if r.aborted]:
             self.waiting.remove(req)
             self._finish(req, "abort")
@@ -412,7 +457,7 @@ class Engine:
     MIN_SHARED_TOKENS = 256
 
     def _find_shared_prefix(self, req: Request):
-        """Set req.shared_pos / shared_key: the whole blocks before the first user turn, i.e. the system
+        """Set req.shared_pos: the end of the whole blocks before the first user turn, i.e. of the system
         prompt and tools, which other conversations are likely to start with too."""
         if self.prefix is None:
             return
@@ -420,13 +465,54 @@ class Engine:
         end = next((i for i in range(len(ids) - 1) if ids[i] == start and ids[i + 1] == user), 0)
         pos = end // bs * bs
         if pos >= self.MIN_SHARED_TOKENS:
-            req.shared_pos, req.shared_key = pos, self.prefix.key(ids, pos)
+            req.shared_pos = pos
 
-    def _shared_pending(self, req: Request) -> bool:
-        """Is a running request about to cache the system prompt req starts with? Then req waits for
-        that entry instead of computing the same tokens in the same steps."""
-        return req.shared_pos > 0 and any(r.shared_key == req.shared_key and r.shared_pos in r.snap_points
-                                          for r in self.running)
+    def _found(self, req: Request):
+        """The prefix cache's entry that a request can start from, or None."""
+        return self.prefix.lookup(req.keys(self.config.block_size), req.num_tokens) if self.prefix is not None else None
+
+    def _left(self, req: Request) -> int:
+        """Tokens that a request has to compute before its next one."""
+        found = self._found(req) if req.status == Status.WAITING else None
+        return req.num_tokens - (found.pos if found is not None else req.num_cached)
+
+    def _pending(self, req: Request) -> bool:
+        """Is a running request about to cache a beginning that req has as well (a system prompt, a document, the whole
+        prompt), and more of it than is there now? Then req waits for that entry instead of computing the same tokens in
+        the same steps."""
+        bs = self.config.block_size
+        for r in self.running if self.prefix is not None else ():
+            if r.snap_points:
+                both = min(common_blocks(req.keys(bs), r.keys(bs)) * bs, req.num_tokens - 1)
+                point = max((q for q in r.snap_points if q <= both), default=0)
+                if point >= self.MIN_SHARED_TOKENS and point - (req.num_tokens - self._left(req)) >= self.MIN_SHARED_TOKENS:
+                    return True
+        return False
+
+    SNAP_EVERY = 4096       # tokens of a long prompt from one snapshot to the next, about
+
+    def _snap_points(self, req: Request) -> list[int]:
+        """Where to take snapshots of a request's state, beyond what it found in the cache: at the end of the system prompt
+        and of the prompt, and at regular distances in between, for another question about the same document. The state is
+        rounded at each of them, so they depend on the prompt alone: a request that starts from an entry computes the same
+        as one that finds none.
+
+        But the second prompt with a long beginning in common has one where it parts from the first, for the next ones (with
+        cache_answers: this one depends on what is in the cache)."""
+        c, bs, system = self.config, self.config.block_size, req.shared_pos
+        end = req.prompt_end(bs)
+        # Whole steps that leave a block's worth of tokens to requests that decode: steps a few tokens shorter than the
+        # distance would need another one to get to each snapshot
+        step = max(bs, (c.max_num_batched_tokens - bs) // bs * bs)
+        every = step * max(1, round(self.SNAP_EVERY / step))
+        points = {system, end, *range(every, system, every), *range(system + every, end, every)}
+        fork = min(end, self.prefix.parting(req.keys(bs))) if c.cache_answers else 0
+        req.fork_pos = fork if fork - req.num_cached >= self.MIN_SHARED_TOKENS else 0
+        if req.fork_pos:
+            points.add(fork)
+            if fork < end <= fork + self.prefix.CHEAP:      # one step instead of two
+                points.remove(end)
+        return [q for q in sorted(points) if q > req.num_cached]
 
     @staticmethod
     def _chunk(req: Request, n: int) -> int:
@@ -441,12 +527,18 @@ class Engine:
         return max(0, -(-upto // self.config.block_size) - len(req.blocks))
 
     def _grow(self, req: Request, upto: int, reserve: int = 0) -> bool:
-        """Give req blocks up to position `upto`, keeping `reserve` blocks free (evicts cache entries)."""
+        """Give req blocks up to position `upto`, keeping `reserve` blocks free (evicts cache entries). Between the layers of
+        a prefill step there are none to be had: they may hold experts that it uses."""
         need = self._blocks_needed(req, upto)
-        while len(self.pool) < need + reserve and self.prefix is not None and self.prefix.evict_one():
-            pass
+        if self._between:
+            return need == 0
         if need + reserve > len(self.pool):
-            return False
+            c, held = self.config, {b for r in (*self.running, req) for b in r.blocks}
+            if self.prefix is None or need + reserve > c.num_kv_blocks + c.num_host_kv_blocks - len(held):
+                return False        # (not even with an empty cache)
+            while need + reserve > len(self.pool):
+                if not self.prefix.free_blocks():
+                    return False
         # (more than half of the GPU's blocks)
         long = 2 * req.num_tokens > self.config.num_kv_blocks * self.config.block_size
         req.blocks.extend(self.pool.alloc(need, long))
@@ -465,8 +557,10 @@ class Engine:
         req.drafts = []
 
     def _preempt(self, victim: Request):
-        """Drop a running request's state; it will be re-prefilled (prompt + output so far)."""
+        """Stop a running request to make room for others. Later it goes on from what the prefix cache has: the state at the
+        end of the last whole block, if there is a copy of it. The rest of prompt and output is computed again."""
         log.warning("preempting request %d (%d tokens)", victim.id, victim.num_tokens)
+        self._keep_answer(victim)
         self.running.remove(victim)
         self._release(victim)
         victim.status = Status.WAITING
@@ -480,11 +574,12 @@ class Engine:
 
     def _is_long(self, req: Request) -> bool:
         """Does req have more to compute than fits into a step?"""
-        return req.num_tokens - req.num_cached > self.config.max_num_batched_tokens
+        most = self.config.max_num_batched_tokens
+        return req.num_tokens - req.num_cached > most and self._left(req) > most    # (few get to the lookup)
 
     def _num_active(self) -> int:
-        """Running requests without those in the middle of a long prompt, which do not decode soon."""
-        return sum(not self._is_long(r) for r in self.running)
+        """Running requests without those in the middle of a long prompt, or of a prefill step, which do not decode soon."""
+        return sum(not self._is_long(r) and r not in self._prompts for r in self.running)
 
     MAX_DRAFTS = 8      # the MTP's for a step, all requests together
 
@@ -528,21 +623,22 @@ class Engine:
         """Start a waiting request if there are blocks for its prompt, besides those that running prompts will
         need. Returns the tokens to compute in this step (0: not started)."""
         bs = self.config.block_size
+        hit = self._found(req)
         if self.prefix is not None:   # keep a system prompt in use, also when a longer entry is hit
-            self.prefix.touch(req.shared_key)
-        hit = self.prefix.lookup(req.key_ids) if self.prefix is not None else None
+            self.prefix.touch(req.keys(bs), req.shared_pos)
         if hit is not None:  # share the cached prefix's KV blocks (state is copied once admitted)
             req.blocks = self.prefix.pin(hit)
-            req.num_cached = req.cached_tokens = hit.pos
+            req.num_cached, req.cached_tokens = hit.pos, min(hit.pos, len(req.prompt_ids))
         if self.prefix is not None:
-            p = (len(req.prompt_ids) - 1) // bs * bs
-            req.snap_points = [q for q in sorted({req.shared_pos, p}) if q > req.num_cached]
+            req.snap_points = self._snap_points(req)
         n = self._chunk(req, min(req.num_tokens - req.num_cached, budget))
         # keep a block per running seq for decode growth
         rest = self._blocks_needed(req, req.num_tokens) - self._blocks_needed(req, req.num_cached + n)
         reserve = len(self.running) + self._prompt_blocks() + rest
         if (self._is_long(req) and self._stuck(req)) or not self._grow(req, req.num_cached + n, reserve):
-            self._release(req)       # unpin; the slot was never taken
+            if hit is not None:
+                self.prefix.unpin(hit)
+            self._release(req)       # (the slot was never taken)
             req.cached_tokens = 0
             return 0
         self.waiting.remove(req)
@@ -553,7 +649,10 @@ class Engine:
         if hit is None:
             self.cache.reset_slot(req.slot)
         else:
-            self.prefix.load(hit, req.slot, req.key_ids)
+            self.prefix.fetch(hit, req.blocks)
+            self.prefix.load(hit, req.slot, req.ids(hit.pos - bs, hit.pos))
+            if not req.output_ids:      # (else it is the same request again, see _preempt)
+                self.prefix.learn(hit, req.num_tokens, not req.fork_pos)
         req.status = Status.RUNNING
         self.running.append(req)
         return n
@@ -568,7 +667,6 @@ class Engine:
         c = self.config
         budget = c.max_num_batched_tokens
         plan: list[tuple[Request, int]] = []
-        max_drafts = self._room() if c.speculative else 0
         decoding = any(r.num_tokens - r.num_cached == 1 for r in self.running)
         prefill_budget = c.decode_prefill_tokens if decoding and c.decode_prefill_tokens > 0 else budget
         long_due = time.monotonic() >= self._long_at
@@ -579,9 +677,7 @@ class Engine:
             if req not in self.running or budget <= 0 or self._is_long(req):
                 continue
             remaining = req.num_tokens - req.num_cached
-            # drafts that fit the budget and leave room for the token sampled after them
-            req.verify = max(0, min(len(req.drafts), max_drafts, budget - 1, c.max_model_len - req.num_tokens - 1,
-                                    req.params.max_tokens - len(req.output_ids) - 1)) if remaining == 1 else 0
+            req.verify = self._num_verify(req, budget - 1) if remaining == 1 else 0
             if req.verify and not self._grow(req, req.num_cached + 1 + req.verify):
                 req.verify = 0       # drafts are not worth taking blocks from another request
             if req.verify:
@@ -608,7 +704,7 @@ class Engine:
                     full = True      # it waits for the slot or blocks that younger requests would take
                     break
                 continue
-            if self._shared_pending(req):
+            if self._pending(req):
                 continue
             n = self._admit(req, min(budget, prefill_budget - kept))
             if n == 0:
@@ -628,14 +724,10 @@ class Engine:
     def _long_chunk(self, budget: int, plan: list, admit: bool) -> int:
         """Add a chunk of one long prompt to the plan (admit: waiting ones may start): in turns of the oldest one,
         so that it never waits for ever, and of the one with the least left to compute."""
-        left = {}
-        for r in self.running:
-            if self._is_long(r):
-                left[r.id] = r.num_tokens - r.num_cached, r
+        left = {r.id: (self._left(r), r) for r in self.running if self._is_long(r)}
         for r in self.waiting if admit and self.free_slots else ():
-            if self._is_long(r) and not self._shared_pending(r):
-                hit = self.prefix.lookup(r.key_ids) if self.prefix is not None else None
-                left[r.id] = r.num_tokens - (hit.pos if hit else 0), r
+            if self._is_long(r) and not self._pending(r):
+                left[r.id] = self._left(r), r
         self._blocked = None
         if not self.free_slots:
             self._blocked = min(filter(self._is_long, self.waiting), key=lambda r: r.arrival, default=None)
@@ -665,13 +757,26 @@ class Engine:
         return SeqInput(tokens, start, r.slot, r.blocks, **kw)
 
     def step(self):
-        start = time.monotonic()
+        start, self._decode_time = time.monotonic(), 0.0
         self._step()
-        if self._long_step:
+        if self._long_step:         # what the prompts took, less what the others had of their share already
             now, share = time.monotonic(), self.config.long_prompt_share
-            self._long_at = now + (now - start) * (1 / share - 1)
+            self._long_at = now + (now - start - self._decode_time) * (1 / share - 1) - self._decode_time
+
+    # KV that only the prefix cache holds takes slots from the expert cache. With more than IDLE_BLOCKS on the GPU it goes to
+    # host memory, up to MOVE_BLOCKS per step (53 MB, 4 ms), and comes back when a request goes on from it (18,000
+    # tokens: 45 ms).
+    IDLE_BLOCKS, MOVE_BLOCKS = 512, 32
+
+    def _move_idle_blocks(self) -> bool:
+        used = self.config.num_kv_blocks - len(self.pool)
+        if used <= self.IDLE_BLOCKS or self.prefix is None or self.prefix.host is None:
+            return False
+        used -= len({b for r in self.running for b in r.blocks})
+        return used > self.IDLE_BLOCKS and self.prefix.free_blocks(self.MOVE_BLOCKS)
 
     def _step(self):
+        self._move_idle_blocks()
         self.pool.lend_idle()
         plan = self._schedule()
         if not plan:
@@ -681,12 +786,75 @@ class Engine:
                 self._finish(req, "error", error=f"request does not fit in the KV cache ({req.num_tokens} "
                                                  f"tokens; the cache holds {kv_tokens})")
             return
+        self._lend_workspace(plan)
+        decodes = [(r, n) for r, n in plan if r.num_tokens - r.num_cached == 1]
+        prompts = [p for p in plan if p not in decodes]
+        most = self.model_cls.decode_tokens
+        if not decodes or not prompts or sum(n for _, n in decodes) > most or sum(n for _, n in plan) <= most:
+            self._forward(plan)
+            return
+        self._prompts = [r for r, _ in prompts]
+        try:
+            self._decode(decodes)
+            self._blocks_for_between([r for r, _ in decodes if r.status == Status.RUNNING])
+            self._forward(prompts, between=self._decode_between)
+        finally:
+            self._prompts = []
+
+    # ---- decode steps between the layers of a prefill step. A step with a prompt takes 0.2 to 5 s, and in the meantime the
+    # other requests' next tokens would have to wait. So they do not take part in it, but have steps of their own: one before
+    # it, and then one about every PAUSE seconds. (Each makes the prompt wait for as long as it takes, about 40 ms.)
+    PAUSE = 0.08
+    BETWEEN_TOKENS = 640            # KV set aside for these steps, all requests together: 40 steps of 16 tokens
+    _prompts: list[Request] = []    # the requests whose prompts such a step computes
+    _between = False                # is it one of those steps now?
+    _decoded_at = _decode_time = 0.0        # end of the last one, and what they took since step() began
+
+    def _decode(self, plan: list[tuple[Request, int]]):
+        start = time.monotonic()
+        self._forward(plan)
+        self._decoded_at = time.monotonic()
+        self._decode_time += self._decoded_at - start
+
+    def _blocks_for_between(self, reqs: list[Request]):
+        """KV blocks for these requests' next tokens, if enough are left for the prompts and a few steps after this one."""
+        for r in reqs:
+            most = min(r.num_tokens + self.BETWEEN_TOKENS // len(reqs), len(r.prompt_ids) + r.params.max_tokens,
+                       self.config.max_model_len)
+            for upto in (most, min(most, r.num_tokens + self.config.block_size)):
+                if self._grow(r, upto, len(self.running) + self._prompt_blocks()):
+                    break
+
+    def _decode_between(self):
+        """(Qwen4Model.step's `between`)"""
+        if time.monotonic() - self._decoded_at < self.PAUSE:
+            return
+        reqs = [r for r in sorted(self.running, key=lambda r: r.arrival) if r not in self._prompts
+                and r.num_tokens - r.num_cached == 1 and not self._blocks_needed(r, r.num_tokens)]
+        for r in reqs:
+            r.verify = self._num_verify(r, len(r.blocks) * self.config.block_size - r.num_tokens)
+        if reqs:
+            self._between = True
+            try:
+                self._decode([(r, 1 + r.verify) for r in reqs])
+            finally:
+                self._between = False
+
+    def _num_verify(self, req: Request, most: int) -> int:
+        """How many of its drafts a request that decodes verifies in the next step: what fits (most: into the caller's
+        limits), and leaves room for the token sampled after them."""
+        c = self.config
+        return max(0, min(len(req.drafts), self._room() if c.speculative else 0, most, c.max_model_len - req.num_tokens - 1,
+                          req.params.max_tokens - len(req.output_ids) - 1))
+
+    def _forward(self, plan: list[tuple[Request, int]], between=None):
+        """One step of the model for (request, tokens) each, and what follows from its logits."""
         seqs, rows = [], []   # rows: (logit row, request, context extra)
         # one for each request that verifies drafts; those with a copy of a state are used last
         spares = sorted([*self.spare_slots, *self.free_slots], key=lambda s: s not in self.copies)
         snaps = []            # (request, prefix cache entry) whose snapshots this step writes
         c = self.config       # ahead: tokens a prefill's next chunk can have at most
-        ahead = c.decode_prefill_tokens if c.decode_prefill_tokens > 0 and len(plan) > 1 else c.max_num_batched_tokens
+        ahead = c.decode_prefill_tokens if c.decode_prefill_tokens > 0 and len(self.running) > 1 else c.max_num_batched_tokens
         for j, (r, n) in enumerate(plan):
             if r.verify and not spares:      # new requests have just taken the last free slots
                 r.verify, n = 0, 1
@@ -703,20 +871,26 @@ class Engine:
                 snap = None
                 if r.snap_points and r.num_cached < r.snap_points[0] <= r.num_cached + n:
                     point = r.snap_points.pop(0)
-                    entry = self.prefix.reserve(r.key_ids, point, shared=point == r.shared_pos)
+                    kind = ("system" if point == r.shared_pos else "fork" if point == r.fork_pos else
+                            "inner" if r.snap_points else "end")
+                    entry = self.prefix.reserve(r.keys(c.block_size), point, kind, r.prompt_end(c.block_size))
                     if entry is not None:
                         snaps.append((r, entry))
                     # without a row the state is still rounded there, so outputs do not depend on it
                     snap = (-1 if entry is None else entry.snap, point - r.num_cached)
                 end = r.num_cached + n
                 seqs.append(self._seq(r, r.ids(r.num_cached, end), r.num_cached, logit_rows=int(done), snapshot=snap,
+                                      decode=None if snap is None else False,       # (only prefill kernels take snapshots)
                                       next_tokens=None if done else r.ids(end, end + ahead)))
                 if done:
                     rows.append((len(rows), r, []))
-        self._lend_workspace(plan)
         batch = ForwardBatch(seqs, self.config.block_size)
-        res = self.model.step(batch, self.cache,
-                              snapshots=self.prefix.snapshots if snaps else None)
+        try:
+            res = self.model.step(batch, self.cache, snapshots=self.prefix.snapshots if snaps else None, between=between)
+        except BaseException:
+            for _, entry in snaps:
+                self.prefix.cancel(entry)
+            raise
         for r, entry in snaps:
             self.prefix.commit(entry, r.blocks)
 
@@ -792,11 +966,12 @@ class Engine:
         return out
 
     def _keep_answer(self, req: Request):
-        """Enter a finished request's last state copy into the prefix cache: the next turn of a chat repeats the
-        answer. (From a step before the last one: the MTP has not run over that one's tokens.)"""
+        """Enter the last copy of a request's state into the prefix cache, when it ends (the next turn of a chat repeats the
+        answer) or has to stop. (From a step before the last one: the MTP has not run over that one's tokens.)"""
         if self.copies.get(req.copy_slot) is not req:
             return
-        entry = self.prefix.reserve(req.key_ids, req.copy_pos)
+        bs = self.config.block_size
+        entry = self.prefix.reserve(req.keys(bs), req.copy_pos, "answer", req.prompt_end(bs))
         if entry is not None:
             self.prefix.save(req.copy_slot, entry.snap)
             self.prefix.commit(entry, req.blocks)
@@ -830,12 +1005,15 @@ class Engine:
     # that are not cached, and unlikely drafts were rejected 9 times in 10. (0.4, 0.5, 0.8) and
     # (0.5, 0.65, 0.9) were 4-6% slower.
     DRAFT_MIN_P = (0.3, 0.5, 0.8)
+    # With more requests than gain from that on a small expert cache (Qwen4Model.draft_requests), each gets one draft at most,
+    # and only from this probability on.
+    SURE_P = 0.9
 
     def _draft(self, plan, res, starts):
         """Run the MTP layer over every position committed this step (keeps its KV complete) and
         take a draft for each request that decodes next. If a copy of the request's own text starts with the same
         token (_copies), the copy is the draft. Otherwise, while the drafts are likely enough
-        (DRAFT_MIN_P), up to _max_drafts() in all, another MTP pass drafts one more token: its input
+        (DRAFT_MIN_P, SURE_P), up to _max_drafts() in all, another MTP pass drafts one more token: its input
         hidden state is the MTP output of the row that drafted the last one, standing in for the main
         model's at that position."""
         c = self.config
@@ -870,7 +1048,10 @@ class Engine:
         if not need:
             return
         prob = [1.0] * len(need)
-        most, copies = self._max_drafts(), self._copies(need)
+        copies, least = self._copies(need), self.DRAFT_MIN_P
+        if self._num_active() > getattr(self.model, "draft_requests", 99):
+            least = (self.SURE_P,)
+        most = min(self._max_drafts(), len(least))
         for k in range(most):
             self._read_ahead(need, copies)
             nxt = []                 # (request, probability of its drafts, row of the last one's hidden state)
@@ -878,7 +1059,7 @@ class Engine:
                 copy = copies.pop(r.id, None)
                 if copy and copy[0] == d:
                     r.drafts = copy
-                elif q * p >= self.DRAFT_MIN_P[k]:
+                elif q * p >= least[k]:
                     r.drafts.append(d)
                     # the next pass writes MTP KV at the position before that draft, so the block must
                     # exist; the next verify needs it anyway

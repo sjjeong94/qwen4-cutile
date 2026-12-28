@@ -74,6 +74,12 @@ def free_memory(margin: int = 0, limit: int | None = None) -> int:
     return room
 
 
+def available_ram() -> int:
+    """Bytes of host memory that can be taken without swapping."""
+    with open("/proc/meminfo") as f:
+        return next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable"))
+
+
 def launch(kernel, grid, *args):
     """Launch a cuTile kernel on the process stream. grid: int or tuple (padded to 3D)."""
     if isinstance(grid, int):

@@ -73,6 +73,22 @@ CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS"}
 
 
+class Reader(asyncio.StreamReader):
+    """Knows at once when the client ends the connection, also while nobody reads. What the client has sent before stays."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.ended = asyncio.Event()
+
+    def feed_eof(self):
+        super().feed_eof()
+        self.ended.set()
+
+    def set_exception(self, exc):
+        super().set_exception(exc)
+        self.ended.set()
+
+
 class HTTPServer:
     def __init__(self, routes: dict[tuple[str, str], Handler]):
         self.routes = routes
@@ -81,22 +97,24 @@ class HTTPServer:
     async def serve(self, host: str, port: int):
         """Serve until cancelled (Ctrl+C), then cut off the open connections, also those with a request in progress.
         asyncio's own Server.serve_forever would wait for the clients to close them, and many keep idle ones."""
-        server = await asyncio.start_server(self._conn, host, port, limit=MAX_BODY)
+        loop = asyncio.get_running_loop()
+        server = await loop.create_server(lambda: asyncio.StreamReaderProtocol(
+            Reader(limit=MAX_BODY, loop=loop), self._conn, loop=loop), host, port)      # (as asyncio.start_server does)
         try:
-            await asyncio.get_running_loop().create_future()
+            await loop.create_future()
         finally:
             server.close()
             for writer in self.writers:
                 writer.transport.abort()     # (close would wait until the client has read everything)
 
-    async def _conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    async def _conn(self, reader: Reader, writer: asyncio.StreamWriter):
         self.writers.add(writer)
         try:
             while True:
                 req = await self._read_request(reader, writer)
                 if req is None:
                     break
-                keep = await self._dispatch(req, writer)
+                keep = await self._dispatch(req, reader, writer)
                 if not keep or req.headers.get("connection", "").lower() == "close":
                     break
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -149,11 +167,11 @@ class HTTPServer:
             body = await reader.readexactly(n)
         return HTTPRequest(method.upper(), path, query, headers, body)
 
-    async def _dispatch(self, req: HTTPRequest, writer) -> bool:
+    async def _dispatch(self, req: HTTPRequest, reader: Reader, writer) -> bool:
         t0 = time.monotonic()
         status, error = 500, None
         try:
-            status, keep, error = await self._handle(req, writer)
+            status, keep, error = await self._handle(req, reader, writer)
             return keep
         except asyncio.CancelledError:      # cut off by Ctrl+C
             status = 499
@@ -167,7 +185,23 @@ class HTTPServer:
                     peer, req.method, req.path, status, time.monotonic() - t0,
                     f" | {error}" if error else "")
 
-    async def _handle(self, req: HTTPRequest, writer) -> tuple[int, bool, str | None]:
+    @staticmethod
+    async def _while_connected(reader: Reader, coroutine):
+        """Its result. If the client ends the connection first (a timeout, or Stop in a chat), it is cancelled, which is a
+        ConnectionAbortedError here."""
+        task, ended = asyncio.ensure_future(coroutine), asyncio.ensure_future(reader.ended.wait())
+        try:
+            await asyncio.wait({task, ended}, return_when=asyncio.FIRST_COMPLETED)
+        finally:                    # (also if this is cancelled, by Ctrl+C)
+            ended.cancel()
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task})
+        if task.cancelled():
+            raise ConnectionAbortedError
+        return task.result()
+
+    async def _handle(self, req: HTTPRequest, reader: Reader, writer) -> tuple[int, bool, str | None]:
         if req.method == "OPTIONS":
             await self._write(writer, Response(204), True)
             return 204, True, None
@@ -178,7 +212,9 @@ class HTTPServer:
                 if any(p == req.path.rstrip("/") for _, p in self.routes):
                     raise HTTPError(405, f"method {req.method} not allowed")
                 raise HTTPError(404, f"no route for {req.method} {req.path}", code="not_found")
-            resp = await handler(req)
+            resp = await self._while_connected(reader, handler(req))
+        except ConnectionAbortedError:
+            return 499, False, None
         except HTTPError as e:
             resp = Response.json(e.body(), e.status)
             error = e.message
@@ -194,7 +230,7 @@ class HTTPServer:
             resp.writer = writer
             try:
                 await writer.drain()
-                await resp.producer(resp)
+                await self._while_connected(reader, resp.producer(resp))
             except (ConnectionError, asyncio.CancelledError):
                 if resp.on_disconnect:
                     resp.on_disconnect()

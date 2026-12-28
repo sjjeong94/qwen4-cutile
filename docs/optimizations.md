@@ -73,6 +73,10 @@ Three resources limit speed, and each optimization targets one of them:
 | [Faster key selection, one mask load per tile](#selecting-the-keys) | prompts over 2K tokens | 28K prompt: 12.2 -> 11.0 s; 126K: 90.9 -> 76.8 s, decode after it: 38 -> 46 tok/s |
 | [Queries that share their keys](#queries-that-share-their-keys) | prompts over 4K tokens | 28K prompt: 7.6 -> 6.2 s; 126K: 55.7 -> 34.8 s |
 | [Prefix caching](#prefix-caching) | multi-turn chat | second turn over 30K tokens: 0.22 s to first token |
+| [States kept inside long prompts](#long-documents) | questions about the same document | first token: 4.1 s, then 0.87 s for the second question and 0.32 s for the third |
+| [More KV blocks, and host memory behind them](#kv-in-host-memory) | long conversations and documents in turns | two chats of 18,000 tokens: 2.0 -> 0.36 s to first token |
+| [Decode steps during a prefill step](#decode-steps-during-a-prefill-step) | requests next to a new prompt | longest pause: 1.1 -> 0.18 s |
+| [Popular experts while nothing runs](#popular-experts-while-nothing-runs) | short prompts | 43% fewer experts missing in their first step (simulated) |
 | [Answers in the prefix cache](#answers) | multi-turn chat | first token after an answer of 300 tokens: 140 -> 59 ms; 1,200 tokens: 290 -> 86 ms |
 | [Conversations replace their own entries](#which-entry-goes) | several conversations | 8 at once: 272 -> 113 ms to the first token, 260 -> 327 tok/s |
 | [Shared system prompts](#shared-system-prompts) | many conversations | 2000-token system prompt: 1.45 -> 0.47 s |
@@ -99,7 +103,7 @@ Code: `kernels/gemm.py`, `kernels/qwen4.py`, `Weights` and `build_expert_cache` 
 Code: `ExpertStore` in `model/qwen4.py`, `moe_gate_up` and `moe_down` in `kernels/qwen4.py`.
 
 All experts sit in pinned host memory. The GPU memory left after the dense weights, KV cache, state
-slots and workspace becomes a cache of about 7,700 experts (74% of them) with LRU replacement; 512 of them
+slots and workspace becomes a cache of about 7,700 experts (74% of them) with LRU replacement; 2,048 of them
 give way when the KV cache [needs the memory](#kv-memory-as-expert-cache), and others during
 [a prefill step](#memory-that-is-only-sometimes-used).
 
@@ -168,8 +172,8 @@ At a fixed 6,336 slots, 8 requests went from 173 to 182 tok/s, so about half of 
 
 Code: `ExpertStore.lend` and `reclaim`, `Qwen4Cache.shared_layout`, `LendingPool` in `engine/prefix_cache.py`.
 
-The KV cache holds 32K tokens (512 blocks, 0.85 GB), and most of the time nearly all of it is unused. Its blocks
-and 512 of the expert slots are therefore the same memory:
+Most of the KV cache is unused most of the time. Its blocks and as many of the expert slots are therefore the same
+memory:
 
 - **One block is one slot.** A slot's four arrays (weights and scales of both matrices) take a block's keys, values
   and raw indexer keys of all 11 attention layers, to the byte. Only the indexer's group keys (45 KB per block)
@@ -180,8 +184,8 @@ and 512 of the expert slots are therefore the same memory:
   experts. They leave the slot table, and the block is zeroed. Host memory has every expert, so nothing is
   written back. The longest of 43 such calls took 2.8 ms.
 - **No waiting.** Table updates, zeroing and KV writes are ordered on the compute stream, and copies of experts wait
-  for the kernels before them. The slots that the GEMMs fill themselves ([below](#storing-misses-on-the-way)) are
-  never shared ones, because the host learns what they hold only at the next step.
+  for the kernels before them. If one of the slots that the GEMMs fill themselves
+  ([below](#storing-misses-on-the-way)) has to go, another one takes its place first (`_move_spares`).
 - **Free blocks are not harmless.** The bytes of an expert can be infinite numbers when read as keys or values, and
   0 * inf is NaN. So a kernel may read only blocks of its own sequence, also for keys that get no weight. (A first version
   of `_attn_prefill_sparse` read block 0 for them: long prompts got wrong answers once an expert was there.)
@@ -199,6 +203,16 @@ every row:
 
 A 32,000-token prompt takes as long as before (13.5 s to the first token, 107 tok/s after it). Entries of the
 [prefix cache](#prefix-caching) count as used blocks. fp8 and NVFP4 KV would fill only part of a slot and keep their own memory.
+
+**More blocks** (`MORE_KV_BLOCKS`, `ExpertStore.share`). The table is from 512 blocks, one request of 32K tokens. An
+unused block costs only its 45 KB, so by default there are now 2,048 (131,072 tokens), for conversations and documents
+[in the prefix cache](#kv-in-host-memory). The additional ones take the place of 42 experts.
+
+- They are at most 30% of the slots, and there are enough others for every step: 855 blocks with
+  `--gpu-memory-utilization 0.5`.
+- **The least recently used expert goes, wherever it is.** The slots that decode's GEMMs fill used to be never shared
+  ones, so the experts it brought in only replaced others there. With 2,048 shared slots 5.9% of the experts that 8
+  requests used were missing, with slots from everywhere 5.2%, as many as with 512 blocks.
 
 ### Memory that is only sometimes used
 
@@ -247,11 +261,12 @@ size, so there are fewer experts on the GPU and more reads over PCIe. The host s
 - **The output is the same**: the same tokens in every row, and the same log probabilities to the last bit for prompts of
   30 to 12,000 tokens at 0.5 and without a limit.
 - **Several requests** need more different experts per step than fit into a small cache, and at 0.5 they are slower
-  together than one alone. There it helps to draft for a single request only (`--spec-max-batch 1`: 2 requests 71 instead
-  of 60 tok/s), and to let the others wait (`--max-num-seqs 2` as well: 8 requests 66 instead of 54).
+  together than one alone. Drafts made it worse (2 requests: 71 tok/s without them), so now they get only
+  [almost certain ones](#drafts-with-a-small-expert-cache). Letting requests wait helps too, but then the last ones wait
+  long for their first token: with `--max-num-seqs 2 --spec-max-batch 1` 8 requests had 66 instead of 54 tok/s.
 - **What counts** is what `nvidia-smi` shows for the process: the memory pool, and up to 206 MiB outside of it (the CUDA
   context, the kernels' code, graphs), for which 256 MiB are set aside.
-- **The least** is what any step may need at once: the 512 slots that the KV cache may take back, 430 for the temporaries of
+- **The least** is what any step may need at once: 512 slots that the KV cache may take back, 430 for the temporaries of
   a prefill step, and 576 for decode steps and copies under way. That is 0.37 of this GPU. With less the server does not
   start, and says how much is missing. At 0.371 the heaviest mixes (16 requests at once with prompts of 1 to 4,097 tokens,
   4 with 5,000, one with 32,000) ran within the limit.
@@ -373,6 +388,25 @@ the MTP gives it and the drafts before it together at least 0.3 (first), 0.5 (se
 
 The output tokens were the same in all 18 prompts, greedy and sampled. New prompts miss the cache more than the
 repeated ones behind the 115 tok/s above.
+
+#### Drafts with a small expert cache
+
+Code: `DRAFT_SLOTS` in `model/qwen4.py`, `SURE_P` in `engine/engine.py`.
+
+With [less GPU memory](#less-gpu-memory) the experts of one request's drafts push out those that the next tokens of the
+others need. 2 requests gain from drafts with 3,700 expert slots and more, 3 or 4 with 5,700, and 5 to 8 with 6,500. With
+fewer slots each gets one draft at most, and only if its probability is at least 0.9: of those 86% were right, but only
+55% of the ones between 0.8 and 0.9. [Copies](#prompt-lookup) are verified as before.
+
+| tok/s, estimated from a replay of recorded routing | All drafts | None | Almost certain ones |
+|---|---|---|---|
+| 2,851 expert slots (`--gpu-memory-utilization 0.5`), 2 requests | 63 | 69 | 66 |
+| - 4 requests | 63 | 69 | 66 |
+| - 8 requests | 64 | 61 | 65 |
+| 4,100 slots, 4 requests | 98 | 107 | 103 |
+| 5,412 slots (0.75), 8 requests | 151 | 155 | 155 |
+
+In the first row 60 (all drafts) and 71 tok/s (none) were measured. Without the MTP there would be no copies either.
 
 #### MTP with several requests
 
@@ -518,7 +552,7 @@ compiles nothing.
 
 A prefill step processes up to 4,096 tokens (`--max-num-batched-tokens`). Larger chunks put more tokens
 on each expert, so an uncached expert crosses PCIe fewer times per prompt. The costs are about 240 fewer
-expert slots (more workspace) and longer pauses for requests that are decoding.
+expert slots (more workspace), and that new requests wait longer for the step of another prompt.
 
 ### Int8 activations
 
@@ -608,6 +642,25 @@ is likely to use as well: decode right after a 512-token prompt went from 84 to 
 Medians over 2 to 8 prompts from mixed topics, two runs each; n-gram rows in the page cache, no prefix cache,
 decode over the first 32 tokens. "Before" read missing experts in place, except that chunks from 2,048
 tokens copied all of the next layer's uncached experts ahead (8,188 tokens without that: 3.67 s).
+
+### Popular experts while nothing runs
+
+Code: `fill` in `ExpertStore`, `_idle` in `engine/engine.py`.
+
+After a request the cache holds the experts of its topic, and the next prompt may have another one. So while there are no
+requests, up to 256 experts (`FILL`) that the last 100 or so requests used most are copied in, in the place of those
+that they used least. This takes 35 ms, in pieces of 4 ms, so that a new request never waits longer than that.
+
+| Experts missing, mean of 70 chats about mixed topics (simulated on recorded routing) | Before | Now |
+|---|---|---|
+| First step of a prompt of up to 200 tokens | 224 | 128 |
+| First step of a longer prompt | 1,298 | 1,246 |
+| Each of the first 10 decode steps | 17.8 | 17.1 |
+| Each later decode step | 11.2 | 11.1 |
+
+A miss of the first step costs about 0.13 ms.
+
+More copies are not better: they push out what the last conversation needs for its next turn.
 
 ### Gated DeltaNet in chunks
 
@@ -799,8 +852,9 @@ How the question is asked does matter:
 `high` was no better than `low` (106 and 108 of 120, on the two harder documents). Keep one setting per document: its
 text comes first in the prompt, so another setting computes the document again instead of using the prefix cache.
 
-The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, cached
-prefixes are evicted first, then the youngest request is preempted and prefilled again later.
+The KV cache is paged in blocks of 64 tokens and shared by all requests. When it runs out, the KV of cached
+prefixes goes to [host memory](#kv-in-host-memory) first. Then the youngest request is preempted; later it goes on from
+its last whole block.
 
 ## 6. Host lookups
 
@@ -832,12 +886,58 @@ Code: `engine/engine.py`, `engine/prefix_cache.py`.
 
 ### Continuous batching
 
-Decodes and prefill chunks of any requests share a step, and new requests join between steps.
-`--decode-prefill-tokens` limits how much prefill a step may contain while others decode.
+All requests that decode share a step, prefill chunks of any requests share one, and new requests join between steps.
 
-In a step with a prompt's chunk, decoded tokens go through the prefill kernels too, which round differently. So the
-output of simultaneous requests can differ from that of the same requests one by one, also at temperature 0 (6 of 10
-requests of 60 to 100 tokens, always after such a step).
+### Decode steps during a prefill step
+
+Code: `_step`, `_decode_between` and `_blocks_for_between` in `engine/engine.py`, `between` in `Qwen4Model.step`,
+`settle` in `ExpertStore`.
+
+A step is one pass over all layers. While one computed a chunk of 4,096 tokens, all other requests waited: 1.1 s, and 2 s
+and more in long contexts. Now they have steps of their own, one before the chunk and then one about every 80 ms
+(`PAUSE`) between two of its layers.
+
+- **The host launches prefill layer by layer** anyway, as it reads each layer's routing. A decode step is another
+  CUDA graph on the same stream, so nothing has to be saved or restored.
+- **The expert cache** stays in use by both. Between two layers the table is that of the layer before, whose experts are
+  in place. An expert that was copied ahead for a later layer is not in the table yet; if a decode step needs it too, its
+  GEMMs store it a second time, and the layer gives one of the two slots back. Decode copies nothing else in the
+  meantime: the prompt's copies need PCIe.
+- **KV blocks** cannot be taken back from the expert cache in the middle of a prefill step. So the decoding requests get
+  blocks for their next tokens before it starts (640 tokens, all requests together). One that uses them up waits for the
+  next step.
+- **Their time counts**: after a chunk of a [long prompt](#long-prompts-next-to-other-requests) the others get less time
+  for themselves, by as much as they had during the chunk.
+
+| Two streams beside a prompt | Before | Now |
+|---|---|---|
+| Longest pause, prompt of 4,000 tokens | 1.10 s | 0.14 s |
+| Longest pause, 16,000 tokens | 1.09 s | 0.18 s |
+| Both streams together during the 16,000 tokens | 62 tok/s | 67 tok/s |
+| First token of the 16,000 tokens | 6.6 s | 7.7 s |
+
+The last two rows are from when only a part of these steps' time counted. Since then the prompt gets more of it
+([to be measured](todo.md#measure-again)).
+
+**The same output as alone.** In a shared step, decoded tokens went through the prefill kernels, which round
+differently, and 6 of 10 simultaneous requests of 60 to 100 tokens gave another answer than one by one, also at
+temperature 0. Now they always take the decode kernels, and all 10 give the same answers as one by one. Two cases still
+round differently:
+
+- Next to a request with more than 2,051 tokens of context, all tokens of a decode step take the kernel that reads
+  [selected keys only](#5-attention-and-long-contexts).
+- A prompt with at most 16 tokens left to compute takes the decode kernels, but not if it shares its step with another
+  prompt.
+
+`--decode-prefill-tokens` still limits how much prefill a step may contain while others decode.
+
+### Clients that go away
+
+Code: `Reader` and `_while_connected` in `server/http.py`.
+
+When a client closes its connection, because of a timeout or because the user stops the answer, its request ends within
+a step. This used to be so only for streams. Other requests ran to their end, which without `max_tokens` can be the rest
+of the context. A client that closes only its sending side counts as gone too.
 
 ### Long prompts next to other requests
 
@@ -864,15 +964,15 @@ Requests that arrive during a long prompt, streamed (150 tokens each):
 | The 480K prompt itself, with the requests above and 3 more | 548 s (12 short requests) | 573 s |
 
 The cost: a request that decodes for a long time takes half of the time from a long prompt, which can then take up to
-twice as long. A request's output pauses while a chunk is computed, 2 s in the 97K prompt and longer in longer ones.
+twice as long.
 
 ### Prefix caching
 
 KV blocks can be shared between requests, but a DeltaNet layer's state summarizes the whole prefix and
 cannot be cut into blocks. A cache entry is therefore a set of shared KV blocks **plus** a snapshot of
-all recurrent states at that position, kept in pinned host memory. The prefill step writes the snapshot in the middle of its chunk,
-so no extra step is needed. Each request leaves one at the last whole block of its prompt, which the
-next turn of the conversation reuses.
+all recurrent states at that position, kept in pinned host memory (33 MB). The prefill step writes the snapshot in the
+middle of its chunk, so no extra step is needed. Each request leaves one at the last whole block of its prompt, which
+the next turn of the conversation reuses.
 
 #### Answers
 
@@ -902,19 +1002,32 @@ activations, all of it by decoding) differ from each other by 0.07 to 0.27.
 
 #### Which entry goes
 
-Code: `reserve` and `evict_one` in `engine/prefix_cache.py`.
+Code: `evict_one`, `_likely` and `learn` in `engine/prefix_cache.py`.
 
-A turn makes two entries, and mostly the last one of a conversation is used again. When all 8 are taken, the first to go
-is one that a longer entry extends, the least recently used of them, if it added at most 1,024 tokens (`CHEAP`, 0.3 s to
-compute again). Only then goes another conversation's. The entry of a long document stays, as more questions about it
-may come. So 8 conversations fit, each with one entry.
+There are 16 snapshots (`--prefix-cache-slots`). When all are taken, the entry with the least worth goes: the tokens to
+compute again without it, counted from the next shorter entry of the same text, times how likely it is to be used.
 
-| Chats at once, 3 turns of 90 tokens each | Least recently used | Own entries first | And answers |
-|---|---|---|---|
-| 3: first token of the later turns | 86 ms | 87 ms | 73 ms |
-| 5 | 97 ms | 91 ms | 83 ms |
-| 8 | 272 ms | 113 ms | 109 ms |
-| 8: all tokens over the whole time | 260 tok/s | 327 tok/s | 329 tok/s |
+| Entry | Likely |
+|---|---|
+| Last one of a conversation, end of a system prompt, where the prompts of two requests part | 1 |
+| Last one inside a long prompt, for another question about the document | 0.5 |
+| End of a prompt, next to the end of its answer | 0.05 |
+| One that another request has gone on from | 0.02 |
+
+- **Age counts too.** The worth is counted from a clock that rises to the worth of each likely entry that goes. So the
+  entry of a long document outlives many short questions, but not for ever.
+- **Clients that change the answer**, for example by leaving out the thoughts, start their next turn from the end of the
+  prompt. The cache notices this and keeps those entries instead.
+
+| Prompt tokens to compute, mean (simulated) | 8 snapshots, 512 blocks, rule before | Now |
+|---|---|---|
+| 16 chats in turns, 240 new tokens each time | 833 | 129 |
+| 12 chats of 9,000 tokens in turns | 9,512 | 307 |
+| 2 agents, tool results of 200 to 2,500 tokens | 4,476 | 1,369 |
+| 9 documents of 9,000 tokens asked about in turns | 9,047 | 386 |
+| 10 chats and 5 documents of 5,000 to 20,000 tokens, some more often than others | 4,385 | 875 |
+
+With more conversations in turn than snapshots each one computes its whole prompt again (18 chats: 833).
 
 ### Shared system prompts
 
@@ -923,7 +1036,7 @@ could not use it. Prefill now also stops at the first user turn and takes a snap
 system prompt and tools.
 
 - System prompts under 256 tokens (`MIN_SHARED_TOKENS`) are skipped.
-- Requests that arrive while another one is computing the same system prompt wait for its entry.
+- Requests that arrive while another one is computing the same system prompt wait for its entry (`_pending`).
   Unrelated requests are not held back.
 - Every use marks the entry as recent, so a long conversation does not evict it.
 
@@ -936,6 +1049,51 @@ system prompt and tools.
 The first request pays for one more prefill step. Requests that hit the entry of a prompt or a system prompt produced
 the same greedy tokens as cold ones ([not so](#answers) with an answer's). Compared with the feature switched off, greedy
 output can differ, because chunk boundaries round the DeltaNet state (5 of 9 prompts did).
+
+### Long documents
+
+Code: `_snap_points` in `engine/engine.py`, `parting` in `engine/prefix_cache.py`.
+
+Another question about the same document is a new conversation. The entries at the end of the first one's prompt and
+answer are of no use to it, as they go on beyond the document. So there are two more kinds:
+
+- **Every 4,032 tokens of a prompt** (63 blocks). A step ends at each snapshot, and next to requests that decode it has a
+  few tokens less than 4,096. Snapshots every 4,096 tokens would need one more step of a few tokens each.
+- **Where two prompts part.** The second question computes the rest of the document from the last of those snapshots on,
+  and leaves one at the end of what it has in common with the first. From the third question on, only the question is
+  left to compute. Where this entry lies depends on the questions before, so an answer [can differ](#answers) from one
+  without it, as with the entries of answers. `--no-answer-cache` leaves out both.
+
+Requests that arrive while the same document is computed wait for its entries, as with system prompts. So the prompt of
+an API call with `n` > 1 is computed once.
+
+| Time to first token | Before | Now |
+|---|---|---|
+| Documents of 9,000 to 20,000 tokens, first question | 4.09 s | 3.9 s |
+| - second question | 4.11 s | 0.87 s |
+| - third question | 4.09 s | 0.32 s |
+| Three documents of 9,000 tokens in turns, later questions | 2.71 s | 0.41 s |
+| Four requests at once with the same prompt of 800 tokens, the last one | 0.82 s | 0.60 s |
+
+### KV in host memory
+
+Code: `HostBlocks` and `free_blocks` in `engine/prefix_cache.py`, `_move_idle_blocks` and `_preempt` in
+`engine/engine.py`.
+
+When the KV blocks ran out, the least recently used entry was lost, and a preempted request computed its prompt and output
+again. Now their KV goes to pinned host memory, bit for bit, and comes back when a request starts from the entry
+(18,000 tokens: 0.5 GB, 45 ms).
+
+- **Up to 4 GB** (`--prefix-cache-ram`), 153,000 tokens. The memory is taken in pieces of 256 MB when it is needed, and
+  only as long as 3 GB stay available to other programs.
+- **Before the blocks run out**: KV that only the cache holds takes slots from the [expert cache](#2-expert-cache). With more than
+  512 such blocks on the GPU, the least recently used ones go, at most 32 per step (4 ms).
+- **Each block once.** Copies are found by the tokens up to their end, so entries that begin with the same text share
+  them, and the next turn of a chat copies only what is new.
+
+| Two chats of 18,000 tokens in turns, 300 new tokens each time | Before | With the snapshots above | And with more blocks and host memory |
+|---|---|---|---|
+| First token of the later turns | 5.13 s | 2.02 s | 0.36 s |
 
 ## 8. Sampling
 
@@ -957,14 +1115,15 @@ The defaults favor quality and one to a few requests.
 | Setting | Use it when | Cost |
 |---|---|---|
 | `SERVE_QWEN4_DENSE_INT4=gdn,attn,shared,head` | throughput with many requests matters most | quality, see below |
-| `--decode-prefill-tokens 1024` | long prompts arrive while others are decoding | slower prefill for those prompts |
+| `--decode-prefill-tokens 1024` | new requests should wait less for a prompt's step while others decode | slower prefill for those prompts |
 | `--long-prompt-share 0.8` | long prompts matter more than the requests next to them (0.2: the other way round) | those get a fifth of the time while a long prompt is computed |
-| `--max-num-batched-tokens 2048` | mostly short chats, or shorter pauses wanted | slower prefill of long prompts |
+| `--max-num-batched-tokens 2048` | new requests should always wait less for a prompt's step | slower prefill of long prompts |
 | `--max-model-len 131072` | prompts of up to 128K tokens | 35 s to the first token at 126K tokens; about 120 fewer expert slots, and those that a long prompt's KV takes |
 | `--kv-offload --max-model-len 524288` | prompts of up to 512K tokens | 7.4 GB more RAM (25 GB in all), 4.3 minutes to the first token at 510K tokens; [see above](#contexts-beyond-the-gpu) |
 | `--max-num-seqs 4` | few simultaneous requests: 160 more expert slots | requests beyond 4 wait |
 | `--gpu-memory-utilization 0.5` | other programs need GPU memory: the server uses at most this share of it | the same output, [slower](#less-gpu-memory): 1 request 77 instead of 135 tok/s |
-| `--prefix-cache-slots 16` | more than 8 conversations or system prompts in turn | 33 MB of RAM each |
+| `--prefix-cache-slots 32` | more than 16 conversations, documents or system prompts in turn | 33 MB of RAM each |
+| `--prefix-cache-ram 8` | long ones among them: their KV [waits in RAM](#kv-in-host-memory) (0: none, and it is computed again) | RAM, as it is needed |
 | `--no-answer-cache` | the same conversation has to give the same answer at temperature 0, whether it is cached or not | slower [first token](#answers) of the next turn |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
 | `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality [close to bf16](#contexts-beyond-the-gpu) in English, Korean and code; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
@@ -1027,5 +1186,4 @@ better drafts would help most. The dense weights do not go below int8 without a 
 - **PCIe itself**: the GPU can do 5.0 x8, but this board's slot is 4.0. On a board with 5.0 every miss would cost half.
 - **Prefill**: the GEMMs take about half of a chunk's GPU time, attention and key selection a tenth at 28K tokens of
   context and a sixth at 118K. Short prompts still wait mostly for PCIe: fewer or smaller misses are what would help
-  them. Copying in popular experts while idle would save 20 to 45 ms of a short prompt (not done). N-gram rows that are
-  not in the page cache yet cost more: 2,048 tokens take 0.80 instead of 0.46 s.
+  them. N-gram rows that are not in the page cache yet cost more: 2,048 tokens take 0.80 instead of 0.46 s.

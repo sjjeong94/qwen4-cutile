@@ -60,13 +60,14 @@ class Request:
     detok: object = None
     snap_points: list[int] = field(default_factory=list)   # prefix cache: snapshot the state as num_cached reaches each
     shared_pos: int = 0             # prefix cache: end of the system prompt, in whole blocks (0: none worth caching)
-    shared_key: int | None = None   # ... and the cache key of the tokens before it
+    fork_pos: int = 0               # ... and where it parts from an earlier request, if there is a snapshot for that
     cached_tokens: int = 0          # prompt tokens served from the prefix cache
     drafts: list = field(default_factory=list)   # guesses at the tokens after the last one (Engine._draft)
     verify: int = 0                 # drafts verified this step: tokens [last, *drafts[:verify]]
     lookup: object = None           # PromptLookup over the tokens
     copy_slot: int = -1             # state slot with a copy of the state at copy_pos, if Engine.copies says so
     copy_pos: int = 0
+    _keys: list[int] = field(default_factory=list)
 
     @property
     def all_ids(self) -> list[int]:
@@ -77,10 +78,17 @@ class Request:
         p = len(self.prompt_ids)
         return self.prompt_ids[start:end] + self.output_ids[max(0, start - p) : max(0, end - p)]
 
-    @property
-    def key_ids(self) -> list[int]:
-        """Token ids for prefix-cache hashing."""
-        return self.all_ids
+    def prompt_end(self, block: int) -> int:
+        """The end of the prompt's last whole block that leaves a token to compute."""
+        return (len(self.prompt_ids) - 1) // block * block
+
+    def keys(self, block: int) -> list[int]:
+        """keys[k] stands for the tokens of the first k + 1 whole blocks (a hash chain): what the prefix cache compares
+        requests by. Always the same list, which gets longer with the output."""
+        for k in range(len(self._keys), self.num_tokens // block):
+            before = self._keys[-1] if k else 0
+            self._keys.append(hash((before, tuple(self.ids(k * block, (k + 1) * block)))))
+        return self._keys
 
     @property
     def num_tokens(self) -> int:

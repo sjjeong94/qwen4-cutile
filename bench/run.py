@@ -14,6 +14,8 @@ Prompts and their order are fixed, so the expert cache goes through the same sta
 go to bench/results/<commit>.json. --check: exit with status 1 if a speed is more than 10% (--tolerance) below
 the baseline, or if output tokens changed. Changed tokens are a bug unless the change was meant to
 alter the arithmetic. The baseline is of the machine named in it; make your own with --save-baseline.
+--set gpu_memory_utilization=0.9 makes the number of expert slots, and with it the speed, independent of what other
+programs take of the GPU's memory (as long as it is less than the rest), to compare two versions.
 
 To measure an older commit with this script:
     git worktree add /tmp/old <commit>
@@ -21,6 +23,7 @@ To measure an older commit with this script:
 """
 
 import argparse
+import ast
 import hashlib
 import json
 import random
@@ -55,11 +58,12 @@ def git(*args) -> str:
 
 
 class Bench:
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, **config):
+        """config: of the engine (default: no prefix cache)."""
         from qwen4_cutile.chat_template import ChatTemplate
         from qwen4_cutile.engine.engine import Engine, EngineConfig
         from qwen4_cutile.model.registry import tokenizer_dir
-        self.engine = Engine(EngineConfig(model_dir, prefix_cache_slots=0))
+        self.engine = Engine(EngineConfig(model_dir, **{"prefix_cache_slots": 0, **config}))
         self.engine.start()
         self.samples = {}                        # the single times behind each median
         self.template = ChatTemplate.from_file(tokenizer_dir(model_dir))
@@ -157,14 +161,14 @@ class Bench:
         return n / seconds, tokens
 
 
-def measure(model_dir) -> dict:
-    b = Bench(model_dir)
+def measure(model_dir, **config) -> dict:
+    b = Bench(model_dir, **config)
     values, tokens = {}, {}
 
     def add(name, result):
         values[name], out = result
         tokens[name] = hashlib.sha256(json.dumps(out).encode()).hexdigest()[:16]
-        print(f"  {name}: {values[name]:.3f}" if name.startswith("ttft") else f"  {name}: {values[name]:.1f}", flush=True)
+        print(f"  {name}: {values[name]:.3f}" if is_time(name) else f"  {name}: {values[name]:.1f}", flush=True)
     try:
         texts = [b.encode("".join(git("show", f"{TEXT_COMMIT}:{f}") for f in files)) for files in TEXTS]
         b.warm_up(texts)
@@ -181,18 +185,25 @@ def measure(model_dir) -> dict:
             "expert_slots": b.engine.model.experts.num_slots}
 
 
+def is_time(name: str) -> bool:
+    """Is this measurement a time in s (else: tok/s)?"""
+    return name.startswith(("ttft", "pause"))
+
+
 def compare(base: dict, new: dict, tolerance: float) -> tuple[list[str], list[str]]:
-    """(table lines, problems). Speedup > 1 is faster, for times (ttft_*, s) and rates (tok/s) alike."""
-    lines, problems = [f"{'':12s} {'baseline':>9s} {'now':>9s}  speedup  tokens"], []
+    """(table lines, problems). Speedup > 1 is faster, for times (s) and rates (tok/s) alike. A measurement without
+    tokens is one whose output depends on the timing."""
+    lines, problems = [f"{'':16s} {'baseline':>9s} {'now':>9s}  speedup  tokens"], []
     for name, v in new["values"].items():
         old = base["values"].get(name)
         if old is None:
-            lines.append(f"{name:12s} {'-':>9s} {v:9.3f}")
+            lines.append(f"{name:16s} {'-':>9s} {v:9.3f}")
             continue
-        unit = "s" if name.startswith("ttft") else "tok/s"
+        unit = "s" if is_time(name) else "tok/s"
         speedup = old / v if unit == "s" else v / old
-        same = base["tokens"].get(name) == new["tokens"][name]
-        lines.append(f"{name:12s} {old:9.3f} {v:9.3f}  {speedup:6.2f}x  {'same' if same else 'CHANGED'}   ({unit})")
+        same = base["tokens"].get(name) == new["tokens"].get(name)
+        shown = "-" if name not in new["tokens"] else "same" if same else "CHANGED"
+        lines.append(f"{name:16s} {old:9.3f} {v:9.3f}  {speedup:6.2f}x  {shown:7s}   ({unit})")
         if speedup < 1 - tolerance:
             problems.append(f"{name} is {(1 - speedup) * 100:.0f}% slower")
         if not same:
@@ -201,27 +212,40 @@ def compare(base: dict, new: dict, tolerance: float) -> tuple[list[str], list[st
     return lines, problems
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(doc=__doc__, measure=measure, baseline=BASELINE, prefix="", parts=()):
+    """prefix: of the results file. parts: names that --only may give to `measure`."""
+    p = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default=str(ROOT / "models" / "Qwen4-35B-A3B"))
     p.add_argument("--tag", help="name of the results file (default: the commit)")
     p.add_argument("--check", action="store_true", help="exit with status 1 on a regression")
     p.add_argument("--tolerance", type=float, default=0.10, help="slowdown --check accepts")
     p.add_argument("--save-baseline", action="store_true", help="make this run the baseline")
+    p.add_argument("--set", nargs="*", default=[], metavar="NAME=VALUE",
+                   help="settings of the engine (EngineConfig), such as num_kv_blocks=512")
+    if parts:
+        p.add_argument("--only", nargs="+", choices=parts, help="the parts to measure (default: all)")
     a = p.parse_args()
+    config = {k: ast.literal_eval(v) for k, v in (x.split("=", 1) for x in a.set)}
+    only = getattr(a, "only", None)
+    if only:
+        config["only"] = only
+        if a.save_baseline:
+            p.error("--save-baseline needs all parts")
 
     import qwen4_cutile
     commit = git("rev-parse", "--short", "HEAD").strip() + ("-dirty" if git("status", "--porcelain", "src") else "")
     gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True).strip()
     print(f"{Path(qwen4_cutile.__file__).parent} on {gpu}")
-    result = {"commit": a.tag or commit, "gpu": gpu, **measure(a.model)}
-    path = ROOT / "bench" / "results" / f"{a.tag or commit}.json"
+    result = {"commit": a.tag or commit, "gpu": gpu, **measure(a.model, **config)}
+    path = ROOT / "bench" / "results" / f"{prefix}{a.tag or commit}.json"
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(result, indent=1) + "\n")
 
     problems = []
-    if BASELINE.exists():
-        base = json.loads(BASELINE.read_text())
+    if baseline.exists():
+        base = json.loads(baseline.read_text())
+        if only:
+            base["values"] = {k: v for k, v in base["values"].items() if k in result["values"]}
         lines, problems = compare(base, result, a.tolerance)
         print(f"\nagainst {base['commit']} on {base['gpu']}:", *lines, sep="\n")
         slots = [r.get("expert_slots") for r in (base, result)]
@@ -232,8 +256,8 @@ def main():
     elif a.check:
         sys.exit("no baseline: make one with --save-baseline")
     if a.save_baseline:
-        BASELINE.write_text(json.dumps(result, indent=1) + "\n")
-        print(f"saved as {BASELINE.relative_to(ROOT)}")
+        baseline.write_text(json.dumps(result, indent=1) + "\n")
+        print(f"saved as {baseline.relative_to(ROOT)}")
     elif a.check and problems:
         sys.exit(1)
 

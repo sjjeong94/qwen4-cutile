@@ -10,11 +10,30 @@ from qwen4_cutile.model import qwen4
 from qwen4_cutile.model.qwen4 import ExpertStore
 
 
+class Copies:
+    """The copy stream's copies up to an event. `flying`: slots whose copy no kernel may count on yet."""
+
+    def __init__(self, flying, done=True):
+        self.flying, self.slots, self.done = flying, set(flying), done
+
+    def sync(self):
+        self.flying -= self.slots
+
+    @property
+    def is_done(self):
+        if self.done:
+            self.sync()
+        return self.done
+
+
 class ExpertPrefetchTest(unittest.TestCase):
     L, E, S = 6, 32, 80      # the last layer is the MTP's
 
     def setUp(self):
-        patch = mock.patch.object(qwen4.dev, "stream", return_value=mock.MagicMock())
+        self.flying = set()
+        stream = mock.MagicMock()
+        stream.wait = lambda ev: ev.sync() if isinstance(ev, Copies) else None
+        patch = mock.patch.object(qwen4.dev, "stream", return_value=stream)
         patch.start()
         self.addCleanup(patch.stop)
         st = self.st = ExpertStore.__new__(ExpertStore)
@@ -27,6 +46,7 @@ class ExpertPrefetchTest(unittest.TestCase):
         st.free = list(range(self.S))
         st.hits = st.misses = 0
         st.copy_stream = mock.MagicMock()
+        st.copy_stream.record = lambda: Copies(self.flying)
         self.holds, self.copies, self.table = {}, 0, st.slot_of.copy()
         self.kv = []             # shared slots the KV cache has now
 
@@ -36,7 +56,9 @@ class ExpertPrefetchTest(unittest.TestCase):
 
         def copy_one(i, e, s, stream):
             self.assertNotIn(s, self.kv, "overwrote KV")
+            self.flying.discard(s)
             if stream is st.copy_stream:   # copies on the compute stream are ordered with the table's upload
+                self.flying.add(s)
                 # (its own entry may be there already: the GEMMs that read it wait for the copy)
                 self.assertLessEqual(set(zip(*np.nonzero(self.table == s))), {(i, e)}, "overwrote a slot in use")
             self.holds[s] = (i, e)
@@ -84,18 +106,32 @@ class ExpertPrefetchTest(unittest.TestCase):
                 raise RuntimeError
             self.st.ready(group)
             for e in used[g]:
-                if self.table[i, e] >= 0:
-                    self.assertEqual(self.holds[self.table[i, e]], (i, e))
+                self.read(i, e)
         self.st.prefetch(i + 1)
         self.check()
 
-    def chunk(self, rng, tokens, stop=None):
+    def read(self, i, e) -> bool:
+        """A kernel looks an expert up: is it on the GPU?"""
+        s = self.table[i, e]
+        if s >= 0:
+            self.assertEqual(self.holds[s], (i, e))
+            self.assertNotIn(s, self.flying)
+        return s >= 0
+
+    def chunk(self, rng, tokens, stop=None, between=0.0):
+        """between: how often a decode step runs after a layer."""
         self.st.begin_prefill(tokens)
         self.check()
         try:
             for i in range(self.st.main_layers):
                 used = np.sort(rng.permutation(self.E)[: rng.integers(1, self.E + 1)])
                 self.layer(i, used, rng.integers(1, 8, len(used)), fail=i == stop)
+                while rng.random() < between:
+                    self.st.settle(i)
+                    self.decode_step(rng, int(rng.integers(1, 3)), int(rng.choice([1, 4])))
+                    if rng.random() < 0.7:      # (or before the next decode step)
+                        self.st.maintain()
+                        self.check()
         except RuntimeError:
             pass
         finally:
@@ -119,8 +155,10 @@ class ExpertPrefetchTest(unittest.TestCase):
         used = np.stack([np.concatenate([rng.permutation(self.E)[: st.K] for _ in range(tokens)])
                          for _ in range(self.L)]).astype(np.int32)
         fill = np.full_like(st.spare, -1)
+        for e in used[-1]:
+            self.read(self.L - 1, e)
         for i in range(st.main_layers):
-            miss = [e for e in dict.fromkeys(used[i].tolist()) if self.table[i, e] < 0]
+            miss = [e for e in dict.fromkeys(used[i].tolist()) if not self.read(i, e)]
             for r, e in enumerate(miss[: ExpertStore.SPARE]):
                 self.assertFalse((self.table == st.spare[i, r]).any())
                 fill[i, r], self.holds[st.spare[i, r]] = e, (i, e)
@@ -128,21 +166,48 @@ class ExpertPrefetchTest(unittest.TestCase):
         st.routes_event, st.routes_n, st.routes_seqs = mock.MagicMock(), tokens, seqs
 
     def test_decode_steps_keep_every_slot(self):
-        """Experts stored by the GEMMs, asynchronous copies that finish later or in between, prefills."""
+        """Experts stored by the GEMMs, asynchronous copies that finish later or in between, prefills. With as few slots as any
+        step can do with."""
         rng, st = np.random.default_rng(2), self.st
         st.spare = np.array([[st._take_slots(1)[0] if i < st.main_layers and r < 2 else -1
                               for r in range(ExpertStore.SPARE)] for i in range(self.L)], np.int32)
         st._upload()
-        st.copy_stream.record = lambda: mock.MagicMock(is_done=bool(rng.random() < 0.4))
-        with mock.patch.object(ExpertStore, "SPARE", 2):
+        st.copy_stream.record = lambda: Copies(self.flying, bool(rng.random() < 0.4))
+        with mock.patch.multiple(ExpertStore, SPARE=2, MAX_ADMIT=30):
+            self.assertEqual(st._least(0, 0), self.S)
             for n in range(300):
                 for ev, *_ in st.pending:
-                    ev.is_done |= bool(rng.random() < 0.4)
+                    ev.done |= bool(rng.random() < 0.4)
                 seqs = int(rng.choice([1, 4]))
                 self.decode_step(rng, seqs if seqs > 1 else int(rng.integers(1, 5)), seqs)
                 if n % 20 == 19:
                     st.maintain()
                     self.chunk(rng, 100)
+
+    def test_decode_steps_between_the_layers_of_a_prefill_step(self):
+        """Also of the MTP's pass after it, and when the step fails."""
+        rng, st = np.random.default_rng(5), self.st
+        st.spare = np.array([[st._take_slots(1)[0] if i < st.main_layers and r < 2 else -1
+                              for r in range(ExpertStore.SPARE)] for i in range(self.L)], np.int32)
+        st._upload()
+        st.copy_stream.record = lambda: Copies(self.flying, bool(rng.random() < 0.4))
+        stored, ensure = 0, st.ensure
+
+        def count(i, *args):
+            nonlocal stored
+            stored += sum(st.slot_of[i, e] >= 0 for e in st.staged.get(i, (None, {}))[1])
+            return ensure(i, *args)
+        st.ensure = count
+        with mock.patch.object(ExpertStore, "SPARE", 2):
+            for n in range(300):
+                for ev, *_ in st.pending:
+                    ev.done = True
+                self.decode_step(rng, int(rng.integers(1, 5)), 1)
+                self.chunk(rng, int(rng.choice([17, 100, 300, 4096])), between=0.6, stop=rng.integers(5) if n % 7 == 6 else None)
+                st.begin_prefill(100, self.L - 1, self.L - 1)
+                self.layer(self.L - 1, np.arange(9), np.full(9, 5))
+                st.end_prefill()
+        self.assertGreater(stored, 100)     # an expert that was copied ahead as well
 
     def test_slots_shared_with_the_kv_cache(self):
         """Blocks lent and taken back between random decode and prefill steps, up to all of them."""
@@ -157,15 +222,16 @@ class ExpertPrefetchTest(unittest.TestCase):
 
         def zero(s):
             self.assertFalse((self.table == s).any(), "zeroed before the table was uploaded")
+            self.assertFalse((st.spare == s).any())
             self.assertNotIn(s, [x for *_, slots in st.pending for x in slots])
             self.holds[s] = None
         st._zero = zero
-        st.copy_stream.record = lambda: mock.MagicMock(is_done=bool(rng.random() < 0.4))
-        cached = 0
+        st.copy_stream.record = lambda: Copies(self.flying, bool(rng.random() < 0.4))
+        cached = spare = 0
         with mock.patch.object(ExpertStore, "SPARE", 2):
             for n in range(400):
                 for ev, *_ in st.pending[:-1]:     # (this store is small: copies end within two steps)
-                    ev.is_done = True
+                    ev.done = True
                 if self.kv and rng.random() < 0.5:
                     k = int(rng.integers(1, len(self.kv) + 1))
                     given, self.kv = self.kv[:k], self.kv[k:]
@@ -178,12 +244,12 @@ class ExpertPrefetchTest(unittest.TestCase):
                     self.kv += [b + st.first_shared for b in back]
                 self.check()
                 self.decode_step(rng, int(rng.integers(1, 3)), int(rng.choice([1, 4])))
-                self.assertTrue((st.spare < st.first_shared).all())
+                spare += (st.spare >= st.first_shared).sum()
                 cached += sum(s >= st.first_shared for s in self.cached().values())
                 if n % 20 == 19:
                     st.maintain()
                     self.chunk(rng, 100)
-        self.assertGreater(cached, 400)      # lent slots do hold experts
+        self.assertGreater(min(cached, spare), 400)      # lent slots do hold experts, and the GEMMs store some there
 
     def test_slots_shared_with_the_workspace(self):
         """Prefill steps take work slots for their temporaries; decode steps in between get them back."""
@@ -195,15 +261,17 @@ class ExpertPrefetchTest(unittest.TestCase):
         st.spare = np.array([[st._take_slots(1, own=True)[0] if i < st.main_layers and r < 2 else -1
                               for r in range(ExpertStore.SPARE)] for i in range(self.L)], np.int32)
         st._upload()
-        st.copy_stream.record = lambda: mock.MagicMock(is_done=bool(rng.random() < 0.4))
-        cached = 0
+        st.copy_stream.record = lambda: Copies(self.flying, bool(rng.random() < 0.4))
+        cached = spare = 0
         with mock.patch.object(ExpertStore, "SPARE", 2):
             for n in range(200):
                 self.decode_step(rng, int(rng.integers(1, 3)), 1)
-                st.maintain()
-                self.assertTrue((st.spare < st.first_work).all())
+                if rng.random() < 0.8:      # (or the step that needs the work slots comes first)
+                    st.maintain()
+                spare += (st.spare >= st.first_work).sum()
                 cached += sum(s >= st.first_work for s in self.cached().values())
                 if n % 5 == 4:
+                    st.maintain()
                     hot = max(self.cached().values(), key=lambda s: st.used_at[s])
                     hot = divmod(int(st.key_at[hot]), self.E)
                     for k in sorted(rng.integers(1, 13, 2).tolist()):
@@ -217,6 +285,33 @@ class ExpertPrefetchTest(unittest.TestCase):
                     st.workspace(0)
                     self.check(whole=True)
         self.assertGreater(cached, 400)
+
+    def test_popular_experts_while_nothing_runs(self):
+        """They come in up to a limit, to free slots and in the place of unpopular ones, and nothing gets lost."""
+        rng, st = np.random.default_rng(6), self.st
+        st.spare = np.array([[st._take_slots(1)[0] if i < st.main_layers and r < 2 else -1
+                              for r in range(ExpertStore.SPARE)] for i in range(self.L)], np.int32)
+        st._upload()
+        st.copy_stream.record = lambda: Copies(self.flying, bool(rng.random() < 0.4))
+        with mock.patch.multiple(ExpertStore, SPARE=2, FILL=20):
+            for n in range(100):
+                if n % 3:
+                    self.chunk(rng, 100)
+                self.decode_step(rng, 2, 1)
+                st.maintain()                       # (copies the step's misses in)
+                st.to_fill = st.FILL
+                copies, took = self.copies, 0
+                while st.fill(8):
+                    self.check(whole=True)
+                    self.assertFalse(self.flying)
+                    took += 1
+                self.assertLessEqual(self.copies - copies, 20)
+                self.assertLessEqual(took, 3)
+                if self.copies - copies < 20:       # all that is worth it
+                    held = st.popular[st.key_at[st.used_at != st.NEVER]].min()
+                    self.assertLessEqual(st.popular[st.slot_of.reshape(-1) < 0].max(), ExpertStore.FILL_GAIN * held + 1e-6)
+                self.assertFalse(st.fill(8))
+        self.assertGreater(self.copies, 500)
 
     def test_a_failed_step_gives_the_slots_back(self):
         rng = np.random.default_rng(1)

@@ -32,7 +32,7 @@ class KvOffloadTest(unittest.TestCase):
         def run(n, place):
             """place: blocks of the two requests that go to the GPU (the rest: host memory)."""
             used.clear()
-            while engine.prefix.evict_one():
+            while engine.call(engine.prefix.evict_one):
                 pass
 
             def put(k, long=False):
@@ -68,7 +68,7 @@ class KvOffloadTest(unittest.TestCase):
             self.assertEqual(gpu[0], host[0])
             self.assertEqual(gpu[0], both[0])
         pool.alloc = alloc
-        while engine.prefix.evict_one():
+        while engine.call(engine.prefix.evict_one):
             pass
         self.assertEqual(len(pool), first + engine.config.num_host_kv_blocks)     # all given back
         dev.sync()

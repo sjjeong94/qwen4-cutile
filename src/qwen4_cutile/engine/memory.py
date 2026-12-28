@@ -19,7 +19,5 @@ def kv_room_hints(config) -> list[str]:
         hints.append("--kv-cache-dtype fp8 or nvfp4 (1.8 or 2.6 times the tokens)")
     if config.max_num_seqs > 4:
         hints.append("--max-num-seqs 4")
-    if config.prefix_cache_slots > 2:
-        hints.append("--prefix-cache-slots 2")
     hints.append("a smaller model")
     return hints

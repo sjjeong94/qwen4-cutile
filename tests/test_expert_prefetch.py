@@ -38,7 +38,7 @@ class ExpertPrefetchTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         st = self.st = ExpertStore.__new__(ExpertStore)
         st.main_layers, st.L, st.E, st.num_slots = self.L - 1, self.L, self.E, self.S
-        st.first_work = st.first_shared = self.S
+        st.first_state = st.first_work = st.first_shared = self.S
         st.work = 0
         st._init_table()
         st.spare = np.full((self.L, ExpertStore.SPARE), -1, np.int32)
@@ -212,7 +212,7 @@ class ExpertPrefetchTest(unittest.TestCase):
     def test_slots_shared_with_the_kv_cache(self):
         """Blocks lent and taken back between random decode and prefill steps, up to all of them."""
         rng, st, n_shared = np.random.default_rng(3), self.st, 16
-        st.first_work = st.first_shared = self.S - n_shared
+        st.first_state = st.first_work = st.first_shared = self.S - n_shared
         st._drop(np.array([s for s in self.cached().values() if s >= st.first_shared]))
         st.free = [s for s in st.free if s < st.first_shared]
         self.kv = list(range(st.first_shared, self.S))
@@ -254,7 +254,7 @@ class ExpertPrefetchTest(unittest.TestCase):
     def test_slots_shared_with_the_workspace(self):
         """Prefill steps take work slots for their temporaries; decode steps in between get them back."""
         rng, st = np.random.default_rng(4), self.st
-        st.work, st.first_work = 12, self.S - 12
+        st.work, st.first_state, st.first_work = 12, self.S - 12, self.S - 12
         self.addCleanup(setattr, qwen4.Workspace, "current", None)
         st.pool = {k: qwen4.DT(None, 1 << 20, (self.S * 2, 256), (256, 1), "u8") for k in ("a", "b")}
         st.shapes = {k: (2, 256) for k in st.pool}
@@ -285,6 +285,51 @@ class ExpertPrefetchTest(unittest.TestCase):
                     st.workspace(0)
                     self.check(whole=True)
         self.assertGreater(cached, 400)
+
+    def test_slots_shared_with_states(self):
+        """State slots lent and taken back between random steps: their experts move, the most recently used ones first."""
+        rng, st, per = np.random.default_rng(5), self.st, 4
+        st.per_state, st.first_state = per, self.S - 4 * per
+        st._drop(np.array([s for s in self.cached().values() if s >= st.first_state]))
+        st.free = [s for s in st.free if s < st.first_state]
+        slots = lambda j: list(range(st.first_state + j * per, st.first_state + (j + 1) * per))
+        used, lent = [0, 1, 2, 3], []
+        self.kv = [s for j in used for s in slots(j)]       # (nothing may be written there)
+        st.spare = np.array([[st._take_slots(1, own=True)[0] if i < st.main_layers and r < 2 else -1
+                              for r in range(ExpertStore.SPARE)] for i in range(self.L)], np.int32)
+        st._upload()
+        st.copy_stream.record = lambda: Copies(self.flying, bool(rng.random() < 0.4))
+        cached = spare = 0
+        with mock.patch.object(ExpertStore, "SPARE", 2):
+            for n in range(400):
+                for ev, *_ in st.pending[:-1]:
+                    ev.done = True
+                if used and rng.random() < 0.5:
+                    out = [used.pop(int(rng.integers(len(used)))) for _ in range(int(rng.integers(1, len(used) + 1)))]
+                    lent += out
+                    self.kv = [s for j in used for s in slots(j)]
+                    st.lend_states(out)
+                if lent and rng.random() < 0.5:
+                    st.maintain()
+                    hot = max(self.cached().values(), key=lambda s: st.used_at[s])
+                    hot = divmod(int(st.key_at[hot]), self.E)
+                    back = [lent.pop(int(rng.integers(len(lent)))) for _ in range(int(rng.integers(1, len(lent) + 1)))]
+                    st.reclaim_states(back)
+                    self.assertGreaterEqual(st.slot_of[hot], 0)
+                    used += back
+                    self.kv = [s for j in used for s in slots(j)]
+                    self.assertFalse(np.isin(self.table, self.kv).any() or np.isin(st.spare, self.kv).any())
+                    self.assertFalse(self.flying & set(self.kv))
+                    for s in self.kv:
+                        self.holds[s] = None
+                self.check()
+                self.decode_step(rng, int(rng.integers(1, 3)), int(rng.choice([1, 4])))
+                spare += (st.spare >= st.first_state).sum()
+                cached += sum(s >= st.first_state for s in self.cached().values())
+                if n % 20 == 19:
+                    st.maintain()
+                    self.chunk(rng, 100)
+        self.assertGreater(min(cached, spare), 400)
 
     def test_popular_experts_while_nothing_runs(self):
         """They come in up to a limit, to free slots and in the place of unpopular ones, and nothing gets lost."""

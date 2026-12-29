@@ -71,7 +71,7 @@ def main(argv=None):
                    help="do not draft tokens by copying from the request's own text")
     p.add_argument("--weight-dtype", choices=["w8a8", "int8", "bf16"], default="w8a8",
                    help="linear layers (int8: weights with a scale per output row and 128 inputs, half the memory; "
-                        "w8a8: also int8 activations in prefill, which makes it faster)")
+                        "w8a8: also int8 activations in prefill and for some of decode, which makes it faster)")
     p.add_argument("--kv-cache-dtype", choices=["bf16", "fp8", "nvfp4"], default="bf16",
                    help="full-attention KV cache storage (fp8: e4m3, 1.8 times the tokens; nvfp4: 4 bits, 2.6 times)")
     p.add_argument("--gdn-state-dtype", choices=["bf16", "f32"], default="bf16",

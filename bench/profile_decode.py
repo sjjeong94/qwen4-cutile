@@ -40,7 +40,7 @@ def main():
         [{"role": "user", "content": a.prompt}], reasoning_effort="off"), add_special_tokens=False).ids
     eager_steps, skip = 25, 5
     blocks = list(range(-(-(len(ids) + a.steps + eager_steps + 1) // 64)))
-    model = Qwen4Model(a.model, reserve_bytes=3 * 2**30)
+    model = Qwen4Model(a.model, weight_dtype="w8a8", reserve_bytes=3 * 2**30)      # (as the server)
     cache, store = Qwen4Cache(model.cfg, 1, len(blocks)), model.experts
     pos = 0
 

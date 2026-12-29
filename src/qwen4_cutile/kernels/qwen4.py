@@ -12,13 +12,13 @@ Layouts
            padded to a multiple of BM rows, so a row tile belongs to one expert; exp [NT] = the expert
            of each row tile, pos [T, k] = row of each (token, choice). The expert GEMMs look the
            expert's GPU slot up in a table on the device and read host memory for one not cached, so
-           the host need not see the routing (decode gives every (token, choice) a row tile of its own).
+           the host need not see the routing (in decode every expert's tile has a row for each token).
 """
 
 import cuda.tile as ct
 import numpy as np
 
-from qwen4_cutile.kernels.gemm import G4, GROUP, Q4Weight, QAct, QWeight, _w8_tile, matmul, q8
+from qwen4_cutile.kernels.gemm import G4, GROUP, Q4Weight, QAct, QWeight, _a8_group, _w8_tile, matmul, q8
 from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.safetensors_io import f32_to_bf16
 from qwen4_cutile.runtime.tensor import DeviceTensor
@@ -366,14 +366,15 @@ def _gate_up_acc(X, P, ST, r, gt, ut, srow0, sg, su, kg, BM, BN, G):
 
 
 @ct.function
-def _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, ti):
+def _gate_up_tile(X, x, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, ti):
+    # x: the row tile of the inputs
     e = ct.load(EXP, (ti,), shape=())
     if e >= 0:
         slot = ct.load(SLOT, (e,), shape=())
         nt_exp = 2 * I // BN
         kg = ct.num_tiles(X, 1, shape=(BM, G))   # groups per row: K / G
         if slot >= 0:
-            g, u = _gate_up_acc(X, P, ST, ti, slot * nt_exp + bn, slot * nt_exp + bn + I // BN, slot * (kg // 2), bn,
+            g, u = _gate_up_acc(X, P, ST, x, slot * nt_exp + bn, slot * nt_exp + bn + I // BN, slot * (kg // 2), bn,
                                 I // BN + bn, kg, BM, BN, G)
         else:
             d = -1
@@ -384,8 +385,8 @@ def _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, t
             g = ct.zeros((BM, BN), ct.float32)
             u = ct.zeros((BM, BN), ct.float32)
             for t in range(kg // 2):
-                xlo = ct.load(X, (ti, 2 * t), shape=(BM, G))
-                xhi = ct.load(X, (ti, 2 * t + 1), shape=(BM, G))
+                xlo = ct.load(X, (x, 2 * t), shape=(BM, G))
+                xhi = ct.load(X, (x, 2 * t + 1), shape=(BM, G))
                 glo, ghi = _w4_keep(HP, HS, t, e * nt_exp + bn, e * (kg // 2) + t, bn, P, ST, dg, d * (kg // 2) + t,
                                     KEEP, G, BN)
                 g = ct.mma(xhi, ghi, ct.mma(xlo, glo, g))
@@ -399,28 +400,33 @@ def _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, t
 
 @ct.kernel(occupancy=3)
 def _moe_gate_up_w4(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I: int, BM: ct.Constant[int], BN: ct.Constant[int],
-                    G: ct.Constant[int], KEEP: ct.Constant[bool]):
+                    G: ct.Constant[int], KEEP: ct.Constant[bool], SAME: ct.Constant[bool]):
     """Y[row tile ti] = silu(X @ gate^T) * (X @ up^T) with expert EXP[ti]: from the GPU pool (P, ST)
     at slot SLOT[e], or straight from host memory (HP, HS: this layer's experts) if SLOT[e] < 0.
     A tile with EXP[ti] < 0 is unused (moe_align_decode) and skipped. KEEP: an expert read from host
-    memory is also stored in GPU slot DST[ti], if that is >= 0 (moe_fill_plan)."""
-    _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, ct.bid(0), ct.bid(1))
+    memory is also stored in GPU slot DST[ti], if that is >= 0 (moe_fill_plan). SAME: every expert gets row tile 0."""
+    ti = ct.bid(1)
+    if SAME:
+        x = 0
+    else:
+        x = ti
+    _gate_up_tile(X, x, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, ct.bid(0), ti)
 
 
 @ct.kernel(occupancy=2)      # 3: 67 us instead of 46 for the 8 experts of one token, 4: 66, 1: 56
-def _moe_gate_up_shared(X, EXP, SLOT, P, ST, HP, HS, DST, Y, XS, WS, SS, YS, n_tiles: int, I: int, BM: ct.Constant[int],
+def _moe_gate_up_shared(X, EXP, SLOT, P, ST, HP, HS, DST, Y, WS, SS, YS, n_tiles: int, I: int, BM: ct.Constant[int],
                         BN: ct.Constant[int], G: ct.Constant[int], KEEP: ct.Constant[bool]):
-    """_moe_gate_up_w4, and as tile n_tiles the shared expert's (int8 weight WS with scales SS, input XS, output YS):
-    gemm._matmul_nt_silu_mul_w8. The experts of one token leave most of the GPU idle."""
+    """_moe_gate_up_w4, and as tile n_tiles the shared expert's (int8 weight WS with scales SS, output YS):
+    gemm._matmul_nt_silu_mul_w8. All of them get the same rows. The experts of one token leave most of the GPU idle."""
     bn = ct.bid(0)
     ti = ct.bid(1)
     if ti < n_tiles:
-        _gate_up_tile(X, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, ti)
+        _gate_up_tile(X, 0, EXP, SLOT, P, ST, HP, HS, DST, Y, I, BM, BN, G, KEEP, bn, ti)
     else:
         g = ct.zeros((BM, BN), ct.float32)
         u = ct.zeros((BM, BN), ct.float32)
-        for k in range(ct.num_tiles(XS, 1, shape=(BM, GROUP))):
-            x = ct.load(XS, (0, k), shape=(BM, GROUP))
+        for k in range(ct.num_tiles(X, 1, shape=(BM, GROUP))):
+            x = ct.load(X, (0, k), shape=(BM, GROUP))
             g = ct.mma(x, _w8_tile(WS, SS, k, bn, 1, BN), g)
             u = ct.mma(x, _w8_tile(WS, SS, k, I // BN + bn, 1, BN), u)
         gb = g.astype(ct.bfloat16).astype(ct.float32)
@@ -484,12 +490,11 @@ def _moe_down_shared(X, EXP, SLOT, P, ST, HP, HS, DST, Y, XS, WS, SS, YS, n_tile
 
 
 @ct.kernel
-def _moe_align_decode(IDX, EXP, ROWS, POS, n_pairs: int, P: ct.Constant[int], K: ct.Constant[int],
+def _moe_align_decode(IDX, EXP, POS, n_pairs: int, P: ct.Constant[int], K: ct.Constant[int],
                       BM: ct.Constant[int]):
     """Group the (token, choice) pairs of a small step by expert, on the device. Pair i = token i // K's
-    choice i % K. Tile g (BM rows) gets the g-th distinct expert in order of first use: EXP[g] (-1
-    past the last), its pairs at rows g * BM + their order among that expert's pairs (an expert has at
-    most one pair per token, so BM >= tokens rows suffice); ROWS[row] = the pair's token, POS[i] = its row."""
+    choice i % K. Tile g gets the g-th distinct expert in order of first use: EXP[g] (-1 past the last), and has a row for
+    each token (BM of them): POS[i] = the pair's row."""
     i = ct.arange(P, dtype=ct.int32)
     valid = i < n_pairs
     idx = ct.where(valid, ct.load(IDX, (0,), shape=(P,)), -1 - i)   # invalid pairs: never equal
@@ -500,22 +505,19 @@ def _moe_align_decode(IDX, EXP, ROWS, POS, n_pairs: int, P: ct.Constant[int], K:
     first = valid & (occ == 0)
     j0 = ct.min(ct.where(same, jj, P), axis=1).reshape((P, 1))         # the first pair of i's expert
     group = ct.sum(ct.where((jj < j0) & first.reshape((1, P)), 1, 0), axis=1)   # experts opened before it
-    row = group * BM + occ
-    ct.store(POS, (0,), tile=ct.where(valid, row, 0))
-    ct.scatter(ROWS, row, i // K, mask=valid)
+    ct.store(POS, (0,), tile=ct.where(valid, group * BM + i // K, 0))
     owner = first.reshape((1, P)) & (group.reshape((1, P)) == ii)       # [g, i]: pair i opens tile g
     exp = ct.sum(ct.where(owner, idx.reshape((1, P)), 0), axis=1)
     ct.store(EXP, (0,), tile=ct.where(ct.sum(ct.where(owner, 1, 0), axis=1) > 0, exp, -1))
 
 
-def moe_align_decode(idx: DeviceTensor, n_pairs: int, rows: DeviceTensor, K: int, BM: int = 16):
+def moe_align_decode(idx: DeviceTensor, n_pairs: int, K: int, BM: int = 16):
     """idx [N] expert of each pair (N = padded tokens * K) -> (exp [N] per tile, pos [N] row of each
-    pair), both only written for as many pairs as the kernel compares; rows [N * BM] gets the token of
-    every used row (the others keep what they held: rows must start as valid token indices, e.g. zeros)."""
+    pair), both only written for as many pairs as the kernel compares."""
     N = idx.shape[0]
     P = 64 if n_pairs <= 64 < N else N      # every pair with every other: 9.5 us for 128 pairs, 6.3 for up to 64
     exp, pos = DeviceTensor.empty((N,), "i32"), DeviceTensor.empty((N,), "i32")
-    launch(_moe_align_decode, 1, idx, exp, rows, pos, n_pairs, P, K, BM)
+    launch(_moe_align_decode, 1, idx, exp, pos, n_pairs, P, K, BM)
     return exp, pos
 
 
@@ -606,19 +608,84 @@ def _moe_down_a8w4(XQ, SX, EXP, SLOT, P, ST, HP, HS, Y, N: int, BM: ct.Constant[
     ct.store(Y, (ti, bn), tile=acc.astype(Y.dtype))
 
 
+# And for decode: the GEMM of gate and up only. Experts are stored on the way (_moe_gate_up_w4), the shared expert is tile
+# n_tiles, and all get the same rows (_moe_gate_up_shared).
+@ct.function
+def _a8w4_keep(XQ, SX, HP, HS, r, nt, srow, sn, P, ST, dt, dsrow, KEEP, BM, BN):
+    """_a8w4_gemm from host memory (HP, HS). KEEP: the weights are also stored in the pool (P, ST) as rows dt * BN ..,
+    their scales from row dsrow on, if dt >= 0."""
+    acc = ct.zeros((BM, BN), ct.float32)
+    for t in range(ct.num_tiles(XQ, 1, shape=(BM, 2 * G4))):
+        w = ct.load(HP, (nt, t), shape=(BN, G4 // 4))
+        s = ct.load(HS, (srow + t, sn), shape=(1, BN))
+        if KEEP:
+            if dt >= 0:
+                ct.store(P, (dt, t), tile=w)
+                ct.store(ST, (dsrow + t, sn), tile=s)
+        acc = _a8w4_group(XQ, SX, r, 2 * t, w, ct.bitcast(ct.bitwise_lshift(s, 16), ct.float32), BM, BN, acc)
+        acc = _a8w4_group(XQ, SX, r, 2 * t + 1, ct.bitwise_rshift(w, 4), ct.bitcast(ct.bitwise_and(s, -65536), ct.float32),
+                          BM, BN, acc)
+    return acc
+
+
+@ct.kernel(occupancy=2)     # (3: 49 instead of 29 us)
+def _moe_gate_up_a8_decode(XQ, SX, EXP, SLOT, P, ST, HP, HS, DST, Y, WS, SS, YS, n_tiles: int, I: int,
+                           BM: ct.Constant[int], BN: ct.Constant[int], KEEP: ct.Constant[bool]):
+    bn = ct.bid(0)
+    ti = ct.bid(1)
+    up = I // BN
+    if ti < n_tiles:
+        e = ct.load(EXP, (ti,), shape=())
+        if e >= 0:
+            slot = ct.load(SLOT, (e,), shape=())
+            kt = ct.num_tiles(XQ, 1, shape=(BM, 2 * G4))
+            if slot >= 0:
+                g = _a8w4_gemm(XQ, SX, P, ST, 0, slot * 2 * up + bn, slot * kt, bn, BM, BN)
+                u = _a8w4_gemm(XQ, SX, P, ST, 0, slot * 2 * up + up + bn, slot * kt, up + bn, BM, BN)
+            else:
+                d = -1
+                if KEEP:
+                    d = ct.load(DST, (ti,), shape=())
+                dg = ct.where(d >= 0, d * 2 * up + bn, -1)
+                du = ct.where(d >= 0, d * 2 * up + up + bn, -1)
+                g = _a8w4_keep(XQ, SX, HP, HS, 0, e * 2 * up + bn, e * kt, bn, P, ST, dg, d * kt, KEEP, BM, BN)
+                u = _a8w4_keep(XQ, SX, HP, HS, 0, e * 2 * up + up + bn, e * kt, up + bn, P, ST, du, d * kt, KEEP, BM, BN)
+            ct.store(Y, (ti, bn), tile=(g / (1.0 + ct.exp(-g)) * u).astype(Y.dtype))
+    else:       # as gemm._matmul_nt_silu_mul_a8
+        g = ct.zeros((BM, BN), ct.float32)
+        u = ct.zeros((BM, BN), ct.float32)
+        for k in range(ct.num_tiles(XQ, 1, shape=(BM, GROUP))):
+            g = _a8_group(XQ, SX, WS, SS, 0, bn, k, BM, BN, g)
+            u = _a8_group(XQ, SX, WS, SS, 0, up + bn, k, BM, BN, u)
+        gb = g.astype(ct.bfloat16).astype(ct.float32)
+        ub = u.astype(ct.bfloat16).astype(ct.float32)
+        ct.store(YS, (0, bn), tile=(gb / (1.0 + ct.exp(-gb)) * ub).astype(YS.dtype))
+
+
+def moe_gate_up_a8_decode(x: QAct, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None):
+    """moe_gate_up of a decode step (same) with int8 activations: x [BM, K] -> out [A, I] bf16. shared: as there. The down GEMM keeps bf16
+    activations: with int8 ones it was no faster if gate/up quantized its output, which needs column tiles of a whole group
+    (they made that GEMM twice as slow, 61 us), and 50% slower if it did so itself."""
+    I, BN = out.shape[1], 64
+    w, ys = shared or (None, out)       # (without it nothing reads its weights)
+    launch(_moe_gate_up_a8_decode, (I // BN, n_tiles + (shared is not None)), x.q, x.sx, exp, slot, _words(pool[0]), pool[1],
+           _words(host[0]), host[1], exp if dst is None else dst, out, w.q if w else x.q, w.scale if w else x.sx, ys,
+           n_tiles, I, BM, BN, dst is not None)
+
+
 def _words(packed: DeviceTensor) -> DeviceTensor:
     """Packed int4 weights u8 [N, K / 2] as words i32 [N, K / 8]."""
     N, B = packed.shape
     return DeviceTensor(packed.buf, packed.ptr, (N, B // 4), (B // 4, 1), "i32")
 
 
-def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None):
+def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None, same=False):
     """x_rows [A, K] bf16 -> out [A, I] bf16. Row tile ti (BM rows) uses expert exp[ti]; slot [E]:
     its GPU slot or -1. pool = (packed [S * 2I, K / 2] u8, scale pairs [S * K / G4 / 2, 2I] i32) on the GPU,
     host = the same layout for this layer's E experts in host memory (device-readable). dst: also store
     the experts read from there in these slots (moe_fill_plan). x_rows and out may both be QActs instead
-    (int8 activations; without dst). shared: (input [BM, K], int8 weight [2I, K], output [BM, I]) of the
-    shared expert, computed in the same launch."""
+    (int8 activations; without dst). same: every tile gets the same rows, x_rows [BM, K]: those of all tokens of a decode
+    step. shared (with same): (int8 weight [2I, K], output [BM, I]) of the shared expert, computed in the same launch."""
     A, I = out.shape
     if isinstance(x_rows, QAct):
         assert dst is None
@@ -627,12 +694,13 @@ def moe_gate_up(x_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, share
         return
     BN = 64
     if shared is not None:
-        xs, w, ys = shared
+        assert same
+        w, ys = shared
         launch(_moe_gate_up_shared, (I // BN, n_tiles + 1), x_rows, exp, slot, *pool, *host, exp if dst is None else dst,
-               out, xs, w.q, w.scale, ys, n_tiles, I, BM, BN, G4, dst is not None)
+               out, w.q, w.scale, ys, n_tiles, I, BM, BN, G4, dst is not None)
         return
     launch(_moe_gate_up_w4, (I // BN, n_tiles), x_rows, exp, slot, *pool, *host,
-           exp if dst is None else dst, out, I, BM, BN, G4, dst is not None)
+           exp if dst is None else dst, out, I, BM, BN, G4, dst is not None, same)
 
 
 def moe_down(h_rows, exp, n_tiles, slot, pool, host, out, BM, dst=None, shared=None):

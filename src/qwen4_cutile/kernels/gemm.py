@@ -315,7 +315,8 @@ def _matmul_nt_silu_mul_a8(XQ, SX, W, ST, Y, YQ, YS, I: int, BM: ct.Constant[int
 
 A8_TILES = None   # (BM, BN, G) override for sweeps
 # Rows above which a W8A8 weight's GEMMs quantize the activations: every prefill step and no decode step, where
-# reading the weights is what takes the time. A higher limit would compute the rest of a prompt after a prefix
+# reading the weights is what takes the time (with int8 activations a step took 0.3 ms longer). The experts' gate and up are
+# an exception (qwen4.moe_gate_up_a8_decode). A higher limit would compute the rest of a prompt after a prefix
 # cache hit in another way than the whole prompt. (The tile sizes do not matter: the int8 products are exact.)
 A8_ROWS = 16
 

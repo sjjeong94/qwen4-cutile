@@ -149,16 +149,14 @@ class Qwen4KernelTest(unittest.TestCase):
             idx = np.zeros(T * K, np.int32)
             for t in range(nT):   # distinct experts per token, overlapping across tokens
                 idx[t * K : (t + 1) * K] = rng.choice(20, K, replace=False)
-            rows = DT.zeros((T * K * BM,), "i32")
-            exp, pos = Q.moe_align_decode(up(idx, "i32"), nT * K, rows, K, BM)
-            exp, pos, rows = exp.numpy(), pos.numpy(), rows.numpy()
+            exp, pos = Q.moe_align_decode(up(idx, "i32"), nT * K, K, BM)
+            exp, pos = exp.numpy(), pos.numpy()
             uniq = list(dict.fromkeys(idx[: nT * K].tolist()))
             np.testing.assert_array_equal(exp[: len(uniq)], uniq)
             self.assertTrue((exp[len(uniq) : nT * K] == -1).all())
             for i in range(nT * K):
-                g, o = divmod(pos[i], BM)
-                self.assertEqual(exp[g], idx[i])
-                self.assertEqual(rows[pos[i]], i // K)
+                g, row = divmod(pos[i], BM)
+                self.assertEqual((exp[g], row), (idx[i], i // K))
             self.assertEqual(len(set(pos[: nT * K].tolist())), nT * K)
 
     def test_router_topk(self):
@@ -220,13 +218,13 @@ class Qwen4KernelTest(unittest.TestCase):
         ys = randn(T, H)
         L = rng.standard_normal((T, 272)).astype(np.float32)
         refs = {}
-        for a8, act in ((False, bf), (True, fake8)):
+        for a8, act, act_down in ((False, bf, bf), (True, fake8, fake8), ("decode", fake8, bf), ("same", bf, bf)):
             ref = refs[a8] = R.sigmoid(L[:, 256:257]) * ys
             for t in range(T):
                 for k in range(K):
                     e = idx[t, k]
                     g = act(x[t]) @ q_gu[e].dequantize_host().T
-                    ref[t] += wt[t, k] * (act(R.silu(g[:I]) * g[I:]) @ q_dn[e].dequantize_host().T)
+                    ref[t] += wt[t, k] * (act_down(R.silu(g[:I]) * g[I:]) @ q_dn[e].dequantize_host().T)
         layouts = []
         for BM in (16, 32, 64):    # grouped: each expert's rows together, padded to BM
             rows, exp, pos = [], [], np.zeros((T, K), np.int32)
@@ -239,45 +237,70 @@ class Qwen4KernelTest(unittest.TestCase):
                 exp += [e] * ((len(rows) - r0) // BM)
             layouts.append((BM, rows, exp, pos, False))
         layouts.append((64, rows, exp, pos, True))
-        layouts.append((16, np.repeat(np.arange(T * K) // K, 16), idx.reshape(-1),   # one tile per pair
-                        (np.arange(T * K) * 16).reshape(T, K), False))
+        uniq = np.unique(idx)                # decode: a tile per expert, with a row for each token
+        rows, pos = np.tile(np.arange(16) % T, len(uniq)), np.searchsorted(uniq, idx) * 16 + np.arange(T)[:, None]
+        layouts += [(16, rows, uniq, pos, "same"), (16, rows, uniq, pos, "decode")]
         for BM, rows, exp, pos, a8 in layouts:
             A = len(rows)
             ex = up(np.concatenate([np.asarray(exp, np.int32), np.zeros(-len(exp) % 16, np.int32)]), "i32")
             sl = up(slot, "i32")
             h1, xr = DT.empty((A, I), "bf16"), up(x[rows])
-            if a8:
-                h1, xr = QAct.empty(A, I), quantize_act(xr)
-            Q.moe_gate_up(xr, ex, len(exp), sl, pool_gu, host_gu, h1, BM)
             eo = DT.empty((A, H), "bf16")
-            Q.moe_down(h1, ex, len(exp), sl, pool_dn, host_dn, eo, BM)
+            if a8 in ("same", "decode"):
+                if a8 == "same":
+                    Q.moe_gate_up(xr[:16], ex, len(exp), sl, pool_gu, host_gu, h1, BM, same=True)
+                else:
+                    Q.moe_gate_up_a8_decode(quantize_act(xr[:16]), ex, len(exp), sl, pool_gu, host_gu, h1, BM)
+                Q.moe_down(h1, ex, len(exp), sl, pool_dn, host_dn, eo, BM)
+            else:
+                if a8:
+                    h1, xr = QAct.empty(A, I), quantize_act(xr)
+                Q.moe_gate_up(xr, ex, len(exp), sl, pool_gu, host_gu, h1, BM)
+                Q.moe_down(h1, ex, len(exp), sl, pool_dn, host_dn, eo, BM)
             out = DT.empty((T, H), "bf16")
             Q.moe_combine(eo, up(np.asarray(pos, np.int32), "i32"), up(wt, "f32"), up(ys), up(L, "f32"), out, T,
                           256)
-            self.assertClose(out.numpy(), refs[a8], 1e-2 if a8 else 2e-2)
+            self.assertClose(out.numpy(), refs[a8], 1e-2 if a8 is True else 2e-2)
 
         # decode, storing the experts read from host memory: slots S .. S + NS - 1 of a larger pool are spare
         NS = 4
         nt, exp0 = 8, idx[0].astype(np.int32)              # one token's 8 experts
         big = lambda t: up(np.concatenate([t.numpy(), np.full((t.shape[0] // S * (NS + 1), t.shape[1]), 7, t.numpy().dtype)]),
                            t.dtype)
+        for a8 in (False, True):
+            with self.subTest(a8=a8):
+                self.check_store(a8, big, pool_gu, pool_dn, host, slot, exp0, x, S, NS)
+
+    def check_store(self, a8, big, pool_gu, pool_dn, host, slot, exp0, x, S, NS):
+        nt, I = 8, 512
+        host_gu, host_dn = (host[0][1], host[1][1]), (host[2][1], host[3][1])
         pgu, pdn = tuple(big(t) for t in pool_gu), tuple(big(t) for t in pool_dn)
         before = [t.numpy() for t in (*pgu, *pdn)]
         spare = np.array([S + 2, S, -1, S + 3], np.int32)   # an empty entry is skipped
         sl, fill = up(slot, "i32"), DT.empty((NS,), "i32")
         ex = up(np.concatenate([exp0, np.full(8, 99, np.int32)]), "i32")
-        xr = up(np.repeat(x[:1], nt * 16, axis=0))
+        xs = up(randn(16, H))
         dst = Q.moe_fill_plan(ex, nt, sl, up(spare, "i32"), fill)
         missing = [int(e) for e in exp0 if slot[e] < 0]
         want = [int(e) if s_ >= 0 else -1 for e, s_ in zip(missing + [-1] * NS, spare)]
         np.testing.assert_array_equal(fill.numpy(), want)
         res = []
-        for d in (None, dst):
-            h1, eo = DT.empty((nt * 16, I), "bf16"), DT.empty((nt * 16, H), "bf16")
-            Q.moe_gate_up(xr, ex, nt, sl, pgu, host_gu, h1, 16, d)
-            Q.moe_down(h1, ex, nt, sl, pdn, host_dn, eo, 16, d)
+        gu, dn = QWeight.quantize(up(randn(2 * I, H, scale=0.03)), a8), QWeight.quantize(up(randn(H, I, scale=0.03)))
+        ys = DT.empty((16, H), "bf16")
+        for d, shared in ((None, False), (dst, False), (dst, True)):
+            eo = DT.empty((nt * 16, H), "bf16")
+            h1, hs = DT.empty((nt * 16, I), "bf16"), DT.empty((16, I), "bf16")
+            if a8:
+                Q.moe_gate_up_a8_decode(quantize_act(xs), ex, nt, sl, pgu, host_gu, h1, 16, d, (gu, hs) if shared else None)
+            else:
+                Q.moe_gate_up(xs, ex, nt, sl, pgu, host_gu, h1, 16, d, (gu, hs) if shared else None, same=True)
+            Q.moe_down(h1, ex, nt, sl, pdn, host_dn, eo, 16, d, (hs, dn, ys) if shared else None)
             res.append(eo.numpy(raw=True))
-        np.testing.assert_array_equal(*res)
+            np.testing.assert_array_equal(res[-1], res[0])
+        # the shared expert in the same launch gives the bits that it does by itself
+        np.testing.assert_array_equal(hs.numpy(raw=True), matmul_silu_mul(quantize_act(xs) if a8 else xs, gu).numpy(raw=True))
+        if not a8:
+            np.testing.assert_array_equal(ys.numpy(raw=True), matmul(hs, dn).numpy(raw=True))
         for t, b, (_, h) in zip((*pgu, *pdn), before, host):
             n, h = t.shape[0] // (S + NS + 1), h.numpy()
             for r, e in enumerate(want):

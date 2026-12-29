@@ -172,6 +172,7 @@ class Engine:
         popular experts are copied to the GPU. False if there is nothing left to do."""
         if self._move_idle_blocks():
             return True
+        self._share_states()
         self.pool.lend_idle()
         if not hasattr(self.model, "workspace"):
             return False
@@ -186,7 +187,7 @@ class Engine:
         if getattr(self.model_cls, "takes_reserve", False):
             extra["reserve_bytes"], extra["shared_slots"], extra["work_bytes"] = self._plan_offload_model()
             extra["margin_bytes"], extra["limit_bytes"] = self._memory_limits()
-            extra["more_shared"] = self._more_blocks
+            extra["more_shared"], extra["states"] = self._more_blocks, self._states
         self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
                                     weight_dtype=c.weight_dtype, **extra)
         c.speculative = c.speculative and self.model.has_mtp
@@ -202,12 +203,15 @@ class Engine:
                                   c.max_num_seqs * -(-c.max_model_len // c.block_size))
         # Free slots also take copies of states: for a step, of requests that verify drafts, and those of _copy_states
         self.free_slots = deque(range(c.max_num_seqs))
-        self.spare_slots = range(c.max_num_seqs, c.max_num_seqs + self._extra_slots())     # for nothing but copies
+        # (as many as planned, also if the model turned out to have no MTP)
+        self.spare_slots = list(range(c.max_num_seqs, self._states[0] or c.max_num_seqs + self._extra_slots()))   # only for copies
+        self._lent_states: list[int] = []         # those that hold experts now
         self.copies: dict[int, Request] = {}      # slot -> the request whose state _copy_states put there
         self.cache = self.cache_cls(mc, c.max_num_seqs + len(self.spare_slots), c.num_kv_blocks, c.block_size,
                                     mtp=c.speculative,
                                     ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype,
                                     **({"experts": self.model.experts} if extra.get("shared_slots") else {}),
+                                    **({"states_in": self.model.experts} if self._states[0] else {}),
                                     **({"host_blocks": c.num_host_kv_blocks} if c.num_host_kv_blocks else {}))
         log.info("model loaded in %.1f s", time.perf_counter() - t)
         log.info("KV cache: %d tokens, %.2f GB (%d blocks of %d)", c.num_kv_blocks * c.block_size,
@@ -236,6 +240,7 @@ class Engine:
         if hasattr(self.model, "workspace"):
             self.model.workspace(0)
             self.model.experts.popular[:] = 0       # (the warm-up's prompts are no text)
+        self._share_states()
         self.pool.lend_idle()     # only now: the warm-up uses free blocks without allocating them
 
     def _memory_limits(self) -> tuple[int, int | None]:
@@ -246,6 +251,7 @@ class Engine:
 
     MORE_KV_BLOCKS = 2048       # 131,072 tokens
     _more_blocks = 0, 0         # up to so many instead of num_kv_blocks if there is room, and bytes each (more_shared)
+    _states = 0, 0              # state slots that share their memory with expert slots, and how many each (_share_states)
 
     def _plan_offload_model(self) -> tuple[int, int, int]:
         """For a model that keeps weights in host memory and caches what it can on the GPU (Qwen4):
@@ -275,6 +281,10 @@ class Engine:
             block_bytes = layout[1]     # what does not fit into the shared slot
             if not given and not c.kv_offload:      # blocks that nobody uses hold experts
                 self._more_blocks = self.MORE_KV_BLOCKS, block_bytes
+        states = self.cache_cls.state_layout(mc, c.gdn_state_dtype)
+        if states is not None:      # as the blocks: what is not in the expert slots
+            self._states = c.max_num_seqs + self._extra_slots(), states[1]
+            slot_bytes -= self.cache_cls.recurrent_bytes(mc, c.gdn_state_dtype)
         # work: activations of a prefill chunk (its peak is in the MTP pass over it). workspace: graphs, small
         # buffers. Fitted to the worst mixes tried with chunks of 1024, 4096 and 8192 tokens: everything fit
         # into the work slots, and about the margin stayed free.
@@ -304,6 +314,28 @@ class Engine:
         n = sum(n for r, n in plan if n > 1 and not r.verify)
         long = any(r.num_cached + n > 32768 for r, n in plan)       # the selection's memory grows with the context
         self.model.workspace(0 if n == 0 else 1 if long else min(1, (n + 100) / self.config.max_num_batched_tokens))
+
+    def _share_states(self):
+        """Between steps: state slots that the requests there are cannot need hold experts. Those with a copy stay."""
+        if not self._states[0]:
+            return
+        lent, total = self._lent_states, self._states[0]
+        want = min(total, max(1, len(self.running) + len(self.waiting)) * self._slots_each())
+        n = total - len(lent) - want
+        if n < 0:           # (those that requests can start in first)
+            lent.sort()
+            back, self._lent_states = lent[:-n], lent[-n:]
+            self.model.experts.reclaim_states(back)
+            most = self.config.max_num_seqs
+            self.free_slots.extend(s for s in back if s < most)
+            self.spare_slots.extend(s for s in back if s >= most)
+        elif n > 0:
+            idle = [s for s in (*self.spare_slots, *self.free_slots) if s not in self.copies][:n]
+            if idle:
+                for s in idle:
+                    (self.spare_slots if s in self.spare_slots else self.free_slots).remove(s)
+                self.model.experts.lend_states(idle)
+                lent += idle
 
     def _kv_budget(self, slot_bytes: int) -> float:
         """Bytes of free GPU memory the KV cache may take."""
@@ -422,12 +454,17 @@ class Engine:
                     res = step(ids[n + 1 : n + 3], n + 1, decode=True, logit_rows=2, spare=spare)
                     self.model.rollback(self.cache, res, [(slot, 1, slot)])
 
+    def _slots_each(self) -> int:
+        """State slots that a request can use: its own, one to verify drafts with, and one for _copy_states."""
+        c = self.config
+        return 1 + c.speculative + (c.prefix_cache_slots > 0 and c.cache_answers)
+
     def _extra_slots(self) -> int:
         """State slots beyond max_num_seqs, so that spec_max_batch requests find a free one each to verify drafts with,
         and at least one request another for _copy_states."""
         c = self.config
-        one = 1 + c.speculative + (c.prefix_cache_slots > 0 and c.cache_answers)
-        return max(one, 2 * min(c.spec_max_batch, c.max_num_seqs) * c.speculative, c.max_num_seqs) - c.max_num_seqs
+        drafting = 2 * min(c.spec_max_batch, c.max_num_seqs) * c.speculative
+        return max(self._slots_each(), drafting, c.max_num_seqs) - c.max_num_seqs
 
     def _drain_inbox(self):
         while True:
@@ -777,6 +814,7 @@ class Engine:
 
     def _step(self):
         self._move_idle_blocks()
+        self._share_states()
         self.pool.lend_idle()
         plan = self._schedule()
         if not plan:

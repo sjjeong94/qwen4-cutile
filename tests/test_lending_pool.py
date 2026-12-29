@@ -72,6 +72,23 @@ class SharedLayoutTest(unittest.TestCase):
             self.assertEqual(sum(nbytes[name] for name, _ in place) + rest, Qwen4Cache.bytes_per_block(c, 64, mtp))
         self.assertEqual(Qwen4Cache.shared_layout(c, 64, True)[1], 45056)
 
+    def test_states_fill_the_weights_of_their_slots(self):
+        """No two layers' matrices overlap, and they stay clear of the scales."""
+        c = SimpleNamespace(**vars(self.CFG), linear_layers=[i for i in range(40) if i % 4 != 3], linear_key_head_dim=128,
+                            linear_value_head_dim=128, linear_num_value_heads=32)
+        size = {k: a * b for k, (a, b) in expert_shapes(c).items()}
+        place, per = Qwen4Cache.state_layout(c)
+        self.assertEqual((sorted(place), per), (c.linear_layers, 20))
+        n, used = Qwen4Cache.recurrent_bytes(c) // len(place), {"gu_p": [], "dn_p": []}
+        for pool, s in place.values():
+            used[pool].append((s * size[pool], s * size[pool] + n))
+        for pool, parts in used.items():
+            parts.sort()
+            self.assertTrue(all(a[1] <= b[0] for a, b in zip(parts, parts[1:])))
+            self.assertEqual(parts[-1][1], per * size[pool])        # and nothing between them is left
+            self.assertEqual(sum(b - a for a, b in parts), per * size[pool])
+        self.assertIsNone(Qwen4Cache.state_layout(c, "f32"))
+
     def test_fp8_blocks_keep_their_own_memory(self):
         self.assertIsNone(Qwen4Cache.shared_layout(self.CFG, 64, True, "fp8"))
 

@@ -73,7 +73,7 @@ systemd-run --user --scope -p MemoryMax=26G uv run python bench/profile_decode.p
 `bench/run.py` measures time to first token and decode speed on fixed prompts and compares them, and the
 output tokens, with `bench/baseline.json`. `bench/serving.py` does the same for what the prefix cache and the scheduler
 are for: questions about documents, long chats in turns, and streams while a prompt is computed
-(`bench/baseline_serving.json`, still [to be made](docs/todo.md#measure-again)). `--check` fails if a speed is more than
+(`bench/baseline_serving.json`). `--check` fails if a speed is more than
 10% lower or tokens changed.
 Runs of the same code have differed by up to 8%, so repeat a run that fails narrowly. After a change that is
 meant to be faster, update the baseline with `--save-baseline`.

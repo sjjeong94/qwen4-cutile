@@ -221,9 +221,62 @@ class DraftsTest(FakeEngineTest):
             m.draft_requests = 2
             self.run_all([self.request([j] * 20, 61) for j in range(n)])
             self.assertEqual(m.steps[1], [1 + drafts] * n, (n, probability))
-        model = SimpleNamespace(DRAFT_SLOTS=Qwen4Model.DRAFT_SLOTS, experts=SimpleNamespace())
+        model = SimpleNamespace(DRAFT_SLOTS=Qwen4Model.DRAFT_SLOTS, experts=SimpleNamespace(with_states=0))
         for model.experts.num_slots, n in ((1570, 1), (2851, 1), (4500, 2), (5800, 4), (6902, 8), (7600, 8)):
             self.assertEqual(Qwen4Model.draft_requests.fget(model), n)
+        model.experts.num_slots, model.experts.with_states = 6700, 320
+        self.assertEqual(Qwen4Model.draft_requests.fget(model), 4)
+
+    def test_idle_state_slots_hold_experts(self):
+        """Nobody uses a state slot while it is lent, and no request has fewer than it can use because of that."""
+        for seqs, extra in ((16, 0), (4, 4), (1, 2)):
+            m = self.engine(seqs, spare=extra, rows=4)
+            e, total, held, most = self.e, seqs + extra, set(), []
+            e.spare_slots, e._states, e._lent_states = list(e.spare_slots), (total, 20), []
+
+            def lend(states):
+                self.assertFalse(held & set(states) or m.prompts)
+                self.assertFalse(set(states) & ({r.slot for r in e.running} | set(e.copies)))
+                held.update(states)
+                for s in states:
+                    m.state[s] = None                   # (an expert)
+
+            def reclaim(states):
+                self.assertLessEqual(set(states), held)
+                self.assertFalse(m.prompts)
+                held.difference_update(states)
+            m.experts = SimpleNamespace(lend_states=lend, reclaim_states=reclaim)
+            forward = e._forward
+
+            def check(*args, **kw):
+                self.assertFalse(held & ({r.slot for r in e.running} | set(e.free_slots) | set(e.spare_slots) | set(e.copies)))
+                self.assertEqual(len(held) + len(e.free_slots) + len(e.spare_slots) + len(e.running), total)
+                self.assertGreaterEqual(total - len(held), min(total, 3 * len(e.running)))
+                most.append((len(e.running), len(held)))
+                return forward(*args, **kw)
+            e._forward = check
+            reqs = self.random_requests(40)
+            e._share_states()
+            self.assertEqual(len(held), total - 3)
+            for r, at in zip(reqs, sorted(max(0, self.rng.randrange(-100, 100)) for _ in reqs)):
+                r.at = at
+            step, todo = 0, list(reqs)
+            while e.waiting or e.running or todo:
+                while todo and todo[0].at <= step:
+                    e.waiting.append(todo.pop(0))
+                e._step()
+                step += 1
+            for r in reqs:
+                ids = list(r.prompt_ids)
+                for _ in range(r.params.max_tokens):
+                    ids.append(next_token(ids))
+                self.assertEqual(r.all_ids, ids)
+            e._share_states()
+            self.assertEqual(len(held), total - 3)
+            self.assertEqual(sorted([*held, *e.free_slots, *e.spare_slots]), list(range(total)))
+            if seqs > 1:
+                self.assertIn((1, total - 3), most)
+                self.assertEqual(min(n for _, n in most), 0)
 
     def test_extra_slots(self):
         for seqs, extra in ((1, 2), (2, 2), (8, 8), (12, 4), (16, 0), (64, 0)):

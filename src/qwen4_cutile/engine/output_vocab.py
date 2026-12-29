@@ -71,12 +71,19 @@ def _byte_of() -> dict[str, int]:
 
 
 class OutputVocab:
-    """ids: the token of each row of the head, sorted. column: the row of each token, -1 for those left out."""
+    """ids: the token of each row of the head. column: the row of each token, -1 for those left out. front: so many rows at
+    the start are those of the draft head, which then needs no copy (0: the rows are in the order of the tokens)."""
 
-    def __init__(self, ids: np.ndarray, vocab_size: int):
-        self.ids = np.asarray(ids, np.int64)
+    def __init__(self, ids: np.ndarray, vocab_size: int, front: int = 0):
+        self.ids, self.front = np.asarray(ids, np.int64), front
         self.column = np.full(vocab_size, -1, np.int64)
         self.column[self.ids] = np.arange(len(self.ids))
+
+    def with_front(self, ids: np.ndarray) -> "OutputVocab":
+        """The same tokens, with the rows of `ids` first."""
+        rest = np.ones(len(self.ids), bool)
+        rest[self.column[ids]] = False
+        return OutputVocab(np.concatenate([ids, self.ids[rest]]), len(self.column), len(ids))
 
     @classmethod
     def select(cls, tokenizer, name: str, vocab_size: int) -> "OutputVocab | None":

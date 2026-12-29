@@ -65,6 +65,15 @@ def take_rows(w, ids: np.ndarray):
     return up(w.numpy(raw=True)[ids], "bf16")
 
 
+def first_rows(w, n: int):
+    """The first n rows of an LM head weight, in the same memory."""
+    if isinstance(w, QWeight):
+        return QWeight(w.q[:n], w.scale[:, :n], w.a8)
+    if isinstance(w, Q4Weight):
+        return Q4Weight(w.p[:n], w.scale[:, :n])
+    return w[:n]
+
+
 class SubsetHead:
     WINDOW, MAX_OUTSIDE = 32, 6
 

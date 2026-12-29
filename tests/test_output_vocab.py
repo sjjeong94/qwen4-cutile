@@ -63,8 +63,14 @@ class SelectTest(unittest.TestCase):
         text = "안녕하세요! 오늘 날씨가 좋네요 ㅎㅎ. It’s 25°C — “great”.\ndef f(x: int) -> str:\n\treturn f'{x}'  # 주석 😀\n"
         self.assertTrue((self.vocab.column[self.tok.encode(text).ids] >= 0).all())
 
-    def test_draft_tokens_are_a_subset(self):
-        self.assertTrue((self.vocab.column[select_tokens(self.tok, column=self.vocab.column)] >= 0).all())
+    def test_draft_tokens_first(self):
+        draft = select_tokens(self.tok, column=self.vocab.column)
+        self.assertTrue((self.vocab.column[draft] >= 0).all())
+        v = self.vocab.with_front(draft)
+        self.assertEqual(v.front, len(draft))
+        np.testing.assert_array_equal(v.ids[: v.front], draft)
+        np.testing.assert_array_equal(np.sort(v.ids), self.vocab.ids)
+        np.testing.assert_array_equal(v.column[v.ids], np.arange(len(v.ids)))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from qwen4_cutile.engine.draft_head import SubsetHead, _script, select_tokens, take_rows
+from qwen4_cutile.engine.draft_head import SubsetHead, _script, first_rows, select_tokens, take_rows
 
 
 class FakeTokenizer:
@@ -56,6 +56,8 @@ class DraftHeadTest(unittest.TestCase):
             matmul(x, head, full)
             matmul(x, take_rows(head, ids), part)
             np.testing.assert_array_equal(part.numpy(), full.numpy()[:, ids])
+            matmul(x, first_rows(head, 128), part)
+            np.testing.assert_array_equal(part.numpy(), full.numpy()[:, :128])
 
 
 if __name__ == "__main__":

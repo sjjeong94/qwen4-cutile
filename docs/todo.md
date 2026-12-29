@@ -7,7 +7,7 @@ Only ideas of a few percent each are left.
 
 | Item | Effect | Evidence | Change |
 |---|---|---|---|
-| [LM head in two planes of 4 bits](#lm-head-in-two-planes) | 0.5 ms per step: 3% with one request, 1% with 8 | measured in part | medium |
+| [LM head in two planes of 4 bits](#lm-head-in-two-planes) | 0.35 ms per step at most with the server's `--output-vocab ko-en`: 2% with one request (0.5 ms with `all`) | measured in part | medium |
 | Take the desktop off this GPU | 120 to 300 MiB: up to 2.5% more expert slots, and perhaps more while it draws | estimated | none in the code |
 
 Also: [checked, and not worth doing](#checked-and-not-worth-doing).
@@ -29,6 +29,7 @@ and streams.
 Code: `_logits` in `model/qwen4.py`, `kernels/gemm.py`, `kernels/sampling.py`.
 
 Reading the int8 head takes 1.27 ms of a decode step, and a 4-bit weight of the same shape 0.68 ms (for 1 to 16 rows).
+With the 136,064 rows of `--output-vocab ko-en` it is 0.74 and 0.39 ms.
 With the high and the low four bits of each weight in planes of their own, a step would read the high ones for all
 tokens, and the low ones only for the candidates.
 

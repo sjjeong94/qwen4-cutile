@@ -527,6 +527,9 @@ characters, kana, Cyrillic, Arabic or Thai letters, and longer ones with accente
   tokens that contain them are left out too. Kana and some rare characters could still be spelled byte by byte, as their
   lead byte is shared with "ㅋ" or emoji.
 - **ASCII tokens of other languages stay**: they cannot be told from English, names and code.
+- **The draft head needs no copy.** The rows of the [draft head](#draft-head) come first, so it is the first 65,536 rows of
+  the model's head instead of 138 MB of its own: 86 more expert slots. Median of three runs each, with the same greedy
+  output: 8 requests 227.7 -> 235.1 tok/s (5% fewer misses), 1 request 131.8 -> 133.0 (4% fewer), 2 requests 180.7 -> 182.1.
 - **Asked for Chinese, the model does not refuse.** It answers in another language or leaves words out.
 
 ### Split-K GEMM
@@ -1248,7 +1251,7 @@ Korean and code text:
 | Copying a decode step's misses a layer ahead | the next router, applied to this layer's MoE input, names 44% of the misses in its first 8 guesses and 68% in 16, for 21 and 71 copies per step; with the state after this layer it is 72% in 8, but then only the attention's time is left for the copy |
 | Dense weights in 6 bits | about 300 more expert slots (estimated), but KL 0.020 (English), 0.027 (code) and 0.064 (Korean) against int8, where rounding alone gives 0.010, 0.011 and 0.028; the same top token in 89% of the Korean positions |
 | One key selection for all MTP passes of a step | saves at most 0.1 ms of an 18.6 ms step at 32K tokens, and this checkpoint's configuration does not ask for it |
-| Sharing the draft head's rows with the full LM head (138 MB) | choosing whole tiles of tokens covers 80% instead of 97% of Korean output; reordering the head was estimated at under 1% |
+| Sharing the draft head's rows with the full LM head (138 MB) | with `--output-vocab all`: choosing whole tiles of tokens covers 80% instead of 97% of Korean output, and reordering was estimated at under 1%. The reduced head [does it](#output-vocabulary) |
 | An int4 copy of the whole LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
 
 ## Where time goes now

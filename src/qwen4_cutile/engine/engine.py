@@ -15,7 +15,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
-from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, select_tokens, take_rows
+from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, first_rows, select_tokens, take_rows
 from qwen4_cutile.engine.output_vocab import OutputVocab
 from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
 from qwen4_cutile.engine.prefix_cache import (BlockPool, HostBlocks, LendingPool, PrefixCache, TieredPool,
@@ -90,6 +90,8 @@ class Engine:
         self.model_cls, self.cache_cls = model_classes(self.model_cfg)
         self.tokenizer = Tokenizer.from_file(str(tokenizer_dir(self.model_dir) / "tokenizer.json"))
         self.output_vocab = OutputVocab.select(self.tokenizer, config.output_vocab, self.model_cfg.vocab_size)
+        if self.output_vocab is not None and config.speculative and config.draft_head in ("auto", "subset"):
+            self.output_vocab = self.output_vocab.with_front(select_tokens(self.tokenizer, column=self.output_vocab.column))
         # Qwen4's thinking and tool-call markers are special tokens: keep them in the text for the API
         # parser (end-of-sequence tokens never reach the text)
         self.skip_special_tokens = False
@@ -311,7 +313,7 @@ class Engine:
             if c.draft_head == "int4":
                 rows = mc.vocab_size if self.output_vocab is None else len(self.output_vocab.ids)
                 spec += rows * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * rows * 4
-            elif c.draft_head == "subset":   # at most: rows as in the model's head
+            elif c.draft_head == "subset" and not (self.output_vocab and self.output_vocab.front):   # at most: rows as in the model's head
                 spec += SUBSET_TOKENS * mc.hidden_size * (2 if c.weight_dtype == "bf16" else 1.04)
         return int(workspace + (c.max_num_seqs + self._extra_slots()) * slot_bytes
                    + c.num_kv_blocks * block_bytes + spec), c.num_kv_blocks if layout is not None else 0, int(work)
@@ -373,9 +375,11 @@ class Engine:
             log.info("draft head: %s (an int4 copy takes %.2f GB, %.0f%% of the KV cache memory)", mode,
                      copy_bytes / 1e9, 100 * copy_bytes / max(budget, 1))
         if mode == "subset":
-            column = None if self.output_vocab is None else self.output_vocab.column
-            ids = select_tokens(self.tokenizer, column=column)
-            sub = SubsetHead(take_rows(head, ids if column is None else column[ids]), ids, self.model_cfg.vocab_size)
+            vocab = self.output_vocab
+            if vocab is not None:       # its rows are the first ones of the model's head
+                return SubsetHead(first_rows(head, vocab.front), vocab.ids[: vocab.front], self.model_cfg.vocab_size)
+            ids = select_tokens(self.tokenizer)
+            sub = SubsetHead(take_rows(head, ids), ids, head.shape[0])
             dev.trim()
             return sub
         if mode == "int4":

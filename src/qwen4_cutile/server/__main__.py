@@ -10,6 +10,7 @@ from pathlib import Path
 
 from qwen4_cutile.chat_template import ChatTemplate
 from qwen4_cutile.engine.engine import Engine, EngineConfig
+from qwen4_cutile.engine.output_vocab import OUTPUT_VOCABS
 from qwen4_cutile.model.registry import tokenizer_dir
 from qwen4_cutile.server import logs
 from qwen4_cutile.server.http import HTTPServer
@@ -80,6 +81,9 @@ def main(argv=None):
                    help="LM head for MTP drafts: the rows of 64K common tokens (auto; drafts are verified, so the output "
                         "stays the same), a 4-bit copy of all rows, an int8 copy (bf16 weights only) or the "
                         "model's own")
+    p.add_argument("--output-vocab", choices=OUTPUT_VOCABS, default="ko-en",
+                   help="tokens the model may put out. ko-en (default): only Korean, English, code and symbols; the LM head has no rows "
+                        "for the rest, so there is no Chinese in the output. Prompts may be in any language")
     p.add_argument("--generation-config", choices=["auto", "none"], default="auto",
                    help="auto: requests that leave out temperature / top_p / top_k get the model's recommended "
                         "values from generation_config.json; none: OpenAI's defaults (1.0, 1.0, no top-k)")
@@ -99,7 +103,7 @@ def main(argv=None):
         cache_answers=not args.no_answer_cache,
         speculative=not args.no_speculative, prompt_lookup=not args.no_prompt_lookup,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
-        spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head,
+        spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head, output_vocab=args.output_vocab,
         gdn_state_dtype=args.gdn_state_dtype, kv_cache_dtype=args.kv_cache_dtype,
         weight_dtype=args.weight_dtype))
     engine.start()

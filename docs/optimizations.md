@@ -513,6 +513,22 @@ If more than 6 of a request's last 32 tokens are missing from the subset, it dra
 
 Without the Chinese and Japanese tokens, always drafting from the subset took Chinese to 88 tok/s.
 
+### Output vocabulary
+
+Code: `engine/output_vocab.py`.
+
+`--output-vocab ko-en`, the server's default (`EngineConfig` and the benchmarks: `all`), loads only the LM head rows of Korean, English, code and symbols: 136,064 of 248,320, 287 instead of
+524 MB in int8, which leaves room for more experts. Of the tokens, 112,013 are left out, among them all with Chinese
+characters, kana, Cyrillic, Arabic or Thai letters, and longer ones with accented Latin letters.
+
+- **Token ids do not change.** The n-gram table hashes them, so new ids would read other rows. The engine maps the columns of
+  the logits to ids after sampling. The tokenizer and the embeddings are the full ones: prompts work in every language.
+- **No way around it through bytes.** UTF-8 lead bytes E4 to E9 start only the characters U+4000 to U+9FFF, so the
+  tokens that contain them are left out too. Kana and some rare characters could still be spelled byte by byte, as their
+  lead byte is shared with "ㅋ" or emoji.
+- **ASCII tokens of other languages stay**: they cannot be told from English, names and code.
+- **Asked for Chinese, the model does not refuse.** It answers in another language or leaves words out.
+
 ### Split-K GEMM
 
 The hyper-connection "down" projection has only 272 outputs but 8,192 inputs. A normal GEMM gives it 17
@@ -1187,6 +1203,7 @@ The defaults favor quality and one to a few requests.
 | `--prefix-cache-ram 8` | long ones among them: their KV [waits in RAM](#kv-in-host-memory) (0: none, and it is computed again) | RAM, as it is needed |
 | `--no-answer-cache` | the same conversation has to give the same answer at temperature 0, whether it is cached or not | slower [first token](#answers) of the next turn |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
+| `--output-vocab all` | the output may be in [other languages](#output-vocabulary) than Korean and English | 237 MB more for the LM head; Chinese may slip into Korean answers |
 | `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality [close to bf16](#contexts-beyond-the-gpu) in English, Korean and code; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |
 | `--kv-cache-dtype nvfp4` | as fp8, or `--kv-offload` with little RAM | [slightly worse in Korean](#kv-cache-in-4-bits), slower prefill of long prompts |
 

@@ -16,6 +16,7 @@ from tokenizers import Tokenizer
 
 from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
 from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, select_tokens, take_rows
+from qwen4_cutile.engine.output_vocab import OutputVocab
 from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
 from qwen4_cutile.engine.prefix_cache import (BlockPool, HostBlocks, LendingPool, PrefixCache, TieredPool,
                                               common_blocks)
@@ -73,6 +74,8 @@ class EngineConfig:
                                            # see draft_head.py; Qwen4's "auto"), "int4" (a 4-bit copy, half the bytes
                                            # of int8), "int8" (a copy, for bf16 weights), "model" (its own) or
                                            # "auto"
+    output_vocab: str = "all"              # tokens the model may put out: "all" or "ko-en" (Korean, English, code: the LM
+                                           # head has no rows for the rest, see output_vocab.py)
 
 
 class Engine:
@@ -86,6 +89,7 @@ class Engine:
         self.model_cfg = load_config(self.model_dir)
         self.model_cls, self.cache_cls = model_classes(self.model_cfg)
         self.tokenizer = Tokenizer.from_file(str(tokenizer_dir(self.model_dir) / "tokenizer.json"))
+        self.output_vocab = OutputVocab.select(self.tokenizer, config.output_vocab, self.model_cfg.vocab_size)
         # Qwen4's thinking and tool-call markers are special tokens: keep them in the text for the API
         # parser (end-of-sequence tokens never reach the text)
         self.skip_special_tokens = False
@@ -188,6 +192,10 @@ class Engine:
             extra["reserve_bytes"], extra["shared_slots"], extra["work_bytes"] = self._plan_offload_model()
             extra["margin_bytes"], extra["limit_bytes"] = self._memory_limits()
             extra["more_shared"], extra["states"] = self._more_blocks, self._states
+        if self.output_vocab is not None:
+            extra["output_ids"] = self.output_vocab.ids
+            log.info("output vocabulary %s: %d of %d tokens", c.output_vocab, len(self.output_vocab.ids),
+                     self.model_cfg.vocab_size)
         self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
                                     weight_dtype=c.weight_dtype, **extra)
         c.speculative = c.speculative and self.model.has_mtp
@@ -249,6 +257,7 @@ class Engine:
         margin = float(os.environ.get("SERVE_GPU_MARGIN_GB", "0.3")) * 2**30
         return int(margin), None if share is None else int(share * total)
 
+    output_vocab: OutputVocab | None = None     # None: every token
     MORE_KV_BLOCKS = 2048       # 131,072 tokens
     _more_blocks = 0, 0         # up to so many instead of num_kv_blocks if there is room, and bytes each (more_shared)
     _states = 0, 0              # state slots that share their memory with expert slots, and how many each (_share_states)
@@ -300,7 +309,8 @@ class Engine:
         if c.speculative:   # verify backups, and an int4 draft head made after the model (_make_draft_head)
             spec = self.model_cls.decode_tokens * self.cache_cls.bytes_per_backup(mc)
             if c.draft_head == "int4":
-                spec += mc.vocab_size * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * mc.vocab_size * 4
+                rows = mc.vocab_size if self.output_vocab is None else len(self.output_vocab.ids)
+                spec += rows * mc.hidden_size // 2 + (mc.hidden_size // gemm.G4) * rows * 4
             elif c.draft_head == "subset":   # at most: rows as in the model's head
                 spec += SUBSET_TOKENS * mc.hidden_size * (2 if c.weight_dtype == "bf16" else 1.04)
         return int(workspace + (c.max_num_seqs + self._extra_slots()) * slot_bytes
@@ -363,8 +373,9 @@ class Engine:
             log.info("draft head: %s (an int4 copy takes %.2f GB, %.0f%% of the KV cache memory)", mode,
                      copy_bytes / 1e9, 100 * copy_bytes / max(budget, 1))
         if mode == "subset":
-            ids = select_tokens(self.tokenizer)
-            sub = SubsetHead(take_rows(head, ids), ids, head.shape[0])
+            column = None if self.output_vocab is None else self.output_vocab.column
+            ids = select_tokens(self.tokenizer, column=column)
+            sub = SubsetHead(take_rows(head, ids if column is None else column[ids]), ids, self.model_cfg.vocab_size)
             dev.trim()
             return sub
         if mode == "int4":
@@ -417,7 +428,7 @@ class Engine:
             # reading past them filled the MTP's KV blocks with NaN, which the first request then got
             for toks, start, decode in [(list(range(101, 171)), 0, None), ([6], 71, None), ([6, 7], 71, True)]:
                 n = len(toks)
-                for head, ids in {id(h): (h, i) for h, i in (self._head_for([]), (None, None))}.values():
+                for head, ids in {id(h): (h, i) for h, i in (self._head_for([]), (None, self._output_ids))}.values():
                     mres = self.model.mtp_step(ForwardBatch([SeqInput(toks, start, slot, blocks, decode=decode)], bs),
                                                self.cache, pre.hidden, _padded(list(range(n)), np.int32), head)
                     self._greedy_p(mres.logits, 1, ids)
@@ -1035,8 +1046,13 @@ class Engine:
         """(LM head to draft with, token ids of its rows), None for the model's own head / all tokens."""
         h = self.draft_head
         if not isinstance(h, SubsetHead):
-            return h, None
-        return (h.weight, h.ids) if all(h.covers(r.prompt_ids, r.output_ids) for r in reqs) else (None, None)
+            return h, self._output_ids
+        return (h.weight, h.ids) if all(h.covers(r.prompt_ids, r.output_ids) for r in reqs) else (None, self._output_ids)
+
+    @property
+    def _output_ids(self):
+        """The token of each row of the model's LM head, None if that is the row itself."""
+        return None if self.output_vocab is None else self.output_vocab.ids
 
     # A draft is verified only if the MTP gives it and the drafts before it together at least this
     # probability (first, second, third draft). A verified token costs 4-5 ms, much of it for experts
@@ -1128,7 +1144,8 @@ class Engine:
     def _sample(self, logits: DT, rows: list[tuple[int, Request, list[int]]]):
         """Sample logit row j for rows[j] = (j, request, extra), where extra are tokens that precede
         this row but are not yet in output_ids (a draft being verified). Returns (tokens, logprob
-        entries or None per row)."""
+        entries or None per row). Logits have a column per token of output_vocab; tokens in and out are ids."""
+        vocab = self.output_vocab
         n = len(rows)
         P = logits.shape[0]  # padded row count; per-row arrays match it
         reqs = [r for _, r, _ in rows]
@@ -1145,6 +1162,10 @@ class Engine:
             ids, counts, prow = [], [], []
             for j, r in pen:
                 for tok, cnt in Counter(r.output_ids + rows[j][2]).items():
+                    if vocab is not None:
+                        tok = int(vocab.column[tok])
+                        if tok < 0:              # in a draft copied from the prompt
+                            continue
                     ids.append(tok); counts.append(cnt); prow.append(j)
             sampling.apply_penalties(logits, _padded(ids, np.int32), _padded(counts, np.int32),
                                      _padded(prow, np.int32), _padded([q.presence_penalty for q in p], np.float32, P),
@@ -1159,12 +1180,17 @@ class Engine:
         sampling.sample(logits, _padded([q.temperature for q in p], np.float32, P),
                         _padded([q.top_p for q in p], np.float32, P), _padded([q.top_k for q in p], np.int32, P),
                         _padded(seeds, np.int32, P), out, n_rows=n)
+        toks = out.numpy()[:n]
+        if vocab is not None:
+            toks = vocab.ids[toks]
         if not any(want_lp):
-            return out.numpy()[:n], [None] * n
+            return toks, [None] * n
         k = max(r.params.logprobs for r, w in zip(reqs, want_lp) if w)
         lp, ti, tl = DT.empty((P,), "f32"), DT.empty((P, sampling.TOP_COLS), "i32"), DT.empty((P, sampling.TOP_COLS), "f32")
         sampling.logprobs(raw, out, k, lp, ti, tl, n_rows=n)
-        toks, lp, ti, tl = out.numpy()[:n], lp.numpy(), ti.numpy(), tl.numpy()
+        lp, ti, tl = lp.numpy(), ti.numpy(), tl.numpy()
+        if vocab is not None:
+            ti = vocab.ids[ti[:n, :k]]       # (the padding rows and columns were not written)
         entries = []
         for j, r in enumerate(reqs):
             if not want_lp[j]:

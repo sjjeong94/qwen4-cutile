@@ -27,6 +27,10 @@ uv run python scripts/chat_cli.py                # interactive terminal client
 Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`. Run
 `uv run qwen4-cutile --help` for the server options.
 
+The server puts out only Korean, English, code and symbols: the LM head has no rows for other languages, so the model cannot
+answer in Chinese or slip into it. Prompts may be in any language. `--output-vocab all` allows every language
+([details](docs/optimizations.md#output-vocabulary)).
+
 Supported: text input, streaming, tool calls, reasoning, logprobs, speculative decoding (MTP and copies from
 the prompt), prefix caching, 32K context by default (tested up to 128K with
 `--max-model-len 131072`, and up to 512K with `--kv-offload` as well, see
@@ -50,7 +54,7 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_host_blocks tests.test_memory_limit tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch
+uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_host_blocks tests.test_memory_limit tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_output_vocab tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
 # same output wherever the KV blocks are (~1 min each; one after the other, as an engine takes most of the GPU)
 uv run python -m unittest tests.test_kv_offload.KvOffloadTest

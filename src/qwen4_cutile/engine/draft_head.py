@@ -36,10 +36,11 @@ def _script(text: str) -> str:
     return next(k for k in ("other", "cjk", "hangul", "common") if k in kinds)
 
 
-def select_tokens(tokenizer, n: int = SUBSET_TOKENS, cjk: int = CJK_TOKENS) -> np.ndarray:
+def select_tokens(tokenizer, n: int = SUBSET_TOKENS, cjk: int = CJK_TOKENS, column=None) -> np.ndarray:
     """n sorted token ids: the special tokens, every Hangul token (their ids are high: they were added
     late, so ids do not rank them), the first `cjk` with Chinese characters or kana, and the first
-    common ones. Within a script, low ids are roughly the frequent tokens (the order of the merges)."""
+    common ones. Within a script, low ids are roughly the frequent tokens (the order of the merges).
+    column: of an OutputVocab, to select only from its tokens."""
     size = tokenizer.get_vocab_size()
     special = sorted(t for t in tokenizer.get_added_tokens_decoder() if t < size)
     texts = tokenizer.decode_batch([[t] for t in range(size)], skip_special_tokens=False)
@@ -48,6 +49,8 @@ def select_tokens(tokenizer, n: int = SUBSET_TOKENS, cjk: int = CJK_TOKENS) -> n
     for t, text in enumerate(texts):
         if t not in skip:
             by[_script(text)].append(t)
+    if column is not None:
+        special, by = [t for t in special if column[t] >= 0], {k: [t for t in v if column[t] >= 0] for k, v in by.items()}
     order = special + by["hangul"] + by["cjk"][:cjk] + by["common"] + by["cjk"][cjk:] + by["other"]
     return np.sort(np.asarray(order[:n], np.int64))
 

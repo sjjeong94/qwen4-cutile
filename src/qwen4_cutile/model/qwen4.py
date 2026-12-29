@@ -842,8 +842,8 @@ class ExpertStore:
 
 class Weights:
     def __init__(self, cfg: Qwen4Config, model_dir, weight_dtype: str = "int8", keep_bf16=(), int4=(),
-                 load_mtp: bool = False):
-        """weight_dtype: dense layers in int8 (weight-only, bf16 activations), "w8a8" (int8, and int8
+                 load_mtp: bool = False, output_ids=None):
+        """output_ids: tokens whose rows the LM head has (default: all). weight_dtype: dense layers in int8 (weight-only, bf16 activations), "w8a8" (int8, and int8
         activations in prefill steps, gemm.A8_ROWS, and for the experts' gate and up in decode) or bf16. Routers, norms and the PLE projections
         stay bf16."""
         assert weight_dtype in ("bf16", "int8", "w8a8"), weight_dtype
@@ -885,7 +885,9 @@ class Weights:
         H = cfg.hidden_size
         self.rows = RowReader()
         self.embed = raw("embed_tokens.weight")              # host memmap [vocab, H]
-        self.lm_head = quant_for("head")(DT.from_numpy(np.ascontiguousarray(st.get("lm_head.weight")), "bf16"))
+        head = st.get("lm_head.weight")
+        head = head if output_ids is None else head[output_ids]
+        self.lm_head = quant_for("head")(DT.from_numpy(np.ascontiguousarray(head), "bf16"))
         self.mixer = hc("hyper_connection_mixer.", combine=False)
         def block(p, kind):
             L = {"kind": kind, "attn_hc": hc(p + "attn_hyper_connection."),
@@ -1267,18 +1269,19 @@ class Qwen4Model:
     def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
                  weight_dtype: str = "int8", reserve_bytes: int | None = None, shared_slots: int = 0,
                  work_bytes: int = 0, margin_bytes: int = 0, limit_bytes: int | None = None,
-                 more_shared: tuple[int, int] = (0, 0), states: tuple[int, int] = (0, 0)):
+                 more_shared: tuple[int, int] = (0, 0), states: tuple[int, int] = (0, 0), output_ids=None):
         """reserve_bytes: GPU memory to leave free for the KV cache, state slots and activations after
         the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB.
         shared_slots: expert slots whose memory is also KV blocks (Qwen4Cache's experts=). more_shared: up to so many if the
         expert cache is large enough, and what each of them takes besides (ExpertStore.share); experts.shared says how many.
         states: state slots whose memory is also expert slots, and how many each (Qwen4Cache's states_in=).
         work_bytes: memory in the expert cache that prefill steps use for temporaries (see workspace).
-        margin_bytes, limit_bytes: what of the GPU memory the process may use, reserve included (dev.free_memory)."""
+        margin_bytes, limit_bytes: what of the GPU memory the process may use, reserve included (dev.free_memory).
+        output_ids: the tokens that logits have columns for, in this order (default: all; see engine/output_vocab.py)."""
         dev.init()
         self.cfg = c = cfg or Qwen4Config.from_model_dir(model_dir)
         t = time.perf_counter()
-        self.w = Weights(c, model_dir, weight_dtype, load_mtp=load_mtp)
+        self.w = Weights(c, model_dir, weight_dtype, load_mtp=load_mtp, output_ids=output_ids)
         self.a8 = weight_dtype == "w8a8"
         log.info("dense weights loaded in %.1f s", time.perf_counter() - t)
         self.experts = ExpertStore(c, model_dir, self.w.st, mtp=load_mtp)

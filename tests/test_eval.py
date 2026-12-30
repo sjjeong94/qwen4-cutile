@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parent.parent / "bench"))     # (it imports bench/coding.py)
 spec = importlib.util.spec_from_file_location("bench_eval", Path(__file__).parent.parent / "bench" / "eval.py")
 ev = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = ev             # (dataclass looks its module up)

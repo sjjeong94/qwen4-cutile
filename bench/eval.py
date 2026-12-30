@@ -1,4 +1,4 @@
-"""How often the served model answers multiple choice questions right. Needs a running server:
+"""How often the served model answers questions right, and its programs pass their tests. Needs a running server:
 
     uv run qwen4-cutile --max-model-len 65536
     uv run python bench/eval.py gpqa [--limit 20] [--repeats 4] [--effort high] [--tag bf16]
@@ -9,6 +9,8 @@ Sets of questions:
   gpqa       GPQA Diamond, 198 questions of graduate level (the copy of OpenAI's simple-evals). The model card has 86.9
   kmmlu      KMMLU, 35,030 questions of Korean exams. Old, public and with some wrong keys: for comparisons
   kmmlu-pro  KMMLU-Pro, Korean licensure exams: accept its terms on Hugging Face and log in (hf auth login) first
+  livecodebench  the newest 175 problems of LiveCodeBench, of contests from January to April 2025: a Python program that has to
+             pass all tests. It runs locked up, see bench/coding.py. "seconds" in the file are without the tests
 
 Sampling is the model's recommended one (the server's default), with a seed per question and repeat. --limit takes the first
 questions of a fixed random order, so that a longer run contains a shorter one. The choices are in another order in each
@@ -35,10 +37,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
+
+import coding
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path.home() / ".cache" / "qwen4-cutile-eval"
@@ -111,7 +115,8 @@ def load_kmmlu_pro() -> list[Question]:
     return out
 
 
-SETS = {"gpqa": (load_gpqa, ENGLISH), "kmmlu": (load_kmmlu, KOREAN), "kmmlu-pro": (load_kmmlu_pro, KOREAN)}
+SETS = {"gpqa": (load_gpqa, ENGLISH), "kmmlu": (load_kmmlu, KOREAN), "kmmlu-pro": (load_kmmlu_pro, KOREAN),
+        "livecodebench": (coding.load, coding.PROMPT + coding.WITH_STARTER + coding.WITH_STDIN)}
 
 
 def order_of(q: Question, repeat: int) -> list[int]:
@@ -148,21 +153,37 @@ def call(url: str, body: dict | None = None, timeout: float = 30) -> dict:
         raise RuntimeError(f"{e.code}: {e.read().decode(errors='replace')[:500]}") from None
 
 
-def ask(args, q: Question, repeat: int, template: str) -> dict:
+def grade_choice(q: Question, repeat: int, text: str) -> dict:
     order = order_of(q, repeat)
+    k = answer_of(text, len(order))
+    picked = None if k is None else order[k]
+    return {"right": picked == q.right, "picked": picked, "key": q.right}
+
+
+def grade_program(q: coding.Problem, text: str) -> dict:
+    program = coding.program_of(text)
+    if program is None:
+        return {"right": False, "picked": None}
+    wrong, passed = coding.grade(q, program)
+    return {"right": wrong is None, "picked": "program", "problem": wrong, "passed": passed}
+
+
+def ask(args, q: Question | coding.Problem, repeat: int, template: str, slots: threading.Semaphore) -> dict:
+    program = isinstance(q, coding.Problem)
+    prompt = q.prompt() if program else prompt_of(q, order_of(q, repeat), template)
     seed = int.from_bytes(hashlib.sha256(f"{q.id}:{repeat}".encode()).digest()[:4], "big") >> 1
-    start = time.time()
-    r = call(f"{args.url}/v1/chat/completions",
-             {"messages": [{"role": "user", "content": prompt_of(q, order, template)}], "reasoning_effort": args.effort,
-              "max_tokens": args.max_tokens, "seed": seed, **sampling(args.effort)}, args.timeout)
+    with slots:                             # (the tests of a program do not hold up the next request)
+        start = time.time()
+        r = call(f"{args.url}/v1/chat/completions",
+                 {"messages": [{"role": "user", "content": prompt}], "reasoning_effort": args.effort,
+                  "max_tokens": args.max_tokens, "seed": seed, **sampling(args.effort)}, args.timeout)
+        seconds = time.time() - start
     choice = r["choices"][0]
     text, cut = choice["message"].get("content") or "", choice["finish_reason"] == "length"
-    k = None if cut else answer_of(text, len(order))
-    picked = None if k is None else order[k]
-    return {"id": q.id, "repeat": repeat, "group": q.group, "right": picked == q.right, "picked": picked, "key": q.right,
-            "cut": cut, "tokens": r["usage"]["completion_tokens"], "prompt_tokens": r["usage"]["prompt_tokens"],
-            "start": round(start, 2), "seconds": round(time.time() - start, 2), "content": text,
-            "reasoning": choice["message"].get("reasoning_content") or ""}
+    result = {"right": False, "picked": None} if cut else grade_program(q, text) if program else grade_choice(q, repeat, text)
+    return {"id": q.id, "repeat": repeat, "group": q.group, **result, "cut": cut, "tokens": r["usage"]["completion_tokens"],
+            "prompt_tokens": r["usage"]["prompt_tokens"], "start": round(start, 2), "seconds": round(seconds, 2),
+            "content": text, "reasoning": choice["message"].get("reasoning_content") or ""}
 
 
 def sampling(effort: str) -> dict:
@@ -203,7 +224,10 @@ def report(path: Path):
     print(f"\n{path.name}: {100 * p:.1f}% right (95%: {100 * low:.1f} to {100 * high:.1f}), {len(shares)} questions, "
           f"{len(rows)} answers")
     cut, none = sum(r["cut"] for r in rows), sum(r["picked"] is None and not r["cut"] for r in rows)
-    print(f"  cut off at {head['max_tokens']} tokens: {cut}, without a choice: {none}")
+    print(f"  cut off at {head['max_tokens']} tokens: {cut}, without {'a program' if head['set'] == 'livecodebench' else 'a choice'}: {none}")
+    problems = Counter(r["problem"].split(":")[0] for r in rows if r.get("problem"))
+    if problems:
+        print("  programs that failed: " + ", ".join(f"{k} {v}" for k, v in problems.most_common()))
     if len(rows) > len(shares):
         print(f"  always right: {sum(v == 1 for v in shares.values())}, sometimes: "
               f"{sum(0 < v < 1 for v in shares.values())}, never: {sum(v == 0 for v in shares.values())}")
@@ -270,11 +294,12 @@ def run(args) -> Path:
     todo = [(q, r) for r in range(args.repeats) for q in questions if (q.id, r) not in done]
     print(f"{len(todo)} answers to get, {len(done)} there already -> {path}", flush=True)
     start, right, tokens, errors, stop = time.time(), 0, 0, [], threading.Event()
+    slots = threading.Semaphore(args.concurrency)
 
     def one(q, r):
-        return None if stop.is_set() else ask(args, q, r, template)
+        return None if stop.is_set() else ask(args, q, r, template, slots)
 
-    with ThreadPoolExecutor(args.concurrency) as pool, path.open("a", encoding="utf-8") as f:
+    with ThreadPoolExecutor(2 * args.concurrency) as pool, path.open("a", encoding="utf-8") as f:
         futures = {pool.submit(one, q, r): (q.id, r) for q, r in todo}
         try:
             for n, future in enumerate(as_completed(futures), 1):
@@ -291,7 +316,7 @@ def run(args) -> Path:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 f.flush()
                 right, tokens = right + row["right"], tokens + row["tokens"]
-                mark = "right" if row["right"] else "cut off" if row["cut"] else "no choice" if row["picked"] is None else "wrong"
+                mark = "right" if row["right"] else "cut off" if row["cut"] else "no answer" if row["picked"] is None else "wrong"
                 print(f"{n:5}/{len(todo)} {mark:9} {row['tokens']:6} tokens {row['seconds']:6.0f} s | {right} right, "
                       f"{tokens / (time.time() - start):.0f} tok/s", flush=True)
         except KeyboardInterrupt:

@@ -48,6 +48,23 @@ An answer has 6,275 tokens on average, but half of them have less than about 1,3
 questions took 65 minutes, at 291 tok/s. The KV cache (131,072 tokens for all requests) ran out at times, and requests were
 preempted and computed again. Longer answers would make that more frequent.
 
+## Programming
+
+Only a trial so far: the programs for 14 of 20 problems of LiveCodeBench pass all tests (95% interval: 48 to 86). The set is its
+newest 175 problems, of contests from January to April 2025, so the model may have seen them. Same settings as above.
+
+| | Right | Cut off | Wrong program |
+|---|---|---|---|
+| Easy | 5 of 5 | 0 | 0 |
+| Medium | 7 of 8 | 0 | 1 |
+| Hard | 2 of 7 | 4 | 1 |
+
+All of the set has more hard problems (46%) than these 20 (35%), so its score is likely to be lower. Both wrong programs fail
+the first example of their problem, though the answers say that they reproduce it. An answer has 11,585 tokens on average.
+
+The programs run locked up, without access to files or the network ([`bench/coding.py`](../bench/coding.py)). Most problems have
+more than 40 tests, but some only 2.
+
 ## Korean
 
 Only a trial so far: 18 of 20 questions of KMMLU right (95% interval: 70 to 97), none cut off, 2,751 tokens per answer on
@@ -59,11 +76,12 @@ on the real file yet.
 
 ## Not measured yet
 
-- The 18 questions that were cut off, with a higher limit.
+- The other 155 problems of LiveCodeBench (about 2 hours).
+- The questions that were cut off, 18 of GPQA and 4 of LiveCodeBench, with a higher limit.
 - Several answers per question (`--repeats`), which show how much of a result is chance.
 - The same questions with `--weight-dtype bf16` or `--output-vocab all`, question by question (`--compare`). The experts stay
   in int4 with both.
-- Other reasoning efforts, KMMLU-Pro, coding, following instructions, and images.
+- Other reasoning efforts, KMMLU-Pro, following instructions, and images.
 
 ## Running it
 

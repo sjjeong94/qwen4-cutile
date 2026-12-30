@@ -47,8 +47,7 @@ class Qwen4Config:
     eos_token_ids: tuple[int, ...] = ()
     model_type: str = "qwen4_moe"
     tie_word_embeddings: bool = False
-    vision_config: dict | None = None    # text only for now
-    image_token_id: int | None = None
+    image_token_id: int | None = None    # stands for an image in the prompt (None: a checkpoint without vision encoder)
     max_position_embeddings: int = 262144
 
     @property
@@ -105,4 +104,5 @@ class Qwen4Config:
             mrope_section=tuple(rp.get("mrope_section", (11, 11, 10))),
             eos_token_ids=tuple(sorted(set(eos) | {c["eos_token_id"]})),
             max_position_embeddings=c.get("max_position_embeddings", 262144),
+            image_token_id=raw.get("image_token_id") if raw.get("vision_config") else None,
         )

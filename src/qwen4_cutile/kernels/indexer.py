@@ -5,7 +5,8 @@ As in Qwen4Reference.select: keys come in groups of G = 4 positions. A query at 
 positions), else the `budget` best by score[g] = sum_h relu(q_h . kg_g) / sqrt(Di) (ties: lower g),
 plus the positions of its own incomplete group. q: 4 heads of the indexer projection, RMSNorm + RoPE
 at the query position; kg: RMSNorm of the mean of the group's raw keys, RoPE at the group's first
-position.
+position. Groups go by the place in the sequence, RoPE by the (t, h, w) rotary position, which differs from it
+in and after images (model/mrope.py).
 
 Layouts
   iqk      [T, Hi * Di + Di] bf16   indexer projection: Hi query heads, then the raw key
@@ -18,7 +19,7 @@ Layouts
 
 import cuda.tile as ct
 
-from qwen4_cutile.kernels.common import pad16
+from qwen4_cutile.kernels.common import pad16, rope_position
 from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.tensor import DeviceTensor
 
@@ -27,11 +28,14 @@ NEG = -1.0
 
 
 @ct.function
-def _rope(x, p, invf, R: ct.Constant[int], D: ct.Constant[int], RD: ct.Constant[int]):
-    """Rotate-half RoPE on the first RD = D / 2 dims of x [R, D] (f32) at position p."""
+def _rope(x, POS, t, invf, R: ct.Constant[int], D: ct.Constant[int], RD: ct.Constant[int], SH: ct.Constant[int],
+          SW: ct.Constant[int]):
+    """Rotate-half M-RoPE on the first RD = D / 2 dims of x [R, D] (f32) at the rotary position POS[t]."""
+    p3 = (ct.load(POS, (t, 0), shape=()).astype(ct.float32), ct.load(POS, (t, 1), shape=()).astype(ct.float32),
+          ct.load(POS, (t, 2), shape=()).astype(ct.float32))
     half = RD // 2
     fi = ct.arange(RD, dtype=ct.int32).reshape((1, RD)) % half
-    ang = p * ct.gather(invf, fi)
+    ang = rope_position(p3, fi, SH, SW) * ct.gather(invf, fi)
     xr = ct.extract(x, (0, 0), shape=(R, RD))
     lo = ct.extract(x, (0, 0), shape=(R, half))
     hi = ct.extract(x, (0, 1), shape=(R, half))
@@ -42,16 +46,16 @@ def _rope(x, p, invf, R: ct.Constant[int], D: ct.Constant[int], RD: ct.Constant[
 
 @ct.kernel
 def _indexer_store(IQK, POS, SLOTS, QW, invf, Qi, IK, IKH, eps: float, NG: int, Hi: ct.Constant[int],
-                   Di: ct.Constant[int], RD: ct.Constant[int], BS: ct.Constant[int], HOSTED: ct.Constant[bool]):
+                   Di: ct.Constant[int], RD: ct.Constant[int], BS: ct.Constant[int], SH: ct.Constant[int],
+                   SW: ct.Constant[int], HOSTED: ct.Constant[bool]):
     """One block per token: qi = rope(rmsnorm(q)) for every head; the raw key into the paged
     cache (HOSTED: blocks from NG on are in IKH, as in kernels/attention.py)."""
     t = ct.bid(0)
-    p = ct.load(POS, (t, 0), shape=())
     q = ct.load(IQK, (t, 0), shape=(1, Hi * Di)).reshape((Hi, Di)).astype(ct.float32)
     w = ct.load(QW, (0,), shape=(Di,)).astype(ct.float32).reshape((1, Di))
     q = (q * ct.rsqrt(ct.sum(q * q, axis=1, keepdims=True) / Di + eps) * (1.0 + w))
     q = q.astype(ct.bfloat16).astype(ct.float32)
-    ct.store(Qi, (t, 0, 0), tile=_rope(q, p, invf, Hi, Di, RD).reshape((1, Hi, Di)).astype(Qi.dtype))
+    ct.store(Qi, (t, 0, 0), tile=_rope(q, POS, t, invf, Hi, Di, RD, SH, SW).reshape((1, Hi, Di)).astype(Qi.dtype))
     slot = ct.load(SLOTS, (t,), shape=())
     k = ct.load(IQK, (t, Hi), shape=(1, Di))   # column tile Hi of width Di: the raw key
     blk = slot // BS
@@ -65,16 +69,16 @@ def _indexer_store(IQK, POS, SLOTS, QW, invf, Qi, IK, IKH, eps: float, NG: int, 
 
 
 @ct.kernel
-def _indexer_group(POS, SLOTS, IK, IKH, KW, invf, KG, eps: float, NG: int, Di: ct.Constant[int],
-                   RD: ct.Constant[int], BS: ct.Constant[int], G: ct.Constant[int], HOSTED: ct.Constant[bool]):
-    """One block per token; the token that completes a group (position % G == G - 1) writes its key:
-    rope(rmsnorm(mean of the group's G raw keys)) at the group's first position. A group's positions
-    share a cache block (BS % G == 0)."""
+def _indexer_group(GPOS, SLOTS, IK, IKH, KW, invf, KG, eps: float, NG: int, Di: ct.Constant[int],
+                   RD: ct.Constant[int], BS: ct.Constant[int], G: ct.Constant[int], SH: ct.Constant[int],
+                   SW: ct.Constant[int], HOSTED: ct.Constant[bool]):
+    """One block per token; the last token of a group writes its key: rope(rmsnorm(mean of the group's G raw keys))
+    at the rotary position of the group's first token, GPOS[t]. A group's positions share a cache block
+    (BS % G == 0), so the slot tells which token is the last."""
     t = ct.bid(0)
-    p = ct.load(POS, (t, 0), shape=())
-    if p % G == G - 1:
-        slot = ct.load(SLOTS, (t,), shape=())
-        blk, off = slot // BS, slot % BS
+    slot = ct.load(SLOTS, (t,), shape=())
+    blk, off = slot // BS, slot % BS
+    if off % G == G - 1:
         if HOSTED:
             if blk < NG:
                 raw = ct.load(IK, (blk, off // G, 0), shape=(1, G, Di))
@@ -87,7 +91,7 @@ def _indexer_group(POS, SLOTS, IK, IKH, KW, invf, KG, eps: float, NG: int, Di: c
         w = ct.load(KW, (0,), shape=(Di,)).astype(ct.float32).reshape((1, Di))
         k = k * ct.rsqrt(ct.sum(k * k, axis=1, keepdims=True) / Di + eps) * (1.0 + w)
         k = k.astype(ct.bfloat16).astype(ct.float32)
-        k = _rope(k, p - (G - 1), invf, 1, Di, RD)
+        k = _rope(k, GPOS, t, invf, 1, Di, RD, SH, SW)
         ct.store(KG, (blk, off // G, 0), tile=k.reshape((1, 1, Di)).astype(KG.dtype))
 
 
@@ -246,16 +250,19 @@ def _indexer_select(SC, TOK, MASK, LIST, CNT, CAND, budget: int, r0: int, m0: in
                 nsel = nsel + ct.sum(si)
 
 
-def store_keys(iqk, positions, slot_mapping, q_norm, k_norm, inv_freq, qi, raw_keys, group_keys, eps, Hi, Di, RD,
-               n_tokens, G=4, host=None):
+def store_keys(iqk, positions, group_positions, slot_mapping, q_norm, k_norm, inv_freq, qi, raw_keys, group_keys, eps, Hi,
+               Di, RD, n_tokens, G=4, mrope_section=(11, 11, 10), host=None):
     """Normed + rotated queries into qi; raw keys into the cache; the key of every group a token
-    completes. host: raw keys of the blocks beyond raw_keys' own (group_keys has all blocks), or None."""
+    completes. positions, group_positions: int32 [T, 3] (t, h, w) rotary positions of each token, and of the first
+    token of its group. host: raw keys of the blocks beyond raw_keys' own (group_keys has all blocks), or None."""
     BS = raw_keys.shape[1]
+    assert BS % G == 0
+    section = 3 * mrope_section[1], 3 * mrope_section[2]
     tier = (raw_keys if host is None else host, eps, raw_keys.shape[0])
     launch(_indexer_store, n_tokens, iqk, positions, slot_mapping, q_norm, inv_freq, qi, raw_keys, *tier, Hi, Di, RD,
-           BS, host is not None)
-    launch(_indexer_group, n_tokens, positions, slot_mapping, raw_keys, tier[0], k_norm, inv_freq, group_keys, *tier[1:],
-           Di, RD, BS, G, host is not None)
+           BS, *section, host is not None)
+    launch(_indexer_group, n_tokens, group_positions, slot_mapping, raw_keys, tier[0], k_norm, inv_freq, group_keys,
+           *tier[1:], Di, RD, BS, G, *section, host is not None)
 
 
 def select(qi, group_keys, block_tables, tok, n_tokens, budget, Di, G=4, prefill_tiles=None, n_tiles=0,

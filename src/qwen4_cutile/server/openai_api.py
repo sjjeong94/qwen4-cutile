@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from jinja2.exceptions import TemplateError
 from qwen4_cutile.chat_template import ChatTemplate
 from qwen4_cutile.engine.engine import Engine
 from qwen4_cutile.engine.request import Output, Request, SamplingParams
+from qwen4_cutile.model.mrope import Image, ImageSpan, place_images
+from qwen4_cutile.server import images
 from qwen4_cutile.server.http import HTTPError, HTTPRequest, Response, SSEStream
 
 log = logging.getLogger("qwen4_cutile.api")
@@ -287,32 +290,40 @@ def sampling_params(body: dict, prompt_len: int, max_model_len: int, logprobs: i
     )
 
 
-def _content(content, role):
-    """Message content -> a string (text parts are joined)."""
+def _content(content, role, urls: list[str]):
+    """Message content -> a string (text parts are joined), or the list of its parts if there are images, whose URLs go to
+    urls."""
     if content is None or isinstance(content, str):
         return content
     if not isinstance(content, list):
         raise HTTPError(400, "message content must be a string or a list of parts")
-    parts = []
+    parts, before = [], len(urls)
     for p in content:
         kind = p.get("type") if isinstance(p, dict) else None
         if isinstance(p, str):
             parts.append(p)
         elif kind == "text":
             parts.append(p.get("text", ""))
-        elif kind == "image_url":
-            raise HTTPError(400, "image inputs are not supported (this server is text only)")
+        elif kind == "image_url" and role in ("user", "tool"):
+            url = p.get("image_url")
+            url = url.get("url") if isinstance(url, dict) else url
+            if not isinstance(url, str):
+                raise HTTPError(400, "'image_url' must be an object with a 'url'")
+            urls.append(url)
+            parts.append({"type": "image"})
         else:
             raise HTTPError(400, f"unsupported content part type {kind or p!r} in {role} message "
-                            "(text is supported)")
-    return "".join(parts)
+                            "(text is supported, and image_url in user and tool messages)")
+    if len(urls) == before:
+        return "".join(parts)
+    return [{"type": "text", "text": p} if isinstance(p, str) else p for p in parts]
 
 
-def normalize_messages(messages) -> list[dict]:
-    """Validate chat messages."""
+def normalize_messages(messages) -> tuple[list[dict], list[str]]:
+    """Validate chat messages. -> the messages, and the URLs of their images in the order of the prompt"""
     if not isinstance(messages, list) or not messages:
         raise HTTPError(400, "'messages' must be a non-empty list")
-    out = []
+    out, urls = [], []
     for m in messages:
         if not isinstance(m, dict) or "role" not in m:
             raise HTTPError(400, "each message must be an object with a 'role'")
@@ -322,7 +333,7 @@ def normalize_messages(messages) -> list[dict]:
             m["role"] = role = "system"
         if role not in ("system", "user", "assistant", "tool"):
             raise HTTPError(400, f"unsupported role {role!r}")
-        m["content"] = _content(m.get("content"), role) or ""
+        m["content"] = _content(m.get("content"), role, urls) or ""
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
@@ -335,7 +346,7 @@ def normalize_messages(messages) -> list[dict]:
                 calls.append({**c, "function": fn})
             m["tool_calls"] = calls
         out.append(m)
-    return out
+    return out, urls
 
 
 # ------------------------------------------------------------------ API
@@ -375,6 +386,9 @@ class OpenAIAPI:
         self.created = int(time.time())
         self.token_text = TokenText(engine.tokenizer)
         self.fmt = QWEN
+        # one at a time: a large image takes some hundred MB while it is decoded
+        self.decoder = ThreadPoolExecutor(1, thread_name_prefix="images")
+        self.recent = images.RecentImages()             # (used on that thread only)
 
     def routes(self):
         return {
@@ -402,8 +416,28 @@ class OpenAIAPI:
 
     # -- generation plumbing --------------------------------------------------
 
-    def _submit(self, prompt_ids, params, n, rid="", stream=False):
-        """Start n requests; returns (queue of (index, Output), requests)."""
+    async def _images(self, urls: list[str]) -> list[tuple[Image, int, int]]:
+        """[(image, rows, columns of its tokens)]"""
+        c = self.engine.config
+        if urls and not c.vision:
+            raise HTTPError(400, "this server takes no images (it was started without the vision encoder)")
+        out, tokens = [], 0
+        for url in urls:
+            try:
+                im = await asyncio.get_running_loop().run_in_executor(
+                    self.decoder, self.recent.get, url, c.max_image_tokens)
+            except ValueError as e:
+                raise HTTPError(400, f"image {len(out) + 1}: {e}") from None
+            rows, cols = (n // images.UNIT for n in im.shape[:2])
+            out.append((im, rows, cols))
+            tokens += rows * cols
+            if tokens >= c.max_model_len:       # before the rest is decoded
+                raise HTTPError(400, f"the first {len(out)} of {len(urls)} images are {tokens} tokens; maximum context length is "
+                                f"{c.max_model_len}{self._limit_note()}", code="context_length_exceeded")
+        return out
+
+    def _submit(self, prompt_ids, params, n, rid="", stream=False, spans: list[ImageSpan] = ()):
+        """Start n requests (spans: the images in the prompt); returns (queue of (index, Output), requests)."""
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         reqs = []
@@ -412,11 +446,13 @@ class OpenAIAPI:
             if n > 1 and params.seed is not None:
                 p = SamplingParams(**{**params.__dict__, "seed": params.seed + i})
             put = (lambda out, i=i: loop.call_soon_threadsafe(q.put_nowait, (i, out)))
-            reqs.append(Request(list(prompt_ids), p, _logged(put, rid, i if n > 1 else None)))
+            reqs.append(Request(list(prompt_ids), p, _logged(put, rid, i if n > 1 else None),
+                                images=list(spans)))
         e = self.engine
         log.info("%s %-6s | in %6d | max out %d | temperature %g, top_p %g%s%s | %d running, %d waiting",
                  rid, "start", len(prompt_ids), params.max_tokens,
-                 params.temperature, params.top_p, f", n={n}" if n > 1 else "", ", stream" if stream else "",
+                 params.temperature, params.top_p, f", n={n}" if n > 1 else "",
+                 (", stream" if stream else "") + (f", images: {len(spans)}" if spans else ""),
                  len(e.running), len(e.waiting))
         for r in reqs:
             self.engine.add_request(r)
@@ -443,7 +479,7 @@ class OpenAIAPI:
 
     async def chat(self, req: HTTPRequest):
         body = req.json()
-        messages = normalize_messages(body.get("messages"))
+        messages, urls = normalize_messages(body.get("messages"))
         tools = body.get("tools") or None
         if body.get("tool_choice") == "none":
             tools = None
@@ -454,7 +490,14 @@ class OpenAIAPI:
             prompt = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
         except TemplateError as e:
             raise HTTPError(400, f"chat template error: {e}") from None
-        prompt_ids = self.engine.tokenizer.encode(prompt, add_special_tokens=False).ids
+        prompt_ids, spans = self.engine.tokenizer.encode(prompt, add_special_tokens=False).ids, []
+        pad = self.engine.model_cfg.image_token_id
+        if pad is not None:
+            if prompt_ids.count(pad) != len(urls):      # (it would stand for an image, or take the place of one)
+                raise HTTPError(400, f"the text of a message must not contain {self.engine.tokenizer.id_to_token(pad)}")
+            prompt_ids, spans = place_images(prompt_ids, pad, await self._images(urls))
+        elif urls:
+            raise HTTPError(400, "this model takes no images")
         want_lp = bool(body.get("logprobs"))
         top = body.get("top_logprobs")
         if top is not None and (not isinstance(top, int) or not 0 <= top <= 20):
@@ -468,7 +511,7 @@ class OpenAIAPI:
         reasoning = prompt.rstrip("\n").endswith(self.fmt.prompt_reasoning)
         rid = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
-        q, reqs = self._submit(prompt_ids, params, n, rid[9:17], bool(body.get("stream")))
+        q, reqs = self._submit(prompt_ids, params, n, rid[9:17], bool(body.get("stream")), spans)
         parsers = [ChatOutputParser(reasoning, tools, self.fmt) for _ in range(n)]
         base = {"id": rid, "created": created, "model": self.model_name}
 

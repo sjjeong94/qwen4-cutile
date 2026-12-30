@@ -76,9 +76,18 @@ def l2norm(x, eps=1e-6):
     return x / np.sqrt(np.sum(x * x, axis=-1, keepdims=True) + eps)
 
 
-def rope_cos_sin(positions, rotary_dim, theta):
+def rope_cos_sin(positions, rotary_dim, theta, section=None):
+    """positions [T], or [T, 3] (t, h, w) with M-RoPE's section: every third frequency from the second on turns by h, from
+    the third on by w, up to 3 * section[1] and [2]."""
     inv_freq = 1.0 / (theta ** (np.arange(0, rotary_dim, 2, dtype=np.float32) / rotary_dim))
-    freqs = np.asarray(positions, np.float32)[:, None] * inv_freq[None, :]
+    positions = np.asarray(positions, np.float32)
+    if positions.ndim == 1:
+        freqs = positions[:, None] * inv_freq[None, :]
+    else:
+        freqs = positions[:, :1] * inv_freq
+        for axis in 1, 2:
+            at = slice(axis, 3 * section[axis], 3)
+            freqs[:, at] = positions[:, axis : axis + 1] * inv_freq[at]
     emb = np.concatenate([freqs, freqs], axis=-1)
     return np.cos(emb), np.sin(emb)
 
@@ -110,6 +119,7 @@ def causal_conv(x, prev, w, dilation, act=True):
 @dataclass
 class RefState:
     pos: int = 0
+    rope: object = None     # RopePositions of a sequence with images
     k: dict = field(default_factory=dict)        # attention layer -> [S, Hkv, D] (roped)
     v: dict = field(default_factory=dict)
     idx_k: dict = field(default_factory=dict)    # attention layer -> [S, Di] raw indexer keys
@@ -229,6 +239,11 @@ class Qwen4Reference:
 
     # -- token mixers ------------------------------------------------------
 
+    def rope(self, seq, st: RefState):
+        """cos, sin of the rotary positions at these places in the sequence."""
+        c = self.cfg
+        return rope_cos_sin(seq if st.rope is None else st.rope.at(seq), c.rotary_dim, c.rope_theta, c.mrope_section)
+
     def attention(self, i, x, st: RefState):
         c = self.cfg
         T = x.shape[0]
@@ -241,7 +256,7 @@ class Qwen4Reference:
         q = rmsnorm(q, self.w(p + "q_norm.weight"), c.rms_norm_eps)
         k = rmsnorm(k, self.w(p + "k_norm.weight"), c.rms_norm_eps)
         positions = np.arange(st.pos, st.pos + T)
-        cos, sin = rope_cos_sin(positions, c.rotary_dim, c.rope_theta)
+        cos, sin = self.rope(positions, st)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         k_all = np.concatenate([st.k[i], k]) if i in st.k else k
         v_all = np.concatenate([st.v[i], v]) if i in st.v else v
@@ -277,7 +292,7 @@ class Qwen4Reference:
         if ngroups:
             kg = rmsnorm(kraw[: ngroups * G].reshape(ngroups, G, Di).mean(1), self.w(p + "k_layernorm.weight"),
                          c.rms_norm_eps)
-            gc, gs = rope_cos_sin(np.arange(ngroups) * G, c.rotary_dim, c.rope_theta)  # group-start positions
+            gc, gs = self.rope(np.arange(ngroups) * G, st)  # group-start positions
             kg = apply_rope(kg[:, None, :], gc, gs)[:, 0, :]
             scores = np.maximum(np.einsum("thd,gd->thg", q, kg), 0).sum(1) / np.sqrt(Di)  # [T, ngroups]
         for t, pos in enumerate(positions):

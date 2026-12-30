@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from collections import Counter
+from types import SimpleNamespace
 from unittest import mock
 
 from qwen4_cutile.engine import engine as E
@@ -243,13 +244,15 @@ class IdleTest(unittest.TestCase):
             time.sleep(0.001)
         time.sleep(0.02)
 
+    REQUEST = SimpleNamespace(images=[])
+
     def test_until_nothing_is_left(self):
         e = self.run_engine([True, True, False, True, False])
         self.until(3)
         self.assertEqual(self.calls, [True, True, False])
-        e.add_request("a")
+        e.add_request(self.REQUEST)
         self.until(6)
-        self.assertEqual(self.calls[3:], [("step", "a"), True, False])
+        self.assertEqual(self.calls[3:], [("step", self.REQUEST), True, False])
         time.sleep(0.6)
         self.assertEqual(len(self.calls), 6)            # (it does not try again and again)
 
@@ -267,9 +270,9 @@ class IdleTest(unittest.TestCase):
             self.until(2)
             self.assertEqual(self.calls, [True, failed])
             self.assertEqual(logged.call_count, 1)
-            e.add_request("a")
+            e.add_request(self.REQUEST)
             self.until(5)
-            self.assertEqual(self.calls[2:], [("step", "a"), True, False])
+            self.assertEqual(self.calls[2:], [("step", self.REQUEST), True, False])
 
 
 if __name__ == "__main__":

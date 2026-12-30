@@ -26,7 +26,7 @@ group (kernels/indexer.py). Below that every key is selected, so the indexer onl
 Prefix caching (engine/prefix_cache.py): snapshots hold the GDN conv and recurrent state and the PLE
 conv state; the n-gram context is rebuilt from the prompt (Qwen4Cache.load_host_state).
 
-Not yet: vision.
+Images: the embeddings of their tokens come from model/vision.py, by way of the host (SeqInput.embeds).
 """
 
 import copy
@@ -1512,9 +1512,9 @@ class Qwen4Model:
                                      n_tokens=nT, mrope_section=c.mrope_section, host=host)
         # indexer: its keys are stored at every step, the selection made only past the budget
         qi = DT.empty((T, Hi, Di), "bf16")
-        indexer.store_keys(matmul(h, L["idx_qk"]), batch.positions, batch.slot_mapping, L["idx_qn"], L["idx_kn"],
-                           self.inv_freq, qi, cache.ik[i], cache.ig[i], c.rms_norm_eps, Hi, Di, c.rotary_dim, nT,
-                           G=c.indexer_group, host=tier.ik[i] if tier else None)
+        indexer.store_keys(matmul(h, L["idx_qk"]), batch.positions, batch.group_positions, batch.slot_mapping, L["idx_qn"],
+                           L["idx_kn"], self.inv_freq, qi, cache.ik[i], cache.ig[i], c.rms_norm_eps, Hi, Di, c.rotary_dim, nT,
+                           G=c.indexer_group, mrope_section=c.mrope_section, host=tier.ik[i] if tier else None)
         attn = DT.empty((T, H, D), "bf16")
         gate = attention.gate_view(qkv, H, Hkv, D)
         staged = None
@@ -1824,7 +1824,7 @@ class Qwen4Model:
         main model's at the next position when drafting a second token."""
         c, m = self.cfg, self.w.mtp
         T, nT, eps, NS, H = batch.padded_tokens, batch.num_tokens, c.rms_norm_eps, c.hc_count, c.hidden_size
-        e = self._host_rows(self.w.embed[batch.host_tokens], T)
+        e = self._host_rows(self._embeddings(batch), T)
         en = DT.empty((T, H), "bf16")
         norm.rmsnorm(e, m["pre_e"], en, eps)
         ye = matmul(en, m["fc_e"])                                   # [T, H] bf16
@@ -1874,7 +1874,15 @@ class Qwen4Model:
         for i in self.cfg.ple_layers:
             P = self.w.layers[i]["ple"]
             ngram[i] = self._ngram_lookup(i, P, batch, cache)
-        return self.w.embed[batch.host_tokens], ngram
+        return self._embeddings(batch), ngram
+
+    def _embeddings(self, batch: ForwardBatch) -> np.ndarray:
+        """[num_tokens, H] bf16 bits: the table's rows, and those of images. (The n-gram table goes by the placeholders'
+        ids, as in transformers.)"""
+        rows = self.w.embed[batch.host_tokens]
+        for at, e in batch.host_embeds:
+            rows[at : at + len(e)] = e
+        return rows
 
     def _body(self, batch: ForwardBatch, cache: Qwen4Cache, e: DT, ngram: dict, plan, bak=None,
               collect: bool = False, snap=({}, {}, {}), between=None):

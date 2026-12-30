@@ -5,6 +5,7 @@ from unittest import mock
 import numpy as np
 
 from qwen4_cutile.kernels import indexer
+from qwen4_cutile.model.mrope import ImageSpan, RopePositions
 from qwen4_cutile.runtime import device as dev
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
 
@@ -21,7 +22,9 @@ def rms(x, w, eps=1e-6):
 
 
 def rope(x, pos, invf):
-    ang = np.asarray(pos, np.float64)[:, None] * invf[None, :]
+    """pos: [T, 3] rotary positions (t, h, w); frequency i turns by h (i = 1, 4, .. 31), w (i = 2, 5, .. 29) or t."""
+    part = np.array([1 if i % 3 == 1 and i < 33 else 2 if i % 3 == 2 and i < 30 else 0 for i in range(RD // 2)])
+    ang = np.asarray(pos, np.float64)[:, part] * invf[None, :]
     c, s = np.cos(np.concatenate([ang, ang], -1)), np.sin(np.concatenate([ang, ang], -1))
     xr, rest = x[..., :RD], x[..., RD:]
     rot = np.concatenate([-xr[..., RD // 2:], xr[..., : RD // 2]], -1)
@@ -36,6 +39,13 @@ class IndexerTest(unittest.TestCase):
         dev.init()
 
     def test_store_and_select(self):
+        self.store_and_select([])
+
+    def test_store_and_select_with_images(self):
+        """Images that begin and end within groups, one of them across two steps."""
+        self.store_and_select([ImageSpan(33, 9, 13, b""), ImageSpan(230, 21, 6, b"")])
+
+    def store_and_select(self, images):
         """One sequence of S positions in shuffled cache blocks: keys stored step by step, then the
         last `n` queries select with a small budget (so the top-k path runs) and with a large one."""
         S, n = 700, 5
@@ -47,18 +57,19 @@ class IndexerTest(unittest.TestCase):
         raw = DT.zeros((32, BS, Di), "bf16")
         kg = DT.zeros((32, BS // G, Di), "bf16")
         qi = DT.empty((S, Hi, Di), "bf16")
-        pos = np.stack([np.arange(S)] * 3, 1).astype(np.int32)
+        pos = RopePositions(images).at(np.arange(S)).astype(np.int32)
+        first = pos[np.arange(S) // G * G]
         slots = (blocks[np.arange(S) // BS] * BS + np.arange(S) % BS).astype(np.int32)
         for a in range(0, S, 250):                  # three steps: groups complete across steps
             b = min(a + 250, S)
-            indexer.store_keys(up(iqk[a:b]), up(pos[a:b], "i32"), up(slots[a:b], "i32"), up(qw), up(kw),
+            indexer.store_keys(up(iqk[a:b]), *[up(p[a:b], "i32") for p in (pos, first, slots)], up(qw), up(kw),
                                up(invf.astype(np.float32), "f32"), qi[a:b], raw, kg, 1e-6, Hi, Di, RD, b - a)
         # queries and group keys: as the reference computes them (from bf16-rounded inputs)
         bf = lambda x: DT.from_numpy(x.astype(np.float32), "bf16").numpy().astype(np.float64)
         x = bf(iqk)
-        q_ref = rope(rms(x[:, : Hi * Di].reshape(S, Hi, Di), qw), np.arange(S), invf)
+        q_ref = rope(rms(x[:, : Hi * Di].reshape(S, Hi, Di), qw), pos, invf)
         ng = S // G
-        kg_ref = rope(rms(x[: ng * G, Hi * Di:].reshape(ng, G, Di).mean(1), kw), np.arange(ng) * G, invf)
+        kg_ref = rope(rms(x[: ng * G, Hi * Di:].reshape(ng, G, Di).mean(1), kw), pos[: ng * G : G], invf)
         q_gpu = qi.numpy().astype(np.float64)
         kgn = kg.numpy().astype(np.float64)
         kg_gpu = np.stack([kgn[blocks[g * G // BS], (g * G % BS) // G] for g in range(ng)])

@@ -59,6 +59,10 @@ def main(argv=None):
     p.add_argument("--no-answer-cache", action="store_true",
                    help="compute an answer again as part of the next turn's prompt, instead of going on from the state after it: "
                         "slower, but the next answer does not depend on what is in the cache")
+    p.add_argument("--no-vision", action="store_true", help="take no images: 0.9 GB less RAM")
+    p.add_argument("--max-image-tokens", type=int, default=4096,
+                   help="tokens of an image at most, one for 32 x 32 pixels; larger images are scaled down (default: 4096, such as "
+                        "2048 x 2048 pixels, which take 1.2 s to encode)")
     p.add_argument("--no-speculative", action="store_true", help="disable speculative decoding")
     p.add_argument("--spec-max-batch", type=int, default=16,
                    help="speculate only while at most this many requests are running (the model may set a lower limit: "
@@ -100,7 +104,7 @@ def main(argv=None):
         decode_prefill_tokens=args.decode_prefill_tokens, long_prompt_share=args.long_prompt_share,
         num_kv_blocks=args.num_kv_blocks, kv_offload=args.kv_offload, gpu_memory_utilization=args.gpu_memory_utilization,
         prefix_cache_slots=args.prefix_cache_slots, prefix_cache_ram=args.prefix_cache_ram,
-        cache_answers=not args.no_answer_cache,
+        cache_answers=not args.no_answer_cache, vision=not args.no_vision, max_image_tokens=args.max_image_tokens,
         speculative=not args.no_speculative, prompt_lookup=not args.no_prompt_lookup,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
         spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head, output_vocab=args.output_vocab,

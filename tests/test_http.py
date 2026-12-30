@@ -165,7 +165,7 @@ class APITest(unittest.TestCase):
         self.added, self.aborted = [], []
         self.engine = SimpleNamespace(
             tokenizer=SimpleNamespace(encode=lambda text, add_special_tokens: SimpleNamespace(ids=[1, 2, 3])),
-            config=SimpleNamespace(max_model_len=1000), running=[], waiting=[],
+            config=SimpleNamespace(max_model_len=1000), model_cfg=SimpleNamespace(image_token_id=None), running=[], waiting=[],
             add_request=self.added.append, abort=self.aborted.append)
         self.api = OpenAIAPI(self.engine, "x", SimpleNamespace(render=lambda messages, **kwargs: "x<think>"))
 

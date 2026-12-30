@@ -26,6 +26,7 @@ from qwen4_cutile.kernels import gemm, sampling
 from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.model.batch import ForwardBatch, SeqInput
 from qwen4_cutile.model.registry import load_config, model_classes, tokenizer_dir
+from qwen4_cutile.model.vision import VisionEncoder
 from qwen4_cutile.runtime import device as dev
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
 
@@ -67,6 +68,8 @@ class EngineConfig:
     prompt_lookup: bool = True             # also draft copies of the request's own text (needs speculative)
     cache_answers: bool = True             # the prefix cache also keeps the state at the end of answers, as decoding
                                            # left it: the next turn starts from there, not from the prompt's end
+    vision: bool = True                    # load the vision encoder (0.9 GB of host memory), if the checkpoint has one
+    max_image_tokens: int = 4096           # tokens of an image at most (1 for 32 x 32 pixels)
     weight_dtype: str = "w8a8"             # linear layers: w8a8 (int8 weights and activations), int8 (weight-only) or bf16
     kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16, fp8 (e4m3) or nvfp4 (4 bits)
     gdn_state_dtype: str = "bf16"          # DeltaNet recurrent state storage: bf16 (half memory) or f32
@@ -85,9 +88,12 @@ class Engine:
             raise ValueError("long_prompt_share must be above 0 and at most 1")
         if config.gpu_memory_utilization is not None and not 0 < config.gpu_memory_utilization <= 1:
             raise ValueError("gpu_memory_utilization must be above 0 and at most 1")
+        if not 64 <= config.max_image_tokens <= 16384:      # (the limits in the model's preprocessor_config.json)
+            raise ValueError("max_image_tokens must be from 64 to 16384")
         self.model_dir = Path(config.model_dir)
         self.model_cfg = load_config(self.model_dir)
         self.model_cls, self.cache_cls = model_classes(self.model_cfg)
+        config.vision = config.vision and self.model_cfg.image_token_id is not None
         self.tokenizer = Tokenizer.from_file(str(tokenizer_dir(self.model_dir) / "tokenizer.json"))
         self.output_vocab = OutputVocab.select(self.tokenizer, config.output_vocab, self.model_cfg.vocab_size)
         if self.output_vocab is not None and config.speculative and config.draft_head in ("auto", "subset"):
@@ -110,7 +116,7 @@ class Engine:
         self._init_error: BaseException | None = None
         self.stats = {"steps": 0, "prompt_tokens": 0, "generated_tokens": 0, "prefix_cache_hits": 0,
                       "prefix_cache_hit_tokens": 0, "spec_steps": 0, "spec_drafted": 0, "spec_accepted": 0,
-                      "spec_accepted_first": 0}
+                      "spec_accepted_first": 0, "images": 0}
 
     # ------------------------------------------------------------ public API (any thread)
 
@@ -129,6 +135,11 @@ class Engine:
             self._thread.join(timeout=10)
 
     def add_request(self, req: Request):
+        for m in req.images:
+            if not self.config.vision:
+                raise ValueError("this engine takes no images")
+            if m.rows * m.cols > self.config.max_image_tokens:
+                raise ValueError(f"an image of {m.rows * m.cols} tokens; at most {self.config.max_image_tokens} are possible")
         self._inbox.put(("add", req))
         self._wake.set()
 
@@ -143,6 +154,8 @@ class Engine:
         self._inbox.put(("call", (f, done)))
         self._wake.set()
         return done.result(timeout=60)
+
+    vision = None       # VisionEncoder
 
     # ------------------------------------------------------------ engine thread
 
@@ -202,6 +215,8 @@ class Engine:
                                     weight_dtype=c.weight_dtype, **extra)
         c.speculative = c.speculative and self.model.has_mtp
         mc = self.model_cfg
+        if c.vision:
+            self.vision = VisionEncoder(self.model_dir, self.model.w.st)
         slot_bytes = self.cache_cls.bytes_per_slot(mc, c.gdn_state_dtype)
         block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=c.speculative, kv_dtype=c.kv_cache_dtype)
         if extra.get("shared_slots"):
@@ -302,6 +317,9 @@ class Engine:
         workspace = 0.1 * 2**30
         need = lambda n: self.model_cls.context_workspace(mc, n, c.max_num_batched_tokens)
         work = c.max_num_batched_tokens * 170_000 + max(0, need(c.max_model_len) - need(32768))   # (fitted with 32K)
+        if c.vision:                 # (with the usual chunks of 4096 tokens it is less than those take)
+            work = max(work, VisionEncoder.workspace(c.max_image_tokens))
+        self._work = work
         if c.num_host_kv_blocks:     # (a prompt of 510K tokens left 190 MiB free without the 0.25 GiB)
             workspace += 0.25 * 2**30 + self.model_cls.host_tier_bytes(mc, c.block_size, c.speculative,
                                                                        c.num_host_kv_blocks, c.kv_cache_dtype)
@@ -324,8 +342,11 @@ class Engine:
         if not hasattr(self.model, "workspace"):
             return
         n = sum(n for r, n in plan if n > 1 and not r.verify)
+        groups = self._image_groups(self._new_images(plan))
+        image = max((VisionEncoder.workspace(sum(map(self._image_room, g))) for g in groups), default=0)
         long = any(r.num_cached + n > 32768 for r, n in plan)       # the selection's memory grows with the context
-        self.model.workspace(0 if n == 0 else 1 if long else min(1, (n + 100) / self.config.max_num_batched_tokens))
+        share = (n + 100) / self.config.max_num_batched_tokens
+        self.model.workspace(0 if n == 0 and not image else 1 if long else min(1, max(share, image / self._work)))
 
     def _share_states(self):
         """Between steps: state slots that the requests there are cannot need hold experts. Those with a copy stay."""
@@ -402,6 +423,8 @@ class Engine:
         t = time.perf_counter()
         if hasattr(self.model, "workspace"):
             self.model.workspace(1)
+        if self.vision is not None:
+            self.vision.warmup()
         slot, spare = [*self.free_slots, *self.spare_slots, -1][:2]
         blocks = list(self.pool.free)[:4]
         self.cache.reset_slot(slot)
@@ -804,9 +827,52 @@ class Engine:
     # ------------------------------------------------------------ step
 
     @staticmethod
-    def _seq(r: Request, tokens: list[int], start: int, **kw) -> SeqInput:
-        """SeqInput for tokens at cache positions [start, start + len(tokens))."""
-        return SeqInput(tokens, start, r.slot, r.blocks, **kw)
+    def _seq(r: Request, tokens: list[int], start: int, ahead: int = 0, **kw) -> SeqInput:
+        """SeqInput for tokens at cache positions [start, start + len(tokens)). ahead: the tokens are those of so many
+        positions later (the MTP's input)."""
+        embeds, first = [], start + ahead
+        for m in r.images:
+            a, b = max(m.start, first), min(m.end, first + len(tokens))
+            if a < b:
+                embeds.append((a - first, m.image.embeds[a - m.start : b - m.start]))
+        return SeqInput(tokens, start, r.slot, r.blocks, rope=r.rope, embeds=embeds, **kw)
+
+    @staticmethod
+    def _new_images(plan) -> list:
+        """The images, not encoded yet, whose embeddings a step needs: of its tokens, and of the one after them (for the MTP)."""
+        out = {}
+        for r, n in plan:
+            for m in r.images:
+                if m.image.embeds is None and m.start <= r.num_cached + n and r.num_cached < m.end:
+                    out[id(m.image)] = m
+        return list(out.values())
+
+    @staticmethod
+    def _image_room(m) -> int:
+        """Tokens of an image, as the encoder pads them."""
+        return -(-m.rows * m.cols // 16) * 16
+
+    def _image_groups(self, images: list) -> list[list]:
+        """Images that the encoder takes together: no more tokens than the largest image may have, for which there is memory."""
+        groups, room = [], 0
+        for m in images:
+            if not groups or self._image_room(m) > room:
+                groups.append([])
+                room = max(self.config.max_image_tokens, self._image_room(m))
+            groups[-1].append(m)
+            room -= self._image_room(m)
+        return groups
+
+    def _encode(self, images: list):
+        """Run the vision encoder; requests that decode go on between its layers."""
+        for group in self._image_groups(images):
+            start, decoded = time.monotonic(), self._decode_time
+            for m, embeds in zip(group, self.vision.encode([m.image.pixels for m in group], between=self._decode_between)):
+                m.image.embeds, m.image.pixels = embeds, None
+            self.stats["images"] += len(group)
+            log.debug("encoded images of %s tokens in %.2f s, and %.2f s of decode steps",
+                      ", ".join(f"{m.rows} x {m.cols}" for m in group),
+                      time.monotonic() - start - self._decode_time + decoded, self._decode_time - decoded)
 
     def step(self):
         start, self._decode_time = time.monotonic(), 0.0
@@ -840,17 +906,23 @@ class Engine:
                                                  f"tokens; the cache holds {kv_tokens})")
             return
         self._lend_workspace(plan)
-        decodes = [(r, n) for r, n in plan if r.num_tokens - r.num_cached == 1]
+        # (the last token of a prompt that ends with an image not encoded yet is no decode step)
+        decodes = [(r, n) for r, n in plan if r.num_tokens - r.num_cached == 1 and not self._new_images([(r, n)])]
         prompts = [p for p in plan if p not in decodes]
         most = self.model_cls.decode_tokens
-        if not decodes or not prompts or sum(n for _, n in decodes) > most or sum(n for _, n in plan) <= most:
+        images, between = self._new_images(plan), self._decode_between
+        if sum(n for _, n in decodes) > most:       # too many for a decode step in the middle of a prefill step
+            between = None
+        if not images and (not decodes or not prompts or not between or sum(n for _, n in plan) <= most):
             self._forward(plan)
             return
         self._prompts = [r for r, _ in prompts]
         try:
-            self._decode(decodes)
+            if decodes:
+                self._decode(decodes)
             self._blocks_for_between([r for r, _ in decodes if r.status == Status.RUNNING])
-            self._forward(prompts, between=self._decode_between)
+            self._encode(images)
+            self._forward(prompts, between=between)
         finally:
             self._prompts = []
 
@@ -1090,7 +1162,7 @@ class Engine:
             # (with one token left of a prompt there is no output yet that a draft could follow)
             want = r.num_cached == r.num_tokens - 1 and len(r.output_ids) > 0
             # row p pairs the hidden state at p with the token at p + 1
-            seqs.append(self._seq(r, r.ids(start + 1, start + m + 1), start, decode=bool(r.verify) or None,
+            seqs.append(self._seq(r, r.ids(start + 1, start + m + 1), start, ahead=1, decode=bool(r.verify) or None,
                                   logit_rows=int(want)))
             rows += range(first, first + m)
             mrow += m

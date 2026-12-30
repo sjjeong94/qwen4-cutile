@@ -9,7 +9,7 @@ Layouts
 
 import cuda.tile as ct
 
-from qwen4_cutile.kernels.common import pad16
+from qwen4_cutile.kernels.common import pad16, rope_position
 from qwen4_cutile.runtime.device import launch
 from qwen4_cutile.runtime.tensor import DeviceTensor
 
@@ -145,12 +145,8 @@ def _norm_rope(QKV, t, rows, NW, invf, p3, eps, D: ct.Constant[int], RD: ct.Cons
     inv = ct.rsqrt(ct.sum(x * x, axis=1, keepdims=True) / D + eps)
     xn = (x * inv * (1.0 + w)).astype(ct.bfloat16).astype(ct.float32)
     xpn = (xp * inv * (1.0 + wp)).astype(ct.bfloat16).astype(ct.float32)
-    # interleaved M-RoPE: frequency i uses position component h (i % 3 == 1, i < SH), w (i % 3 == 2,
-    # i < SW) or t; text tokens have t == h == w
     fi = d % half
-    pt, ph, pw = p3
-    p = ct.where(((fi % 3) == 1) & (fi < SH), ph, ct.where(((fi % 3) == 2) & (fi < SW), pw, pt))
-    ang = p * ct.gather(invf, fi)
+    ang = rope_position(p3, fi, SH, SW) * ct.gather(invf, fi)
     rot = ct.where(d < half, -xpn, xpn)
     return ct.where(d < RD, xn * ct.cos(ang) + rot * ct.sin(ang), xn).astype(ct.bfloat16)
 

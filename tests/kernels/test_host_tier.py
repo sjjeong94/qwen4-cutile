@@ -149,7 +149,7 @@ class HostTierTest(unittest.TestCase):
             host = self.host((NB - NEAR, BS, Di), np.uint16, "bf16")[1] if split else None
             kg = DT.zeros((NB, BS // G, Di), "bf16")
             for a, b in ((0, 301), (301, S)):          # a group across two steps
-                indexer.store_keys(up(iqk[a:b]), up(pos[a:b], "i32"), up(slots[a:b], "i32"), w, w, inv,
+                indexer.store_keys(up(iqk[a:b]), *[up(p[a:b], "i32") for p in (pos, pos - pos % G, slots)], w, w, inv,
                                    DT.empty((b - a, 4, Di), "bf16"), raw, kg, 1e-6, 4, Di, 64, b - a, host=host)
             got.append(kg.numpy(raw=True))
         self.assertTrue(got[0].any())

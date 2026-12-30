@@ -16,13 +16,25 @@ uv run qwen4-cutile --model models/Qwen4-35B-A3B --port 8000
 
 The first start quantizes the experts into `~/.cache/serve/` (17.1 GB, ~3 min) and
 compiles the kernels (~1.5 min). Later starts take
-~20 s. The host needs ~18 GB of free RAM, and up to 4 GB more for long conversations and documents in the prefix
-cache (`--prefix-cache-ram`).
+~20 s. The host needs ~19 GB of free RAM (0.9 of them for the vision encoder: `--no-vision`), and up to 4 GB more for long
+conversations and documents in the prefix cache (`--prefix-cache-ram`).
 
 ```bash
 curl localhost:8000/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
 uv run python scripts/chat_cli.py                # interactive terminal client
 ```
+
+Images go into a message as base64 data URIs (PNG, JPEG, WebP, or the first frame of a GIF); the server does not fetch URLs:
+
+```bash
+uv run python scripts/chat_cli.py --prompt "What is in this picture?" --image photo.jpg
+(echo '{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'
+ base64 -w0 photo.jpg; echo '"}}, {"type": "text", "text": "What is in this picture?"}]}]}') | tr -d '\n' |
+    curl localhost:8000/v1/chat/completions -d @-
+```
+
+An image takes a token of the context per 32 x 32 pixels, at most 4,096 of them: larger ones are scaled down
+([details](docs/optimizations.md#9-images)).
 
 Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`. Run
 `uv run qwen4-cutile --help` for the server options.
@@ -31,10 +43,10 @@ The server puts out only Korean, English, code and symbols: the LM head has no r
 answer in Chinese or slip into it. Prompts may be in any language. `--output-vocab all` allows every language
 ([details](docs/optimizations.md#output-vocabulary)).
 
-Supported: text input, streaming, tool calls, reasoning, logprobs, speculative decoding (MTP and copies from
+Supported: text and image input, streaming, tool calls, reasoning, logprobs, speculative decoding (MTP and copies from
 the prompt), prefix caching, 32K context by default (tested up to 128K with
 `--max-model-len 131072`, and up to 512K with `--kv-offload` as well, see
-[Contexts beyond the GPU](docs/optimizations.md#contexts-beyond-the-gpu)). Not supported: images.
+[Contexts beyond the GPU](docs/optimizations.md#contexts-beyond-the-gpu)). Not supported: video and audio.
 
 ## Performance (RTX 5060 Ti 16 GB)
 
@@ -44,6 +56,7 @@ the prompt), prefix caching, 32K context by default (tested up to 128K with
 - Next turn of a chat: 0.06 to 0.1 s to first token, 0.22 s over a 30K-token document, because of prefix caching
 - Another question about a document of 9,000 to 20,000 tokens: 0.9 s, and 0.3 s from the third one on (the first: 4 s)
 - Answers go on while the prompt of another request is computed, with pauses of up to 0.2 s
+- Images: 0.3 to 0.5 s to the first token for 640 x 448 pixels, 2.0 s for 12 megapixels (scaled down to 4)
 - With at most 8 GB of the GPU's memory (`--gpu-memory-utilization 0.5`): the same output, ~77 tok/s for one request,
   and 0.9 s to the first token for 1,000 tokens
 
@@ -54,8 +67,10 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_host_blocks tests.test_memory_limit tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_output_vocab tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch
+uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_host_blocks tests.test_memory_limit tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_output_vocab tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_mrope tests.test_image_requests tests.test_image_api tests.test_bench tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch tests.kernels.test_vision
+uv run python -m unittest tests.test_qwen4_vision    # vision encoder vs HF transformers (~10 s, needs bench/qwen4_vision_golden.py)
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
+uv run python -m unittest tests.test_qwen4_images    # questions about images, on the whole engine (~1 min)
 # same output wherever the KV blocks are (~1 min each; one after the other, as an engine takes most of the GPU)
 uv run python -m unittest tests.test_kv_offload.KvOffloadTest
 uv run python -m unittest tests.test_kv_offload.KvOffloadNvfp4Test

@@ -88,6 +88,9 @@ class Qwen4ModelTest(unittest.TestCase):
             g["sparse"] += [cls.run_seq([[t]], start=len(sparse_ids) - 3 + j, cache=cache, blocks=cls.SPARSE_BLOCKS)[0]
                             for j, t in enumerate(sparse_ids[-3:])]
         g["attention"] = cls.run_attention()
+        g["attention_images"] = cls.run_attention(cls.rope())
+        g["images"] = cls.run_seq([long_ids[:101], long_ids[101:-2]] + [[t] for t in long_ids[-2:]], slot=0,
+                                  blocks=(3, 1, 4, 0, 6), rope=cls.rope())
         g["hf"] = []
         if os.path.exists(GOLDEN):
             z = np.load(GOLDEN)
@@ -130,10 +133,15 @@ class Qwen4ModelTest(unittest.TestCase):
             st = RefState()
             parts = [sparse_ids[:2048], sparse_ids[2048:-3]] + [[t] for t in sparse_ids[-3:]]
             r["sparse"] = [run(p, rt, st) for p, (_, rt) in zip(parts, g["sparse"])]
-        ref.cfg, st, r["attention"] = replace(ref.cfg, indexer_budget=256), RefState(), []
-        for part, layers in zip(cls.attention_parts(), g["attention"]):
-            r["attention"].append({i: ref.attention(i, x, st) for i, (x, _) in layers.items()})
-            st.pos += len(part)
+        st = RefState(rope=cls.rope())
+        parts = [long_ids[:101], long_ids[101:-2]] + [[t] for t in long_ids[-2:]]
+        r["images"] = [run(p, rt, st)[-1] for p, (_, rt) in zip(parts, g["images"])]
+        ref.cfg = replace(ref.cfg, indexer_budget=256)
+        for name, rope in ("attention", None), ("attention_images", cls.rope()):
+            st, r[name] = RefState(rope=rope), []
+            for part, layers in zip(cls.attention_parts(), g[name]):
+                r[name].append({i: ref.attention(i, x, st) for i, (x, _) in layers.items()})
+                st.pos += len(part)
         del ref, experts
 
     SPARSE_BLOCKS = tuple(int(b) for b in np.random.default_rng(1).permutation(48)[:40])
@@ -151,19 +159,26 @@ class Qwen4ModelTest(unittest.TestCase):
         return Qwen4Cache(cls.model.cfg, slots, blocks)
 
     @classmethod
-    def run_seq(cls, chunks, slot=1, blocks=(5, 2, 7, 0, 9, 3), cache=None, start=0, logits_all=False):
+    def run_seq(cls, chunks, slot=1, blocks=(5, 2, 7, 0, 9, 3), cache=None, start=0, logits_all=False, rope=None):
         """[(logits [rows, vocab], expert choices {layer: [tokens, k]})] per chunk."""
         from qwen4_cutile.model.batch import ForwardBatch, SeqInput
         cache = cache or cls.new_cache()
         pos, out = start, []
         for chunk in chunks:
             rows = len(chunk) if logits_all else 1
-            b = ForwardBatch([SeqInput(chunk, pos, slot=slot, block_table=list(blocks), logit_rows=rows)],
+            b = ForwardBatch([SeqInput(chunk, pos, slot=slot, block_table=list(blocks), logit_rows=rows, rope=rope)],
                              cache.block_size)
             lg, _ = cls.model.forward(b, cache, return_hidden=True)
             out.append((lg.numpy()[:rows], dict(cls.model._routes)))
             pos += len(chunk)
         return out
+
+    @staticmethod
+    def rope():
+        """The rotary positions of a sequence with two images: the first goes on in the second step of the `images` case, the
+        second in that of attention_parts. (Only the positions: the tokens there are text.)"""
+        from qwen4_cutile.model.mrope import ImageSpan, RopePositions
+        return RopePositions([ImageSpan(50, 9, 13, b""), ImageSpan(501, 10, 23, b"")])
 
     @staticmethod
     def attention_parts():
@@ -172,7 +187,7 @@ class Qwen4ModelTest(unittest.TestCase):
         return [ids[:600], ids[600:-3]] + [[t] for t in ids[-3:]]
 
     @classmethod
-    def run_attention(cls):
+    def run_attention(cls, rope=None):
         """{layer: (input, output)} of the attention layers for each of attention_parts. The queries from 259 on see 256
         keys (64 groups) that the indexer selects."""
         cfg, run, out = cls.model.cfg, cls.model._attention, []
@@ -186,7 +201,7 @@ class Qwen4ModelTest(unittest.TestCase):
         cache, pos = cls.new_cache(blocks=48), 0
         for part in cls.attention_parts():
             out.append({})
-            cls.run_seq([part], start=pos, cache=cache, blocks=cls.SPARSE_BLOCKS)
+            cls.run_seq([part], start=pos, cache=cache, blocks=cls.SPARSE_BLOCKS, rope=rope)
             pos += len(part)
         cls.model.cfg = cfg
         del cls.model._attention      # (the method again)
@@ -246,8 +261,19 @@ class Qwen4ModelTest(unittest.TestCase):
         """Attention with the indexer's selection, every layer with the input it had in the GPU model: errors do not add up
         over the layers, so all tokens can be compared. (Up to 1.5% differ more than the others, because groups of keys
         with nearly the same score changed places. With the mask of the next query it would be 75%.)"""
+        self.check_attention("attention")
+
+    def test_attention_layers_with_images(self):
+        self.check_attention("attention_images")
+
+    def test_images(self):
+        """The whole model with the rotary positions of a sequence with an image: two chunks and two decode steps."""
+        cs = [self.check(g[0][0], r) for g, r in zip(self.gpu["images"], self.ref["images"])]
+        print("\nimage positions cosine:", " ".join(f"{c:.5f}" for c in cs))
+
+    def check_attention(self, name):
         cs = []
-        for got, want in zip(self.gpu["attention"], self.ref["attention"]):
+        for got, want in zip(self.gpu[name], self.ref[name]):
             cs.append(np.array([[cos(a, b) for a, b in zip(got[i][1], want[i])] for i in got]))
         for c in cs[:2]:
             print(f"\nattention cosine: median {np.median(c):.5f}, below 0.998: {100 * np.mean(c < 0.998):.1f}%", end="")

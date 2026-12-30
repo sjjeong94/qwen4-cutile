@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
 
+from qwen4_cutile.model.mrope import ImageSpan, RopePositions
+
 _ids = itertools.count()
 
 
@@ -50,6 +52,8 @@ class Request:
     callback: Callable[[Output], None]
     id: int = field(default_factory=lambda: next(_ids))
     arrival: float = field(default_factory=time.monotonic)
+    images: list[ImageSpan] = field(default_factory=list)   # of the prompt, in its order
+    rope: RopePositions | None = None       # (made of them)
 
     status: Status = Status.WAITING
     output_ids: list[int] = field(default_factory=list)
@@ -69,6 +73,10 @@ class Request:
     copy_pos: int = 0
     _keys: list[int] = field(default_factory=list)
 
+    def __post_init__(self):
+        if self.images:
+            self.rope = RopePositions(self.images)
+
     @property
     def all_ids(self) -> list[int]:
         return self.prompt_ids + self.output_ids
@@ -84,10 +92,13 @@ class Request:
 
     def keys(self, block: int) -> list[int]:
         """keys[k] stands for the tokens of the first k + 1 whole blocks (a hash chain): what the prefix cache compares
-        requests by. Always the same list, which gets longer with the output."""
+        requests by. Always the same list, which gets longer with the output. A block with tokens of images stands for
+        their contents too: the placeholders of all images are the same token."""
         for k in range(len(self._keys), self.num_tokens // block):
             before = self._keys[-1] if k else 0
-            self._keys.append(hash((before, tuple(self.ids(k * block, (k + 1) * block)))))
+            start, end = k * block, (k + 1) * block
+            images = tuple(m for m in self.images if m.start < end and start < m.end)
+            self._keys.append(hash((before, tuple(self.ids(start, end)), *images)))
         return self._keys
 
     @property

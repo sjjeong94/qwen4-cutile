@@ -1,16 +1,18 @@
 """Batch description shared by the engine and the model: which tokens of which sequences one
 forward step processes (any mix of prefill chunks, decodes and speculative verifies)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import groupby
 
 import numpy as np
 
 from qwen4_cutile.kernels import attention, gdn
 from qwen4_cutile.kernels.common import pad16
+from qwen4_cutile.model.mrope import RopePositions
 from qwen4_cutile.runtime.tensor import DeviceTensor as DT
 
 PREFILL_BQ = attention.PREFILL_BQ
+GROUP = 4      # positions of an indexer key group (Qwen4Config.indexer_group)
 
 
 def select_rows(groups: int) -> tuple[int, int]:
@@ -33,6 +35,9 @@ class SeqInput:
     next_tokens: list[int] | None = None  # prefill only: the tokens expected to follow in the next step (a hint:
                                           # Qwen4 reads their n-gram rows while this step runs)
     spare: int = -1            # verify only (decode, n > 1): a free state slot, which takes a copy of the recurrent state
+    embeds: list[tuple[int, np.ndarray]] = field(default_factory=list)  # tokens that are not text: (index of the first,
+                                                                        # their embeddings as bf16 bits [n, hidden])
+    rope: RopePositions | None = None   # rotary positions, for a sequence with images (None: those in the sequence)
 
 
 class ForwardBatch:
@@ -54,7 +59,7 @@ class ForwardBatch:
     """
 
     def __init__(self, seqs: list[SeqInput], block_size: int):
-        tokens, positions, slots, tok_info, seq_info, tok_seq = [], [], [], [], [], []
+        tokens, positions, group_positions, slots, tok_info, seq_info, tok_seq = [], [], [], [], [], [], []
         gdn_prefill, gdn_decode = [], []
         tiles, decode, logit_rows, logit_meta = [], [], [], []
         self.num_backups = 0
@@ -69,10 +74,12 @@ class ForwardBatch:
             n = len(s.tokens)
             assert n > 0
             bt[b, : len(s.block_table)] = s.block_table
+            at = np.arange(s.start_pos, s.start_pos + n)
+            for out, seq in (positions, at), (group_positions, at - at % GROUP):     # (t, h, w) of each token, and of
+                out.append(s.rope.at(seq) if s.rope else np.repeat(seq[:, None], 3, axis=1))    # its group's first
             for j, tok in enumerate(s.tokens):
                 p = s.start_pos + j
                 tokens.append(tok)
-                positions.append((p,) * 3)   # (t, h, w) multimodal rotary positions; text only: all p
                 slots.append(s.block_table[p // block_size] * block_size + p % block_size)
                 tok_info.append((j, s.slot))
                 tok_seq.append((b, p))
@@ -102,6 +109,8 @@ class ForwardBatch:
         self.num_tokens, self.num_seqs = row, B
         self.block_size = block_size
         self.host_tokens = np.asarray(tokens, np.int64)   # host copy (Qwen4 embeds on the host)
+        rows = np.cumsum([0] + [len(s.tokens) for s in seqs]).tolist()
+        self.host_embeds = [(at + j, e) for at, s in zip(rows, seqs) for j, e in s.embeds]     # (row, embeddings)
         self.host_seqs = [(s.slot, len(s.tokens)) for s in seqs]   # (state slot, tokens) in row order
         self.host_next = [(s.slot, s.next_tokens) for s in seqs if s.next_tokens]   # see SeqInput.next_tokens
         self.logit_meta = logit_meta   # (position, sequence) of each logit row
@@ -114,10 +123,11 @@ class ForwardBatch:
         gdn_prefill, chunks = gdn.chunk_table(gdn_prefill)
         self.num_gdn_chunks = len(chunks)
         self.host_tiles = tiles
-        self.mask_parts = self._mask_parts(tiles, decode, max_blocks * block_size // 4)
+        self.mask_parts = self._mask_parts(tiles, decode, max_blocks * block_size // GROUP)
         self.num_gdn_prefill, self.num_gdn_decode = len(gdn_prefill), len(gdn_decode)
         self.num_logit_rows = len(logit_rows)
-        self._upload(tokens=(tokens, None), positions=(positions, 3), slot_mapping=(slots, None), tok_info=(tok_info, 2),
+        self._upload(tokens=(tokens, None), positions=(np.concatenate(positions), 3),
+                     group_positions=(np.concatenate(group_positions), 3), slot_mapping=(slots, None), tok_info=(tok_info, 2),
                      tok_seq=(tok_seq, 2),     # (block table row, position) per token (Qwen4's indexer)
                      seq_info=(seq_info, 6), gdn_prefill=(gdn_prefill, 7), gdn_chunks=(chunks, 2),
                      gdn_decode=(gdn_decode, 5), prefill_tiles=(tiles, 4), decode_info=(decode, 3),

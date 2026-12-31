@@ -2,6 +2,7 @@
 
 Usage:
     uv run python scripts/download_model.py                       # Qwen/Qwen4-35B-A3B
+    uv run python scripts/download_model.py qwen4-35b-a3b-dflash2 # its DFlash2 draft model (the server does not use it yet)
     uv run python scripts/download_model.py --repo-id Org/Model   # other model
     uv run python scripts/download_model.py --dry-run             # list files only
 
@@ -16,6 +17,7 @@ from huggingface_hub import snapshot_download
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = {   # short name -> HF repo id
     "qwen4-35b-a3b": "Qwen/Qwen4-35B-A3B",
+    "qwen4-35b-a3b-dflash2": "RadixArk/Qwen4-35B-A3B-Dflash2",
 }
 DEFAULT_REPO = MODELS["qwen4-35b-a3b"]
 

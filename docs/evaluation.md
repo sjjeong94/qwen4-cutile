@@ -124,6 +124,35 @@ language costs right answers is not known.
 KMMLU-Pro needs a Hugging Face login that has accepted its terms. `bench/eval.py` has a loader for it, which has not been tried
 on the real file yet.
 
+## Pictures
+
+**73.2%: 366 of 500 questions** of MMMU-Pro (95% interval: 69.2 to 76.9): college level, multiple choice, with a picture or several
+that the question cannot be answered without. Guessing would give 13.6%. The questions are the first 500 of the fixed random
+order, of 1,730. The model card has no score for MMMU-Pro, so this does not tell what the quantization costs.
+
+2026-12-31, commit 798faf6. Same settings as above, but at most 57,344 tokens per answer, which leaves room for the longest
+prompt of the whole set (about 7,600 tokens with its pictures). An image has at most 4,096 tokens, the server's default.
+
+| | Right |
+|---|---|
+| Business | 66 of 73 (90%) |
+| Science | 60 of 80 (75%) |
+| Tech & Engineering | 91 of 122 (75%) |
+| Health & Medicine | 62 of 90 (69%) |
+| Art & Design | 44 of 67 (66%) |
+| Humanities & Social Science | 43 of 68 (63%) |
+
+No answer was cut off, was without a choice, or ended in repetition. Questions with several pictures do about as well (34 of
+45) as those with one (332 of 455).
+
+Eight wrong answers to questions with one picture, chosen at random, were compared with their pictures. In 3 the model
+misread the picture: it counted 7 cases in a chart instead of 10, and took wrong heights from a histogram and wrong places from
+an anatomical drawing. 4 are about knowledge or interpretation, some with a debatable key, and in one the key looks wrong. That is
+too few for shares of all 134.
+
+An answer has 1,922 tokens on average, and half of them have less than about 1,000. The last 480 questions took 50 minutes with 8
+requests at once, at 308 tok/s, without preemptions.
+
 ## Not measured yet
 
 - The questions that were cut off, with a limit above 62,720 tokens: 8 of GPQA and 33 of LiveCodeBench.
@@ -131,7 +160,8 @@ on the real file yet.
 - Several answers per question (`--repeats`), which show how much of a result is chance.
 - The same questions with `--weight-dtype bf16` or `--output-vocab all`, question by question (`--compare`). The experts stay
   in int4 with both.
-- Other reasoning efforts, KMMLU-Pro, following instructions, and images.
+- The other 1,230 questions of MMMU-Pro (about 2 hours).
+- Other reasoning efforts, KMMLU-Pro, and following instructions.
 
 ## Running it
 
@@ -140,6 +170,7 @@ uv run qwen4-cutile --max-model-len 65536
 uv run python bench/eval.py gpqa --max-tokens 62720 --tag len65536
 uv run python bench/eval.py livecodebench --max-tokens 62720 --tag len65536
 uv run python bench/eval.py kmmlu --limit 500 --max-tokens 62720 --tag len65536
+uv run --with pyarrow python bench/eval.py mmmu-pro --limit 500 --max-tokens 57344 --tag len65536
 uv run python bench/eval.py --report bench/results/eval-gpqa-high-len65536.jsonl
 ```
 

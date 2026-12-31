@@ -5,79 +5,129 @@ approximations of this server cost the model any of its ability, and what it is 
 
 ## GPQA Diamond
 
-**84.3%: 167 of 198 questions** (95% interval: 78.6 to 88.7). The model card has 86.9, about 5 questions more, which is within
-the interval. So there is no sign of a large loss, but one run cannot rule out one of a few points. The model card does not say
-which reasoning effort and which limit on the length its score is from.
+**87.9%: 174 of 198 questions** (95% interval: 82.6 to 91.7), with at most 62,720 tokens per answer. The model card has 86.9,
+which is within the interval. So there is no sign of a large loss, but one run cannot rule out one of a few points. The model
+card does not say which reasoning effort and which limit on the length its score is from.
 
-2026-12-30, commit 97da2be, RTX 5060 Ti 16 GB. One answer per question, `reasoning_effort` high, temperature 1.0, top-p 0.95,
-top-k 20, at most 32,768 tokens per answer. The server had its default settings (`w8a8`, int4 experts, KV cache in bf16,
-`--output-vocab ko-en`) except for `--max-model-len 65536`.
+2026-12-31, commit 5b53e57, RTX 5060 Ti 16 GB. One answer per question, `reasoning_effort` high, temperature 1.0, top-p 0.95,
+top-k 20. The server had its default settings (`w8a8`, int4 experts, KV cache in bf16, `--output-vocab ko-en`) except for
+`--max-model-len 65536`. The limit is what that leaves after the longest prompt (2,807 tokens).
 
-### Answers that were cut off
+### The limit on the length
 
-18 of the 31 misses are answers that reached the limit of 32,768 tokens, and count as wrong. Their ends show no
-repetition: the model was still reasoning. The model card recommends up to 262,144 tokens for the reasoning, so a higher
-limit may raise the score. How much has not been measured.
+A run on 2026-12-30 (commit 97da2be) had the same settings and seeds, but the default limit of 32,768 tokens per answer:
+
+| At most | Right | Cut off | Wrong answer | Tokens per answer |
+|---|---|---|---|---|
+| 32,768 tokens | 167 (84.3%) | 18 | 13 | 6,275 |
+| 62,720 tokens | 174 (87.9%) | 8 | 16 | 8,297 |
+
+Of the 18 questions that were cut off at 32,768 tokens, 7 became right, 3 wrong, and 8 were cut off again. Of the other 180,
+one became right and one wrong. Question by question that is 8 better and 1 worse (p = 0.04), from one run each.
+
+An answer that is cut off counts as wrong. With all of the last 8 right the score would be 91.9%, but some of them end in
+guesses that lead nowhere, so a still higher limit is likely to give less. The model card recommends up to 262,144 tokens for
+the reasoning.
+
+With the limit of 62,720:
 
 | Tokens of the answer | Questions | Right |
 |---|---|---|
-| up to 999 | 83 | 79 |
-| 1,000 to 2,999 | 46 | 44 |
-| 3,000 to 9,999 | 30 | 27 |
-| 10,000 to 32,767 | 21 | 17 |
-| cut off at 32,768 | 18 | 0 |
-
-Of the 180 answers that were complete, 167 are right (92.8%). That is not an estimate of the score without a limit, as the
-questions left out are the hard ones.
+| up to 999 | 84 | 80 |
+| 1,000 to 2,999 | 44 | 43 |
+| 3,000 to 9,999 | 30 | 26 |
+| 10,000 to 32,767 | 19 | 16 |
+| 32,768 to 62,719 | 13 | 9 |
+| cut off at 62,720 | 8 | 0 |
 
 ### Subjects
 
-| | Right | Cut off | Wrong answer |
-|---|---|---|---|
-| Physics | 82 of 86 (95%) | 1 | 3 |
-| Chemistry | 71 of 93 (76%) | 15 | 7 |
-| Biology | 14 of 19 (74%) | 2 | 3 |
+| | Right | Cut off | Wrong answer | Right with 32,768 |
+|---|---|---|---|---|
+| Physics | 82 of 86 (95%) | 0 | 4 | 82 |
+| Chemistry | 78 of 93 (84%) | 6 | 9 | 71 |
+| Biology | 14 of 19 (74%) | 2 | 3 | 14 |
 
-Chemistry is the weak one, mostly because of the limit. In many of the answers that were cut off the model works out the shape
-of a molecule in coordinates, or goes back and forth about the rules of nomenclature or the product of a reaction. Biology has too
-few questions to tell.
+Chemistry gains the most from the higher limit, and is still weaker than physics. In many of the long answers the model works
+out the shape of a molecule in coordinates, or goes back and forth about the rules of nomenclature or the product of a
+reaction. Biology has too few questions to tell.
 
 ### Time
 
-An answer has 6,275 tokens on average, but half of them have less than about 1,300. With 8 requests at once the last 178
-questions took 65 minutes, at 291 tok/s. The KV cache (131,072 tokens for all requests) ran out at times, and requests were
-preempted and computed again. Longer answers would make that more frequent.
+98 minutes for the 198 questions with 8 requests at once, at 280 tok/s. Half of the answers have less than about 1,300 tokens.
+The KV cache (131,072 tokens for all requests) ran out at times: requests were preempted 76 times and computed again. With
+the limit of 32,768 the last 178 questions took 65 minutes, at 291 tok/s.
 
 ## Programming
 
-Only a trial so far: the programs for 14 of 20 problems of LiveCodeBench pass all tests (95% interval: 48 to 86). The set is its
-newest 175 problems, of contests from January to April 2025, so the model may have seen them. Same settings as above.
+**65.1%: the programs for 114 of 175 problems** of LiveCodeBench pass all tests (95% interval: 57.8 to 71.8). The set is its
+newest problems, of contests from January to April 2025, so the model may have seen them. There is no score of the original
+model on the same problems to compare with, so this does not tell what the quantization costs.
 
-| | Right | Cut off | Wrong program |
-|---|---|---|---|
-| Easy | 5 of 5 | 0 | 0 |
-| Medium | 7 of 8 | 0 | 1 |
-| Hard | 2 of 7 | 4 | 1 |
+2026-12-31, commit 5b53e57. Same settings as above, with at most 62,720 tokens per answer.
 
-All of the set has more hard problems (46%) than these 20 (35%), so its score is likely to be lower. Both wrong programs fail
-the first example of their problem, though the answers say that they reproduce it. An answer has 11,585 tokens on average.
+| | Right | Cut off | Wrong program | Tokens per answer |
+|---|---|---|---|---|
+| Easy | 43 of 43 (100%) | 0 | 0 | 188 |
+| Medium | 38 of 52 (73%) | 2 | 12 | 11,672 |
+| Hard | 33 of 80 (41%) | 31 | 16 | 38,994 |
+| All | 114 of 175 (65%) | 33 | 28 | 21,341 |
+
+More than half of the misses are answers that were cut off while the model was still reasoning. Of the 28 wrong programs, 23
+put out something wrong and 5 ended with an error; none ran out of time. 15 of them fail the first test already. Five of the
+short ones were read and graded again: all are mistakes of the model, such as a length that is one too small.
+
+A trial of 20 of these problems on 2026-12-30 with at most 32,768 tokens had 14 right, and the same 14 are right with the higher
+limit. Of its 4 answers that were cut off, 3 were cut off again and one became a wrong program.
+
+It took 3 hours and 54 minutes with 8 requests at once, at 267 tok/s, with 282 preemptions.
 
 The programs run locked up, without access to files or the network ([`bench/coding.py`](../bench/coding.py)). Most problems have
 more than 40 tests, but some only 2.
 
 ## Korean
 
-Only a trial so far: 18 of 20 questions of KMMLU right (95% interval: 70 to 97), none cut off, 2,751 tokens per answer on
-average. That is too few to say more. KMMLU is old and public and has some wrong keys, so it is for comparing settings rather
-than for its score.
+**82.0%: 410 of 500 questions** of KMMLU (95% interval: 78.4 to 85.1). KMMLU is old and public and has some wrong keys, so it is
+for comparing settings rather than for its score. The questions are the first 500 of the fixed random order, from all 45
+subjects, with at most 22 of one: too few to compare subjects.
+
+2026-12-31, commit 5b53e57. Same settings as above, with at most 62,720 tokens per answer.
+
+| Tokens of the answer | Questions | Right |
+|---|---|---|
+| up to 999 | 334 | 304 |
+| 1,000 to 2,999 | 74 | 55 |
+| 3,000 to 9,999 | 47 | 32 |
+| 10,000 to 32,767 | 32 | 15 |
+| 32,768 to 62,719 | 8 | 4 |
+| cut off at 62,720 | 5 | 0 |
+
+An answer has 3,570 tokens on average, and half of them have less than about 500. It took 1 hour and 46 minutes with 8 requests
+at once, at 279 tok/s, with 45 preemptions. The 20 questions of a trial on 2026-12-30, with at most 32,768 tokens, had 18 right
+in both runs.
+
+### Broken Korean
+
+- **Endless repetition**: 4 of the 5 answers that were cut off fall into repeating one piece of text during the reasoning, such as
+  "¿ ¿ ¿", "Apa Apa" or "specialize specialize", and never leave it. It begins where the model tries to recall a Korean name or
+  the text of a law. A search for such endings found none in the answers to GPQA and LiveCodeBench.
+- **English words inside Korean text**: "지게 personnel(작업자)", "과전류 flowing으로", "최소ized". 64 of the 500 answers have
+  lower-case English letters right after Korean ones, but that also counts normal spellings.
+
+The cause is not known. One suspect is `--output-vocab ko-en`, which leaves out all tokens with Chinese characters: where the
+model would pick one of those, it has to take another token. The quantization or the model itself are possible too. The same
+questions with `--output-vocab all` would tell. With all 4 repeating answers right the score would be 82.8%; whether the mixed
+language costs right answers is not known.
+
+### KMMLU-Pro
 
 KMMLU-Pro needs a Hugging Face login that has accepted its terms. `bench/eval.py` has a loader for it, which has not been tried
 on the real file yet.
 
 ## Not measured yet
 
-- The other 155 problems of LiveCodeBench (about 2 hours).
-- The questions that were cut off, 18 of GPQA and 4 of LiveCodeBench, with a higher limit.
+- The questions that were cut off, with a limit above 62,720 tokens: 8 of GPQA and 33 of LiveCodeBench.
+- The 500 questions of KMMLU with `--output-vocab all`, to find the cause of the broken Korean (about 2 hours).
 - Several answers per question (`--repeats`), which show how much of a result is chance.
 - The same questions with `--weight-dtype bf16` or `--output-vocab all`, question by question (`--compare`). The experts stay
   in int4 with both.
@@ -87,8 +137,10 @@ on the real file yet.
 
 ```bash
 uv run qwen4-cutile --max-model-len 65536
-uv run python bench/eval.py gpqa
-uv run python bench/eval.py --report bench/results/eval-gpqa-high.jsonl
+uv run python bench/eval.py gpqa --max-tokens 62720 --tag len65536
+uv run python bench/eval.py livecodebench --max-tokens 62720 --tag len65536
+uv run python bench/eval.py kmmlu --limit 500 --max-tokens 62720 --tag len65536
+uv run python bench/eval.py --report bench/results/eval-gpqa-high-len65536.jsonl
 ```
 
 A run that was stopped goes on where it was. The answers are in `bench/results/`, which is not in git: they may quote the

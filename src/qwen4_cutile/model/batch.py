@@ -195,3 +195,4 @@ class StepResult:
     hidden: DT                   # [padded_tokens, hidden] bf16: final-normed hidden state of every token (MTP input)
     conv_backup: dict | None     # GDN layer -> [rows, K-1, C] states after each verify token but the last
     ssm_backup: dict | None      # GDN layer -> [Bp, Hv, Dk, Dv]
+    context: DT | None = None    # [padded_tokens, hidden] f32: what the DFlash2 draft model gets of every token

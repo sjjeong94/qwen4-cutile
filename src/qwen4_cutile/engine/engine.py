@@ -60,7 +60,9 @@ class EngineConfig:
     prefix_cache_slots: int = 16           # DeltaNet state snapshots for prefix caching (0: off)
     prefix_cache_ram: float = 4.0          # GB of host memory at most for KV of the prefix cache that makes room on the GPU,
                                            # taken as it is needed (0: none)
-    speculative: bool = True               # MTP speculative decoding (if the checkpoint has MTP)
+    speculative: bool = True               # speculative decoding (with the MTP: if the checkpoint has one)
+    draft: str = "mtp"                     # what drafts: "mtp" or "dflash2", a model of its own (model/dflash2.py)
+    draft_model_dir: str | Path | None = None      # of the latter (None: model_dir + "-Dflash2")
     spec_max_batch: int = 16               # speculate only while at most this many requests run (no gain above 16)
     num_spec_tokens: int = 3               # MTP drafts per request and step at most (MTP applied recursively), 1 to 3;
                                            # fewer when it is unsure (Engine.DRAFT_MIN_P) or many requests run (MAX_DRAFTS)
@@ -90,6 +92,8 @@ class Engine:
             raise ValueError("gpu_memory_utilization must be above 0 and at most 1")
         if not 64 <= config.max_image_tokens <= 16384:      # (the limits in the model's preprocessor_config.json)
             raise ValueError("max_image_tokens must be from 64 to 16384")
+        if config.draft not in ("mtp", "dflash2"):
+            raise ValueError("draft must be mtp or dflash2")
         self.model_dir = Path(config.model_dir)
         self.model_cfg = load_config(self.model_dir)
         self.model_cls, self.cache_cls = model_classes(self.model_cfg)
@@ -207,18 +211,20 @@ class Engine:
             extra["reserve_bytes"], extra["shared_slots"], extra["work_bytes"] = self._plan_offload_model()
             extra["margin_bytes"], extra["limit_bytes"] = self._memory_limits()
             extra["more_shared"], extra["states"] = self._more_blocks, self._states
+        if c.speculative and not self._mtp:
+            extra["draft_dir"] = c.draft_model_dir or self.model_dir.with_name(self.model_dir.name + "-Dflash2")
         if self.output_vocab is not None:
             extra["output_ids"] = self.output_vocab.ids
             log.info("output vocabulary %s: %d of %d tokens", c.output_vocab, len(self.output_vocab.ids),
                      self.model_cfg.vocab_size)
-        self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=c.speculative,
+        self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=self._mtp,
                                     weight_dtype=c.weight_dtype, **extra)
-        c.speculative = c.speculative and self.model.has_mtp
+        c.speculative = c.speculative and (self.model.has_mtp or self.model.draft is not None)
         mc = self.model_cfg
         if c.vision:
             self.vision = VisionEncoder(self.model_dir, self.model.w.st)
         slot_bytes = self.cache_cls.bytes_per_slot(mc, c.gdn_state_dtype)
-        block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=c.speculative, kv_dtype=c.kv_cache_dtype)
+        block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=self._mtp, kv_dtype=c.kv_cache_dtype)
         if extra.get("shared_slots"):
             c.num_kv_blocks = self.model.experts.shared
         dev.trim()   # load-time temporaries, see dev.trim
@@ -232,8 +238,9 @@ class Engine:
         self.spare_slots = list(range(c.max_num_seqs, self._states[0] or c.max_num_seqs + self._extra_slots()))   # only for copies
         self._lent_states: list[int] = []         # those that hold experts now
         self.copies: dict[int, Request] = {}      # slot -> the request whose state _copy_states put there
+        self._contexts = {}                       # (see _keep_context)
         self.cache = self.cache_cls(mc, c.max_num_seqs + len(self.spare_slots), c.num_kv_blocks, c.block_size,
-                                    mtp=c.speculative,
+                                    mtp=self._mtp,
                                     ssm_dtype=c.gdn_state_dtype, kv_dtype=c.kv_cache_dtype,
                                     **({"experts": self.model.experts} if extra.get("shared_slots") else {}),
                                     **({"states_in": self.model.experts} if self._states[0] else {}),
@@ -268,6 +275,11 @@ class Engine:
         self._share_states()
         self.pool.lend_idle()     # only now: the warm-up uses free blocks without allocating them
 
+    @property
+    def _mtp(self) -> bool:
+        """Does the checkpoint's MTP layer draft?"""
+        return self.config.speculative and self.config.draft == "mtp"
+
     def _memory_limits(self) -> tuple[int, int | None]:
         """GPU memory to leave to other programs out of what is free, and the most to use in all (None: the rest)."""
         share, (_, total) = self.config.gpu_memory_utilization, self._mem_info()
@@ -292,7 +304,7 @@ class Engine:
             c.spec_max_batch, c.spec2_max_batch = min(c.spec_max_batch, cap), min(c.spec2_max_batch, cap)
         c.prefix_cache_slots = 0 if not getattr(self.model_cls, "prefix_cache", True) else c.prefix_cache_slots
         slot_bytes = self.cache_cls.bytes_per_slot(mc, c.gdn_state_dtype)
-        block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=c.speculative, kv_dtype=c.kv_cache_dtype)
+        block_bytes = self.cache_cls.bytes_per_block(mc, c.block_size, mtp=self._mtp, kv_dtype=c.kv_cache_dtype)
         given = c.num_kv_blocks is not None
         if not given:
             # a shared pool (requests are preempted when it runs out): one request of the full context,
@@ -302,7 +314,7 @@ class Engine:
         c.num_kv_blocks = min(c.num_kv_blocks, c.max_num_seqs * -(-c.max_model_len // c.block_size))
         if c.kv_offload and c.max_model_len > c.num_kv_blocks * c.block_size:
             c.num_host_kv_blocks = -(-c.max_model_len // c.block_size)     # a long request is there as a whole
-        layout = self.cache_cls.shared_layout(mc, c.block_size, c.speculative, c.kv_cache_dtype)
+        layout = self.cache_cls.shared_layout(mc, c.block_size, self._mtp, c.kv_cache_dtype)
         if layout is not None:
             block_bytes = layout[1]     # what does not fit into the shared slot
             if not given and not c.kv_offload:      # blocks that nobody uses hold experts
@@ -321,7 +333,7 @@ class Engine:
             work = max(work, VisionEncoder.workspace(c.max_image_tokens))
         self._work = work
         if c.num_host_kv_blocks:     # (a prompt of 510K tokens left 190 MiB free without the 0.25 GiB)
-            workspace += 0.25 * 2**30 + self.model_cls.host_tier_bytes(mc, c.block_size, c.speculative,
+            workspace += 0.25 * 2**30 + self.model_cls.host_tier_bytes(mc, c.block_size, self._mtp,
                                                                        c.num_host_kv_blocks, c.kv_cache_dtype)
         if c.draft_head == "auto":   # a full int4 copy's memory serves better as weight cache (8 requests:
             c.draft_head = "subset"  # 194 vs 183 tok/s without it); the subset takes half of that
@@ -451,6 +463,7 @@ class Engine:
                 res = self.model.step(ForwardBatch([SeqInput(toks, 71, slot, blocks, decode=True, spare=spare,
                                                              logit_rows=len(toks))], bs), self.cache)
                 self.model.rollback(self.cache, res, [(slot, len(toks) - 1, slot)])
+        if self._mtp:
             # hidden rows come from the 70-token prefill: a verify step's result has only 16 rows, and
             # reading past them filled the MTP's KV blocks with NaN, which the first request then got
             for toks, start, decode in [(list(range(101, 171)), 0, None), ([6], 71, None), ([6, 7], 71, True)]:
@@ -460,6 +473,10 @@ class Engine:
                                                self.cache, pre.hidden, _padded(list(range(n)), np.int32), head)
                     self._greedy_p(mres.logits, 1, ids)
         self._warmup_sizes(slot, spare)
+        if self.config.speculative and not self._mtp:
+            self.model.draft.capture()
+            for head, ids in {id(h): (h, i) for h, i in (self._head_for([]), (None, self._output_ids))}.values():
+                self.model.draft.finish(self.model.draft.start([(0, 0, 30, 5)], 7, self._full(head), ids))
         dev.sync()
         self.cache.reset_slot(slot)
         log.info("warmed up in %.1f s", time.perf_counter() - t)
@@ -482,7 +499,9 @@ class Engine:
             step = lambda toks, pos, **kw: self.model.step(ForwardBatch([SeqInput(toks, pos, slot, blocks, **kw)], bs),
                                                            self.cache, snapshots=self.prefix.snapshots if snap else None)
             res = step(ids[:n], 0, snapshot=snap)
-            if c.speculative:
+            if c.speculative and not self._mtp:
+                self.model.draft.store(res.context, range(n), range(n), [0] * n)
+            if self._mtp:
                 for head in {id(h): h for h in (self._head_for([])[0], None)}.values():
                     self.model.mtp_step(ForwardBatch([SeqInput(ids[1 : n + 1], 0, slot, blocks)], bs), self.cache,
                                         res.hidden, _padded(list(range(n)), np.int32), head)
@@ -626,6 +645,7 @@ class Engine:
         if self.copies.get(req.copy_slot) is req:
             del self.copies[req.copy_slot]
         self.pool.decref(req.blocks)
+        self._contexts.pop(req.id, None)
         req.blocks = []
         req.num_cached = 0
         req.snap_points = []
@@ -656,15 +676,16 @@ class Engine:
         """Running requests without those in the middle of a long prompt, or of a prefill step, which do not decode soon."""
         return sum(not self._is_long(r) and r not in self._prompts for r in self.running)
 
-    MAX_DRAFTS = 8      # the MTP's for a step, all requests together
+    MAX_DRAFTS = 8      # the MTP's or the draft model's for a step, all requests together
 
     def _max_drafts(self) -> int:
-        """MTP drafts per request with as many requests running as now (0: no MTP). With 3 to 5 requests one draft more
+        """Drafts per request with as many requests running as now (0: none). With 3 to 5 requests one draft more
         or less for each changed the speed by less than 3%."""
         c, active = self.config, max(1, self._num_active())
         if not c.speculative or active > c.spec_max_batch:
             return 0
-        return min(c.num_spec_tokens if active <= c.spec2_max_batch else 1, self.MAX_DRAFTS // active)
+        most = c.num_spec_tokens if self._mtp else self.model.draft.most
+        return min(most if active <= c.spec2_max_batch else 1, self.MAX_DRAFTS // active)
 
     def _room(self) -> int:
         """Drafts per request that fit into a decode step."""
@@ -1061,7 +1082,9 @@ class Engine:
             if rollback:
                 self.model.rollback(self.cache, res, rollback)
         if self.config.speculative:
-            if self._max_drafts():
+            if not self._mtp:
+                self._draft_block(plan, res, starts)
+            elif self._max_drafts():
                 self._draft(plan, res, starts)
             else:   # busy: skip MTP entirely (its KV gets holes there, which only lowers acceptance later)
                 for r, _ in plan:
@@ -1203,6 +1226,73 @@ class Engine:
             mres = self.model.mtp_step(mb, self.cache, mres.hidden,
                                        _padded([row for _, _, row in nxt], np.int32, mb.padded_tokens), head)
             last = list(range(len(need)))
+
+    # A draft of the draft model is verified if it gives it and those before it together at least this probability. (12 prompts,
+    # temperature 1: 0.1, 0.2 and 0.5 were 1 to 4% slower.)
+    DFLASH2_MIN_P = 0.3
+    _contexts: dict[int, list] = {}     # request id -> [context slot, first position it has, end]: what the draft model sees
+
+    def _full(self, head):
+        """The LM head to draft with: this one, or the model's own (None)."""
+        return self.model.w.lm_head if head is None else head
+
+    def _keep_context(self, plan, res, starts):
+        """Give the draft model its context for the tokens committed in this step, of as many requests as it has slots for. A
+        request may start in the middle: what comes from the prefix cache, or had no slot, is left out."""
+        d = self.model.draft
+        rows, positions, slots, row0 = [], [], [], 0
+        for r, n in plan:
+            first, start, end = row0, starts[id(r)], r.num_cached
+            row0 += n
+            if r.status != Status.RUNNING or end <= start:
+                continue
+            c = self._contexts.get(r.id)
+            if c is None:
+                free = set(range(d.CONTEXTS)) - {c[0] for c in self._contexts.values()}
+                if not free:
+                    continue
+                c = self._contexts[r.id] = [min(free), start, start]
+            begin = max(start, end - d.window)
+            if begin != c[2]:
+                c[1] = begin
+            c[2] = end
+            rows += range(first + begin - start, first + end - start)
+            positions += range(begin, end)
+            slots += [c[0]] * (end - begin)
+        if rows:
+            d.store(res.context, rows, positions, slots)
+
+    def _draft_block(self, plan, res, starts):
+        """_draft with the DFlash2 model: one pass drafts all tokens of all requests."""
+        self._keep_context(plan, res, starts)
+        for r, _ in plan:
+            r.drafts = []
+        d, most = self.model.draft, self._max_drafts()
+        need = [r for r, _ in plan if r.status == Status.RUNNING and r.num_cached == r.num_tokens - 1 and r.output_ids
+                and r.id in self._contexts]
+        if not need or not most:
+            self.model.experts.maintain()
+            return
+        least = self.DFLASH2_MIN_P
+        if self._num_active() > getattr(self.model, "draft_requests", 99):
+            most, least = 1, self.SURE_P
+        most = min(most, self.model_cls.decode_tokens // len(need) - 1)     # (more than are active, after a step with prompts)
+        head, ids = self._head_for(need)
+        started = d.start([(*self._contexts[r.id][:2], r.num_cached, r.output_ids[-1]) for r in need], most, self._full(head), ids)
+        copies = self._copies(need)
+        self._read_ahead(need, copies)
+        self.model.experts.maintain()       # (as in _draft: this thread would only wait)
+        for r, (tokens, probs) in zip(need, d.finish(started)):
+            copy = copies.get(r.id)
+            if copy and copy[0] == tokens[0]:
+                r.drafts = copy
+                continue
+            p = 1.0
+            for t, q in zip(tokens, probs):
+                p *= q
+                if p < least:
+                    break
+                r.drafts.append(t)
 
     @staticmethod
     def _greedy_p(logits: DT, n: int, ids=None) -> list[tuple[int, float]]:

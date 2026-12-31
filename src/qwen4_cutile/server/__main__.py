@@ -64,6 +64,10 @@ def main(argv=None):
                    help="tokens of an image at most, one for 32 x 32 pixels; larger images are scaled down (default: 4096, such as "
                         "2048 x 2048 pixels, which take 1.2 s to encode)")
     p.add_argument("--no-speculative", action="store_true", help="disable speculative decoding")
+    p.add_argument("--draft", choices=["mtp", "dflash2"], default="mtp",
+                   help="what drafts tokens for speculative decoding: the checkpoint's MTP layer, or the DFlash2 draft model "
+                        "(scripts/download_model.py qwen4-35b-a3b-dflash2), which is meant for one request at a time")
+    p.add_argument("--draft-model", default=None, metavar="DIR", help="directory of the DFlash2 model (default: --model + -Dflash2)")
     p.add_argument("--spec-max-batch", type=int, default=16,
                    help="speculate only while at most this many requests are running (the model may set a lower limit: "
                         "8 for Qwen4)")
@@ -105,7 +109,7 @@ def main(argv=None):
         num_kv_blocks=args.num_kv_blocks, kv_offload=args.kv_offload, gpu_memory_utilization=args.gpu_memory_utilization,
         prefix_cache_slots=args.prefix_cache_slots, prefix_cache_ram=args.prefix_cache_ram,
         cache_answers=not args.no_answer_cache, vision=not args.no_vision, max_image_tokens=args.max_image_tokens,
-        speculative=not args.no_speculative, prompt_lookup=not args.no_prompt_lookup,
+        speculative=not args.no_speculative, draft=args.draft, draft_model_dir=args.draft_model, prompt_lookup=not args.no_prompt_lookup,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
         spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head, output_vocab=args.output_vocab,
         gdn_state_dtype=args.gdn_state_dtype, kv_cache_dtype=args.kv_cache_dtype,

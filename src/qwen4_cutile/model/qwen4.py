@@ -50,6 +50,7 @@ from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.kernels.gemm import A8_ROWS, G4, GROUP, Q4Weight, QAct, QWeight, matmul, matmul_silu_mul, quantize_act
 from qwen4_cutile.model.config import Qwen4Config
 from qwen4_cutile.model.batch import PREFILL_BQ, ForwardBatch, StepResult, select_rows
+from qwen4_cutile.model.dflash2 import DFlash2
 from qwen4_cutile.runtime import device as dev
 from qwen4_cutile.runtime.safetensors_io import SafetensorsDir, bf16_to_f32, f32_to_bf16
 from qwen4_cutile.runtime.tensor import DTYPES, Arena, Workspace, _contig_strides
@@ -1231,7 +1232,7 @@ class _DecodeGraph:
         self.staging, self._bufs = {}, []
         self.emb = self._input("emb", (T, emb.shape[1]))
         self.ngram = {i: self._input(i, (T, a.shape[1])) for i, a in ngram.items()}
-        self.graph = self.logits = self.hidden = None
+        self.graph = self.logits = self.hidden = self.context = None
 
     def _input(self, key, shape):
         buf, arr, _ = pinned(shape, np.uint16)
@@ -1265,11 +1266,12 @@ class Qwen4Model:
     MAX_GRAPHS = 32
     A8_DECODE = True         # int8 activations for the experts' gate and up in decode too (False: to measure what they change)
     takes_reserve = True     # the engine passes the GPU memory to leave free (see __init__)
+    draft = _context = None  # DFlash2 draft model, and what the last _body computed for it (StepResult.context)
 
     def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
                  weight_dtype: str = "int8", reserve_bytes: int | None = None, shared_slots: int = 0,
                  work_bytes: int = 0, margin_bytes: int = 0, limit_bytes: int | None = None,
-                 more_shared: tuple[int, int] = (0, 0), states: tuple[int, int] = (0, 0), output_ids=None):
+                 more_shared: tuple[int, int] = (0, 0), states: tuple[int, int] = (0, 0), output_ids=None, draft_dir=None):
         """reserve_bytes: GPU memory to leave free for the KV cache, state slots and activations after
         the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB.
         shared_slots: expert slots whose memory is also KV blocks (Qwen4Cache's experts=). more_shared: up to so many if the
@@ -1277,11 +1279,14 @@ class Qwen4Model:
         states: state slots whose memory is also expert slots, and how many each (Qwen4Cache's states_in=).
         work_bytes: memory in the expert cache that prefill steps use for temporaries (see workspace).
         margin_bytes, limit_bytes: what of the GPU memory the process may use, reserve included (dev.free_memory).
-        output_ids: the tokens that logits have columns for, in this order (default: all; see engine/output_vocab.py)."""
+        output_ids: the tokens that logits have columns for, in this order (default: all; see engine/output_vocab.py).
+        draft_dir: of a DFlash2 draft model (model/dflash2.py)."""
         dev.init()
         self.cfg = c = cfg or Qwen4Config.from_model_dir(model_dir)
         t = time.perf_counter()
         self.w = Weights(c, model_dir, weight_dtype, load_mtp=load_mtp, output_ids=output_ids)
+        if draft_dir is not None:
+            self.draft = DFlash2(draft_dir, self.w.embed, c.hidden_size)
         self.a8 = weight_dtype == "w8a8"
         log.info("dense weights loaded in %.1f s", time.perf_counter() - t)
         self.experts = ExpertStore(c, model_dir, self.w.st, mtp=load_mtp)
@@ -1753,6 +1758,7 @@ class Qwen4Model:
         logits, h = self._body(batch, cache, self._host_rows(emb, T),
                                {i: self._host_rows(a, T) for i, a in ngram.items()}, self._decode_plan(batch),
                                self._backups(cache, batch), collect, snap, between)
+        context, self._context = self._context, None
         if self._decode_moe(batch):
             self.experts.finish_step(nT, batch.num_seqs)
             if collect:
@@ -1760,7 +1766,7 @@ class Qwen4Model:
                 r = self.experts.routes_host
                 self._routes = {i: r[i, : nT * c.num_experts_per_tok].reshape(nT, -1).copy()
                                 for i in range(c.num_hidden_layers)}
-        return StepResult(logits, h, None, None)
+        return StepResult(logits, h, None, None, context)
 
     def _backups(self, cache: Qwen4Cache, batch: ForwardBatch):
         """What a verify step saves to be rolled back (kernels/gdn.py), a row per draft: GDN conv and PLE conv states
@@ -1901,6 +1907,7 @@ class Qwen4Model:
         keep = DT.empty((T, HC), "bf16") if arena else None
         new_hn = lambda: DT.empty((T, HC), "bf16") if keep is None else keep
         hn = new_hn()
+        context = self.draft.new_context(T) if self.draft else None
         Q.hc_update(x, self._next_norm(0), hn, eps, nT, Q.INIT, y=e, NS=c.hc_count)
         del e
         for i, L in enumerate(w.layers):
@@ -1911,6 +1918,8 @@ class Qwen4Model:
                 del gv, conv      # 192 MB in a 4096-token chunk, or they live until the end of the step
             h = self._hc_mix(L["attn_hc"], hn, T, nT, inj)
             del hn
+            if context is not None and i in self.draft.taps:
+                self.draft.add_context(i, h, context)
             if L["kind"] == "full_attention":
                 y = self._attention(i, L, cache, h, batch, plan)
             else:
@@ -1939,6 +1948,7 @@ class Qwen4Model:
                 self.experts.settle(i)
                 between()
         h = self._hc_mix(w.mixer, hn, T, nT, None)
+        self._context = context      # (the steps in `between` have set theirs before)
         return self._logits(h, batch), x
 
     # ---- CUDA graphs for decode steps
@@ -1968,7 +1978,8 @@ class Qwen4Model:
             logits, h = self._body(batch, cache, self._host_rows(emb, T),
                                    {i: self._host_rows(a, T) for i, a in ngram.items()}, plan, bak)
             self.experts.finish_step(batch.num_tokens, batch.num_seqs)
-            return StepResult(logits, h, None, None)
+            context, self._context = self._context, None
+            return StepResult(logits, h, None, None, context)
         if g == "seen":
             with Workspace.paused():
                 g = self._capture(batch, cache, emb, ngram, bak)
@@ -1977,7 +1988,7 @@ class Qwen4Model:
         g.feed(batch, emb, ngram)
         g.graph.launch(dev.stream())
         self.experts.finish_step(batch.num_tokens, batch.num_seqs)
-        return StepResult(g.logits, g.hidden, None, None)
+        return StepResult(g.logits, g.hidden, None, None, g.context)
 
     def _capture(self, batch, cache, emb, ngram, bak) -> "_DecodeGraph":
         live = [k for k, g in self._graphs.items() if g != "seen"]
@@ -1994,6 +2005,7 @@ class Qwen4Model:
         with dev.use_stream(gb.stream), self._arena:
             plan = self._decode_plan(g.batch, batch.block_tables.shape[1])   # its workspace: in the arena too
             g.logits, g.hidden = self._body(g.batch, cache, g.emb, dict(g.ngram), plan, bak)
+            g.context, self._context = self._context, None
         gb.end_building()
         g.graph = gb.complete()
         log.debug("captured a decode graph for %d tokens of %d sequences, block table %s (arena %.0f MB used)",

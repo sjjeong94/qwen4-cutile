@@ -2,7 +2,7 @@
 
 Usage:
     uv run python scripts/download_model.py                       # Qwen/Qwen4-35B-A3B
-    uv run python scripts/download_model.py qwen4-35b-a3b-dflash2 # its DFlash2 draft model (the server does not use it yet)
+    uv run python scripts/download_model.py qwen4-35b-a3b-dflash2 # its DFlash2 draft model (--draft dflash2)
     uv run python scripts/download_model.py --repo-id Org/Model   # other model
     uv run python scripts/download_model.py --dry-run             # list files only
 

@@ -59,6 +59,7 @@ Three resources limit speed, and each optimization targets one of them:
 | [Copy in experts at their second miss](#admission-with-several-requests) | 4+ requests | +17% to +31% throughput |
 | [CUDA graphs](#cuda-graphs) | decode | step 18.9 -> 14.5 ms |
 | [MTP speculative decoding](#speculative-decoding-with-mtp) | up to 8 requests | 1 request: 73 -> 115 tok/s; 2 requests: 114 -> 147; [3 requests](#mtp-with-several-requests): 187 -> 230; 8: 310 -> 331 |
+| [A draft model instead of the MTP](#a-draft-model-dflash2) (`--draft dflash2`) | 1 request | 1 request: 137 -> 151 tok/s, up to 40% more in math; several: about the same |
 | [Drafts copied from the request's own text](#prompt-lookup) | editing and correcting text | renaming a variable in a file: 186 -> 412 tok/s; text that repeats nothing: unchanged |
 | [Blocks per SM](#blocks-per-sm) | decode, prefill | 1 request: 123 -> 132 tok/s; 8 requests: 285 -> 310 |
 | [Draft head over 64K tokens](#draft-head) | 1 request | about +5% to +12% for Korean, English, code and math |
@@ -461,6 +462,40 @@ in all (`MAX_DRAFTS`): one for each of 8 requests, two for each of 4, up to thre
 
 The output tokens are the same in every row, and there are more expert slots than before (7,767 instead of 7,742). With
 3 to 5 requests, a draft more or less for each changes the speed by less than 3%.
+
+### A draft model: DFlash2
+
+Code: `model/dflash2.py`, `kernels/dflash2.py`, `_draft_block` in `engine/engine.py`. Off by default: `--draft dflash2`.
+
+[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB,
+`scripts/download_model.py qwen4-35b-a3b-dflash2`) takes the place of the MTP. Its 5 dense layers draft up to 7 tokens in one
+pass, where the MTP needs one for each. They are verified in the same way, so the output stays the same.
+
+| tok/s, decode only, temperature 1 | MTP | DFlash2 |
+|---|---|---|
+| 1 request, 12 prompts with reasoning (two runs) | 138, 136 | 151, 151 |
+| - of them: solving a cubic equation | 187 | 270 |
+| - a recipe in Korean | 136 | 131 |
+| 2 requests | 239 | 239 |
+| 4 requests | 290 | 306 |
+| 8 requests | 412 | 414 |
+
+(The prompts were repeated, so more experts were cached than with new ones: compare only within the table.) The fixed prompts of
+`bench/run.py`: 135 -> 147 tok/s, sampled 132 -> 144, 8 requests 289 -> 294. The time to the first token is the same within 6%.
+
+- **Few drafts are verified**, for the same reason as [with the MTP](#how-many-drafts): only while their probability together is
+  at least 0.3, which are 2.3 of 7 per step. All 7 gave 2.32 instead of 2.17 tokens per step, but 128 tok/s (in a trial with
+  drafts computed beforehand, where 0.3 gave 154).
+- **Its context** is made of the main model's hidden states, the inputs of the attention in layers 20, 24, 28, 32 and 36. Each
+  step projects and adds them up as it goes, also in the [graphs](#cuda-graphs). The draft model keeps keys and values for the
+  last 2,048 tokens of 8 requests.
+- **After a prefix cache hit** it knows only the tokens since then, as its context is not in the cache. A request beyond the 8th
+  has none until another one ends. Both can only lower the number of accepted drafts.
+- **One graph for all passes**: up to 16 rows, whatever requests they belong to. Later tokens of a block do not change earlier
+  ones, so with more requests the blocks are shorter.
+- **The last choice is made on the host**: 16 candidates per token from the [draft head](#draft-head), scored with tables that
+  stay in RAM (0.25 GB).
+- **Memory**: about 130 expert slots less than with the MTP (7,809 and 7,937).
 
 ### Prompt lookup
 
@@ -1254,6 +1289,7 @@ The defaults favor quality and one to a few requests.
 | `--no-vision` | there are never images | they are refused; 0.9 GB less RAM |
 | `--max-image-tokens 1024` | images should take less time and context | details smaller than about 1 megapixel shows are lost |
 | `--no-answer-cache` | the same conversation has to give the same answer at temperature 0, whether it is cached or not | slower [first token](#answers) of the next turn |
+| `--draft dflash2` | one request at a time, most of all math | needs [another model](#a-draft-model-dflash2) (0.79 GB); slower for some texts |
 | `--draft-head model` | the output is mostly in a script the draft head lacks | slower for the others |
 | `--output-vocab all` | the output may be in [other languages](#output-vocabulary) than Korean and English | 237 MB more for the LM head; Chinese may slip into Korean answers |
 | `--kv-cache-dtype fp8` | the KV cache is full most of the time | quality [close to bf16](#contexts-beyond-the-gpu) in English, Korean and code; unused KV memory does not [hold experts](#kv-memory-as-expert-cache) |

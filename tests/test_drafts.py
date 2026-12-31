@@ -227,6 +227,47 @@ class DraftsTest(FakeEngineTest):
         model.experts.num_slots, model.experts.with_states = 6700, 320
         self.assertEqual(Qwen4Model.draft_requests.fget(model), 4)
 
+    def test_draft_model(self):
+        """The DFlash2 model gets the context of every token once and in order, as many requests at a time as it has slots for,
+        and as many drafts as fit into a step are verified."""
+        for n, most in ((1, 7), (2, 4), (3, 2), (8, 1), (12, 0)):
+            m = self.engine(rows=4)
+            e, slots, asked = self.e, {}, []
+            del e._draft
+            e.config.draft, e._contexts, e.draft_head = "dflash2", {}, None
+            m.w, m.experts = SimpleNamespace(lm_head="head"), SimpleNamespace(maintain=lambda: None)
+            m.read_ahead = lambda cache, items: None
+
+            def store(context, rows, positions, at):
+                for row, pos, s in zip(rows, positions, at, strict=True):
+                    r = next(r for r in e.running if e._contexts.get(r.id, [None])[0] == s)
+                    self.assertEqual(context[row], (r.slot, pos))
+                    if slots.get(s, (None, 0))[0] != r.id:
+                        slots[s] = r.id, pos
+                    self.assertEqual(slots[s][1], pos)
+                    slots[s] = r.id, pos + 1
+
+            def start(requests, k, head, ids):
+                asked.append((len(requests), k))
+                self.assertLessEqual(len(requests) * (1 + k), 16)
+                out = []
+                for s, first, pos, last in requests:
+                    r = next(r for r in e.running if r.id == slots[s][0])
+                    self.assertEqual((slots[s][1], r.output_ids[-1]), (pos, last))
+                    toks = r.all_ids
+                    for _ in range(k):
+                        toks = toks + [next_token(toks) if self.rng.random() < 0.8 else 1]
+                    out.append((toks[len(r.all_ids):], [0.9] * k))
+                return out
+            m.draft = SimpleNamespace(CONTEXTS=8, window=2048, most=7, store=store, start=start, finish=lambda x: x)
+            step = m.step
+            m.step = lambda seqs, *a, **k: SimpleNamespace(**vars(step(seqs, *a, **k)), context=[
+                (s.slot, s.start_pos + j) for s in seqs for j in range(len(s.tokens))])
+            self.run_all(self.random_requests(n, (100, 200)) + [self.request([5] * 3000, 100)] * (n == 1), None)
+            self.assertEqual(e._contexts, {})
+            self.assertGreater(e.stats["spec_accepted"], 50)
+            self.assertEqual((n, most) in asked, most > 0)
+
     def test_idle_state_slots_hold_experts(self):
         """Nobody uses a state slot while it is lent, and no request has fewer than it can use because of that."""
         for seqs, extra in ((16, 0), (4, 4), (1, 2)):

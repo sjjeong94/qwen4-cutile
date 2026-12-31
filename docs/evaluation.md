@@ -114,10 +114,28 @@ in both runs.
 - **English words inside Korean text**: "지게 personnel(작업자)", "과전류 flowing으로", "최소ized". 64 of the 500 answers have
   lower-case English letters right after Korean ones, but that also counts normal spellings.
 
-The cause is not known. One suspect is `--output-vocab ko-en`, which leaves out all tokens with Chinese characters: where the
-model would pick one of those, it has to take another token. The quantization or the model itself are possible too. The same
-questions with `--output-vocab all` would tell. With all 4 repeating answers right the score would be 82.8%; whether the mixed
-language costs right answers is not known.
+`--output-vocab ko-en` was a suspect, because where the model would pick a token with Chinese characters, it has to take another
+one. The same 500 questions with `--output-vocab all` (commit 595f127) do not support that:
+
+| | `ko-en` | `all` |
+|---|---|---|
+| Right | 410 (82.0%) | 400 (80.0%) |
+| Cut off at 62,720 tokens | 5 | 8 |
+| Endless repetition | 4 | 3 |
+| English glued to Korean in the final answer | 34 | 39 |
+| Chinese characters in the final answer | 0 | 200 |
+| Speed | 279 tok/s | 227 tok/s |
+| Preemptions | 45 | 83 |
+
+- With `all`, 19 questions are better and 29 worse, which may be chance (p = 0.19).
+- Two questions fall into repetition with both. The other two of `ko-en` are right with `all`, and a new one repeats.
+- The row about English uses a narrower rule than the 64 above, the same for both runs.
+- The 200 answers with Chinese characters include normal notes such as "정방정계(四方晶系)", but also Chinese inside Korean text,
+  such as "其特征을" and "成本高해".
+
+So `ko-en` stays the default: it keeps Chinese out, was faster, and shows no loss of right answers. The cause is still not known.
+The quantization of the weights, the server's own code (such as speculative decoding) and the model itself are left. With all 4
+repeating answers right the score with `ko-en` would be 82.8%; whether the mixed language costs right answers is not known.
 
 ### KMMLU-Pro
 
@@ -156,10 +174,9 @@ requests at once, at 308 tok/s, without preemptions.
 ## Not measured yet
 
 - The questions that were cut off, with a limit above 62,720 tokens: 8 of GPQA and 33 of LiveCodeBench.
-- The 500 questions of KMMLU with `--output-vocab all`, to find the cause of the broken Korean (about 2 hours).
+- Questions of KMMLU with `--weight-dtype bf16` and with `--no-speculative`, to find the cause of the broken Korean.
 - Several answers per question (`--repeats`), which show how much of a result is chance.
-- The same questions with `--weight-dtype bf16` or `--output-vocab all`, question by question (`--compare`). The experts stay
-  in int4 with both.
+- The other sets with `--weight-dtype bf16`, question by question (`--compare`). The experts stay in int4 with it.
 - The other 1,230 questions of MMMU-Pro (about 2 hours).
 - Other reasoning efforts, KMMLU-Pro, and following instructions.
 
@@ -172,6 +189,12 @@ uv run python bench/eval.py livecodebench --max-tokens 62720 --tag len65536
 uv run python bench/eval.py kmmlu --limit 500 --max-tokens 62720 --tag len65536
 uv run --with pyarrow python bench/eval.py mmmu-pro --limit 500 --max-tokens 57344 --tag len65536
 uv run python bench/eval.py --report bench/results/eval-gpqa-high-len65536.jsonl
+
+# KMMLU with every language allowed, compared with the default
+uv run qwen4-cutile --max-model-len 65536 --output-vocab all
+uv run python bench/eval.py kmmlu --limit 500 --max-tokens 62720 --tag len65536-vocab-all
+uv run python bench/eval.py --compare bench/results/eval-kmmlu-high-len65536.jsonl \
+    bench/results/eval-kmmlu-high-len65536-vocab-all.jsonl
 ```
 
 A run that was stopped goes on where it was. The answers are in `bench/results/`, which is not in git: they may quote the

@@ -497,6 +497,39 @@ pass, where the MTP needs one for each. They are verified in the same way, so th
   stay in RAM (0.25 GB).
 - **Memory**: about 130 expert slots less than with the MTP (7,809 and 7,937).
 
+#### Fine-tuned draft models
+
+Three public models were fine-tuned from this one, directly or in turn. They have the same configuration, so
+`EngineConfig(draft_model_dir=...)` takes them as they are. None is faster here:
+
+| One request, temperature 1 | tok/s | Tokens per step | Verified drafts per step | Accepted per step if all 7 were verified |
+|---|---|---|---|---|
+| RadixArk, the one in use (two runs) | 132, 138 | 2.16 | 2.52 | 1.29 |
+| [KyokoTanaami](https://huggingface.co/KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2) | 128 | 2.17 | 2.93 | 1.26 |
+| [dari-ai](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) | 128 | 2.13 | 2.27 | 1.25 |
+| [incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) | 126 | 2.20 | 3.00 | 1.28 |
+| MTP | 128 | 2.02 | 1.65 | |
+
+(18 prompts, 9 of them Korean, with and without reasoning, 200 tokens each. Every row has the same output tokens. The two runs
+of the same model differ by 4.6%, so a few percent less are not certain, but there is no gain.)
+
+- **Another threshold would not help**: the last column does not depend on `DFLASH2_MIN_P`, and none is above 1.29.
+- **More drafts cost time**: about 1 to 2 ms of a step for each. incoai's 1.6% more tokens per step do not pay for them.
+- **Not measured: agents and tool calls**, which dari-ai trained for. Its model card gives 5.58 instead of 3.41 accepted drafts
+  for agent turns, but 2.79 instead of 2.73 for chat.
+
+How often the first draft is right, against a perfect drafter that always proposes the main model's most likely token (a
+ceiling that no small model reaches), in answers without reasoning:
+
+| | This model | Ceiling |
+|---|---|---|
+| Korean | 38% | 86% |
+| English | 61% | 88% |
+| Code | 75% | 95% |
+| Math | 79% | 96% |
+
+Korean has the most room, see [todo.md](todo.md#a-draft-model-fine-tuned-on-korean).
+
 ### Prompt lookup
 
 Code: `engine/prompt_lookup.py`, `_copies` and `_draft` in `engine/engine.py`. Off with `--no-prompt-lookup`.
@@ -1337,6 +1370,7 @@ Korean and code text:
 | Dense weights in 6 bits | about 300 more expert slots (estimated), but KL 0.020 (English), 0.027 (code) and 0.064 (Korean) against int8, where rounding alone gives 0.010, 0.011 and 0.028; the same top token in 89% of the Korean positions |
 | One key selection for all MTP passes of a step | saves at most 0.1 ms of an 18.6 ms step at 32K tokens, and this checkpoint's configuration does not ask for it |
 | Sharing the draft head's rows with the full LM head (138 MB) | with `--output-vocab all`: choosing whole tiles of tokens covers 80% instead of 97% of Korean output, and reordering was estimated at under 1%. The reduced head [does it](#output-vocabulary) |
+| Public [fine-tuned versions](#fine-tuned-draft-models) of the DFlash2 draft model | 126 to 128 tok/s, against 132 and 138 with the original |
 | An int4 copy of the whole LM head for drafts | the memory is worth more as expert cache with several requests; about even with one |
 
 ## Where time goes now

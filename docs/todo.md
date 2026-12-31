@@ -3,16 +3,17 @@
 What could still make the server faster. What is done, and what was tried and dropped, is in
 [optimizations.md](optimizations.md) and not repeated here.
 
-Only ideas of a few percent each are left.
+Only ideas of a few percent each are left, and one that could give more, but only in Korean and only if training works.
 
 | Item | Effect | Evidence | Change |
 |---|---|---|---|
 | [LM head in two planes of 4 bits](#lm-head-in-two-planes) | 0.35 ms per step at most with the server's `--output-vocab ko-en`: 2% with one request (0.5 ms with `all`) | measured in part | medium |
+| [A draft model fine-tuned on Korean](#a-draft-model-fine-tuned-on-korean) | about 12% for one request in Korean with `--draft dflash2`, if it gets 2.2 instead of 1.89 tokens per step | a guess | large: training code |
 | Take the desktop off this GPU | 120 to 300 MiB: up to 2.5% more expert slots, and perhaps more while it draws | estimated | none in the code |
 
 Also: [checked, and not worth doing](#checked-and-not-worth-doing).
 
-**About the numbers.** They are from December 28, 2026, on the machine described in [optimizations.md](optimizations.md).
+**About the numbers.** They are from December 28, 2026 (those of the draft model: January 1, 2027), on the machine described in [optimizations.md](optimizations.md).
 "Simulated" is the real scheduler or expert cache with a fake model, or recorded routing: it counts tokens and misses,
 not time. Measure before and after each change: `bench/run.py` for the engine, `bench/serving.py` for documents, chats
 and streams.
@@ -38,6 +39,26 @@ tokens, and the low ones only for the candidates.
   read after all.
 - **More than the largest logits is needed** for log probabilities, penalties, and top-p, which counts the probability
   of all tokens.
+
+## A draft model fine-tuned on Korean
+
+Fine-tuning DFlash2 in general is not worth it: three public models that did were
+[not faster here](optimizations.md#fine-tuned-draft-models). None of their model cards mentions Korean, where the first draft is
+right in 38% of the positions of an answer and a perfect drafter would be in 86%.
+
+- **The gain is a guess.** 2.2 instead of 1.89 tokens per step would be about 139 instead of 124 tok/s. The MTP is no better in
+  Korean (1.84 tokens per step), so it may just be hard to predict.
+- **Data**: the main model's own output. `bench/results` has 11 million tokens, but they are mostly English, also the reasoning
+  about Korean questions. New Korean text takes about an hour per 1 to 1.5 million tokens (8 requests at once).
+- **Scale**: KyokoTanaami's model card gives 4 million tokens and 43 minutes on one H100. How long this GPU takes is not known.
+- **On this machine** the main model and the training hardly fit into 16 GB together, so the hidden states have to be stored first.
+  With the projection (`fc`) frozen they take 4 KB per token, 16 GB for 4 million.
+- **To build**: storing the hidden states, and the training in PyTorch, which this project does not use.
+- **Fitting it to this engine's quantization** will probably not help by itself: in an
+  [experiment with Qwen3-8B](https://docs.vllm.ai/projects/speculators/en/latest/research/hyperparameter-tuning/verifier-precisions/dflash2-qwen3-8b-quantized-verifier-distillation-shangrilar/)
+  training against the quantized model made almost no difference.
+
+Try it with 1 to 2 million tokens first, and go on only if Korean prompts it has not seen get at least 10% more tokens per step.
 
 ## Checked, and not worth doing
 

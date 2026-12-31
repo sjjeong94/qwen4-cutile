@@ -9,12 +9,14 @@ Sets of questions:
   gpqa       GPQA Diamond, 198 questions of graduate level (the copy of OpenAI's simple-evals). The model card has 86.9
   kmmlu      KMMLU, 35,030 questions of Korean exams. Old, public and with some wrong keys: for comparisons
   kmmlu-pro  KMMLU-Pro, Korean licensure exams: accept its terms on Hugging Face and log in (hf auth login) first
+  mmmu-pro   MMMU-Pro, 1,730 questions of college level about pictures, most with 10 choices, which stay in the order of the
+             set. It reads parquet: uv run --with pyarrow python bench/eval.py mmmu-pro (downloads 0.7 GB)
   livecodebench  the newest 175 problems of LiveCodeBench, of contests from January to April 2025: a Python program that has to
              pass all tests. It runs locked up, see bench/coding.py. "seconds" in the file are without the tests
 
 Sampling is the model's recommended one (the server's default), with a seed per question and repeat. --limit takes the first
-questions of a fixed random order, so that a longer run contains a shorter one. The choices are in another order in each
-repeat, but in the same one in every run.
+questions of a fixed random order, so that a longer run contains a shorter one. The choices (but those of MMMU-Pro) are in
+another order in each repeat, but in the same one in every run.
 
 Every answer is appended to bench/results/eval-<set>-<effort>[-<tag>].jsonl as it comes, and a run that was stopped goes on
 from there. The server does not tell its settings: name them in --tag. The file has the model's output, which may quote the
@@ -24,6 +26,8 @@ An answer that was cut off at --max-tokens, or that names no choice, counts as w
 """
 
 import argparse
+import ast
+import base64
 import csv
 import hashlib
 import io
@@ -39,7 +43,7 @@ import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import coding
@@ -50,7 +54,16 @@ GPQA_URL = "https://openaipublic.blob.core.windows.net/simple-evals/gpqa_diamond
 GPQA_SHA256 = "41d1213cd7a4998605a26c2798500652572007161b3a92817ba46b35befcd305"
 KMMLU = ("HAERAE-HUB/KMMLU", "d61b3f19e552c576bf5960dd24289763edc36a88")
 KMMLU_PRO = ("LGAI-EXAONE/KMMLU-Pro", "e1567939724a369e428e66f15472562c55a5d181")
-LETTERS = "ABCDEFGHIJ"
+MMMU_PRO = ("MMMU/MMMU_Pro", "0d7426df4ccb3d8704a992fe6850abee7c262127", "standard (10 options)")
+DISCIPLINES = {         # of MMMU's subjects
+    "Art & Design": "Art Art_Theory Design Music",
+    "Business": "Accounting Economics Finance Manage Marketing",
+    "Science": "Biology Chemistry Geography Math Physics",
+    "Health & Medicine": "Basic_Medical_Science Clinical_Medicine Diagnostics_and_Laboratory_Medicine Pharmacy Public_Health",
+    "Humanities & Social Science": "History Literature Psychology Sociology",
+    "Tech & Engineering": "Agriculture Architecture_and_Engineering Computer_Science Electronics Energy_and_Power Materials "
+                          "Mechanical_Engineering"}
+LETTERS = "ABCDEFGHIJKL"
 ENGLISH = ("Answer the following multiple choice question. The last line of your response should be of the following format: "
            "'Answer: X' (without quotes), where X is one of {letters}.\n\n{question}\n\n{choices}")
 KOREAN = ("다음 객관식 문제에 답하세요. 응답의 마지막 줄은 따옴표 없이 '정답: X' 형식이어야 하며, X는 {letters} 중 하나입니다."
@@ -64,6 +77,8 @@ class Question:
     choices: list[str]
     right: int                  # index in choices
     group: str                  # subject
+    images: dict[int, bytes] = field(default_factory=dict, repr=False)      # PNG files, which "<image n>" in the text stands for
+    shuffle: bool = True        # the choices
 
 
 # ---------------------------------------------------------------- questions
@@ -115,14 +130,34 @@ def load_kmmlu_pro() -> list[Question]:
     return out
 
 
+def load_mmmu_pro() -> list[Question]:
+    from huggingface_hub import snapshot_download
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        raise SystemExit("MMMU-Pro needs pyarrow: uv run --with pyarrow python bench/eval.py mmmu-pro ...") from None
+    name, revision, folder = MMMU_PRO
+    root = Path(snapshot_download(name, repo_type="dataset", revision=revision, allow_patterns=f"{folder}/*"))
+    groups = {subject: group for group, subjects in DISCIPLINES.items() for subject in subjects.split()}
+    out = []
+    for path in sorted((root / folder).glob("*.parquet")):
+        for r in pq.read_table(path).to_pylist():
+            images = {i: r[f"image_{i}"]["bytes"] for i in range(1, 8) if r[f"image_{i}"]}
+            out.append(Question(r["id"], r["question"].strip(), [c.strip() for c in ast.literal_eval(r["options"])],
+                                LETTERS.index(r["answer"]), groups[r["subject"]], images, shuffle=False))
+    return out
+
+
 SETS = {"gpqa": (load_gpqa, ENGLISH), "kmmlu": (load_kmmlu, KOREAN), "kmmlu-pro": (load_kmmlu_pro, KOREAN),
+        "mmmu-pro": (load_mmmu_pro, ENGLISH),
         "livecodebench": (coding.load, coding.PROMPT + coding.WITH_STARTER + coding.WITH_STDIN)}
 
 
 def order_of(q: Question, repeat: int) -> list[int]:
     """The choices' indices in the order in which they are shown."""
     order = list(range(len(q.choices)))
-    random.Random(f"{q.id}:{repeat}").shuffle(order)
+    if q.shuffle:                           # (not where one may be "None of the above")
+        random.Random(f"{q.id}:{repeat}").shuffle(order)
     return order
 
 
@@ -131,7 +166,21 @@ def prompt_of(q: Question, order: list[int], template: str) -> str:
                            choices="\n".join(f"{LETTERS[k]}) {q.choices[i]}" for k, i in enumerate(order)))
 
 
-ANSWER = re.compile(r"(?:\banswer|정답)(?:\s+is|은|는)?[\s*_`:：]*(?:\\?[$(\[]|\\boxed\{|\\text\{|\\mathbf\{|\s)*([A-J])(?![A-Za-z])",
+def content_of(prompt: str, images: dict[int, bytes]) -> str | list[dict]:
+    """The content of the message: with images, its parts, each image where the text has its "<image n>"."""
+    if not images:
+        return prompt
+    parts = []
+    for k, piece in enumerate(re.split(r"<image (\d+)>", prompt)):
+        if k % 2:
+            url = "data:image/png;base64," + base64.b64encode(images[int(piece)]).decode()
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+        elif piece:
+            parts.append({"type": "text", "text": piece})
+    return parts
+
+
+ANSWER = re.compile(r"(?:\banswer|정답)(?:\s+is|은|는)?[\s*_`:：]*(?:\\?[$(\[]|\\boxed\{|\\text\{|\\mathbf\{|\s)*([A-L])(?![A-Za-z])",
                     re.IGNORECASE)
 
 
@@ -170,7 +219,7 @@ def grade_program(q: coding.Problem, text: str) -> dict:
 
 def ask(args, q: Question | coding.Problem, repeat: int, template: str, slots: threading.Semaphore) -> dict:
     program = isinstance(q, coding.Problem)
-    prompt = q.prompt() if program else prompt_of(q, order_of(q, repeat), template)
+    prompt = q.prompt() if program else content_of(prompt_of(q, order_of(q, repeat), template), q.images)
     seed = int.from_bytes(hashlib.sha256(f"{q.id}:{repeat}".encode()).digest()[:4], "big") >> 1
     with slots:                             # (the tests of a program do not hold up the next request)
         start = time.time()

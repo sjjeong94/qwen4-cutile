@@ -1,5 +1,6 @@
 """The parts of bench/eval.py that decide what counts as right."""
 
+import base64
 import importlib.util
 import json
 import sys
@@ -41,6 +42,27 @@ class QuestionTest(unittest.TestCase):
         text = ev.prompt_of(self.Q, [2, 0, 3, 1], ev.ENGLISH)
         self.assertIn("one of A, B, C, D.", text)
         self.assertTrue(text.endswith("Which {one}?\n\nA) y\nB) w\nC) z\nD) x"))
+
+
+class ImageTest(unittest.TestCase):
+    Q = ev.Question("q", "Compare <image 1> with these:", ["<image 3>", "<image 2>", "None"], 1, "g",
+                    {1: b"one", 2: b"two", 3: b"three"}, shuffle=False)
+
+    def test_images_are_where_the_text_names_them(self):
+        parts = ev.content_of(ev.prompt_of(self.Q, ev.order_of(self.Q, 0), "{question}\n{choices}{letters}"), self.Q.images)
+        self.assertEqual([p.get("text") or base64.b64decode(p["image_url"]["url"].split(",")[1]) for p in parts],
+                         ["Compare ", b"one", " with these:\nA) ", b"three", "\nB) ", b"two", "\nC) NoneA, B, C"])
+
+    def test_without_images_it_is_text(self):
+        self.assertEqual(ev.content_of("a <image 1>", {}), "a <image 1>")
+
+    def test_choices_stay_in_order(self):
+        self.assertEqual([ev.order_of(self.Q, r) for r in range(4)], [[0, 1, 2]] * 4)
+        self.assertTrue(ev.grade_choice(self.Q, 3, "Answer: B")["right"])
+
+    def test_twelve_choices(self):
+        self.assertEqual(ev.answer_of("Answer: L", 12), 11)
+        self.assertIsNone(ev.answer_of("Answer: L", 10))
 
 
 class ResultsTest(unittest.TestCase):

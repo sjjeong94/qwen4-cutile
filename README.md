@@ -98,7 +98,7 @@ Runs of the same code have differed by up to 8%, so repeat a run that fails narr
 meant to be faster, update the baseline with `--save-baseline`.
 
 `bench/eval.py` measures how often the model answers right, through a running server: GPQA Diamond, KMMLU, KMMLU-Pro (which
-needs a Hugging Face login), and the newest problems of LiveCodeBench, whose programs run without access to files or the network. `--compare` sets two runs side by side, such as with other server settings. Results: [docs/evaluation.md](docs/evaluation.md).
+needs a Hugging Face login), MMMU-Pro (questions about pictures; run it with `uv run --with pyarrow`), and the newest problems of LiveCodeBench, whose programs run without access to files or the network. `--compare` sets two runs side by side, such as with other server settings. Results: [docs/evaluation.md](docs/evaluation.md).
 
 ```bash
 uv run qwen4-cutile --max-model-len 65536

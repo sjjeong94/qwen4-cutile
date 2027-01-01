@@ -44,23 +44,43 @@ Measured on an RTX 5060 Ti (January 1, 2027):
 
 ## Results
 
-**Not worth using: +3% tokens per step in Korean, and less in English and code.** The aim was 10% in Korean, with at most 2% lost in
-English and code. Trained on 1 million tokens of answers (1,369 prompts, mostly Korean, without reasoning; 1 in 20 for validation), one epoch, with two
-learning rates (`--lr`). Tokens per step, simulated by `bench/drafts.py` on prompts that were not trained on (January 1, 2027); the
-outputs are the same for all three models, and the intervals are 95%, paired by prompt:
+**Trained with `--lr 1e-4`, one request in Korean is 7.8% faster, and nothing else was measurably slower.** About 5% are from the
+model; the rest the original would probably get from a higher `DFLASH2_MIN_P` too. One epoch of 1 million tokens of answers (1,369
+prompts, mostly Korean, without reasoning; 1 in 20 for validation). The server still uses the original.
 
-| | Prompts | Original | 3e-5 | 1e-4 | 1e-4 against the original |
+Decoding speed of one request on prompts that were not trained on, all with the same output (January 1, 2027; 200 tokens each,
+temperature 1, `output_vocab="all"`, no prompt lookup). The recorded drafts of each model were given to the same engine, which also
+ran the draft model. 95% intervals, paired by prompt:
+
+| | Prompts | Original, tok/s | 1e-4, tok/s | Speed | Tokens per step |
 |---|---|---|---|---|---|
-| Korean | 32 | 1.853 | 1.883 | 1.914 | +3.3% (+2.3 to +4.3) |
-| Korean, reasoning | 8 | 2.080 | 2.051 | 2.040 | -1.9% (-2.9 to -0.9) |
-| English | 8 | 2.335 | 2.278 | 2.268 | -2.9% (-5.3 to -0.7) |
-| Code | 8 | 3.804 | 3.731 | 3.731 | -1.9% (-3.3 to -0.5) |
-| Math | 6 | 3.799 | 3.781 | 3.833 | +0.9% (-2.3 to +5.9) |
+| Korean | 32 | 122.7 | 132.3 | +7.8% (+6.4 to +9.1) | +3.3% |
+| Korean, reasoning | 8 | 136.7 | 138.0 | +0.9% (-0.6 to +2.3) | -1.9% |
+| English | 8 | 148.1 | 148.4 | +0.2% (-3.7 to +3.5) | -3.0% |
+| Code | 8 | 206.5 | 208.8 | +1.1% (-1.5 to +3.3) | -1.8% |
+| Math | 6 | 214.1 | 220.6 | +3.0% (+0.1 to +6.9) | +1.1% |
 
-- **The threshold hides a part of it.** The trained models are less overconfident, so fewer drafts reach the probability of 0.3
-  that they are verified from: 1.82 instead of 2.32 per step in Korean. From 0.2 it is 2.35 drafts and 1.971 tokens per step, 6.4%
-  more than the original at 0.3. 0.2 was picked on these same prompts.
-- **No threshold gets to 10%**: with all 7 drafts verified it is 2.015 tokens per step, 8.7% more than the original at 0.3.
-- **More training may give more.** Expected tokens per step in validation went from 2.393 to 2.484 (3e-5) and 2.539 (1e-4), and was
-  still rising slowly late in the epoch. About 80% of it was there after half of the epoch. More data or epochs were not tried.
-- **The speed** (tok/s) was not measured.
+- **Tokens per step alone mislead** between models. The trained one is less overconfident, so it has fewer drafts verified that
+  would be rejected (1.81 instead of 2.32 per step in Korean), and its steps are shorter: 14.4 instead of 15.0 ms.
+- **The threshold**: 0.2 is slower than 0.3 with the trained model (130.2 tok/s in Korean). Estimated from the step times, the
+  original would reach 127 tok/s in Korean at 0.5, but lose 3% in English.
+- **The learning rate**: 3e-5 gave 1.7% fewer tokens per step in Korean than 1e-4 (simulated by `bench/drafts.py`).
+- **Open**: several requests at once, and `--output-vocab ko-en`. More training may give more: in validation the expected tokens
+  per step went from 2.393 to 2.539, and were still rising slowly late in the epoch.
+
+### Acceptance and speed
+
+Measured with made-up drafts, each right with a given probability if those before it were, and a fixed number of them verified
+(12 prompts of all kinds, 120 tokens each; tok/s):
+
+| Verified per step | 0% right | 50% | 80% | 100% |
+|---|---|---|---|---|
+| 0 | 82 | | | |
+| 1 | 70 | 106 | 129 | 145 |
+| 3 | 62 | 117 | 183 | 248 |
+| 7 | 53 | 106 | 212 | 403 |
+
+- **With as many drafts verified, the speed is nearly proportional to the tokens per step.** Over the 62 prompts above the
+  correlation of the two is 0.99; that of the speed with the share of verified drafts that are accepted is 0.94.
+- **Cost**: about 0.85 ms of a 15 ms step for each verified draft, and 0.7 ms if one is rejected. A single draft pays from about 16%
+  on.

@@ -8,6 +8,7 @@ Only ideas of a few percent each are left.
 | Item | Effect | Evidence | Change |
 |---|---|---|---|
 | [LM head in two planes of 4 bits](#lm-head-in-two-planes) | 0.35 ms per step at most with the server's `--output-vocab ko-en`: 2% with one request (0.5 ms with `all`) | measured in part | medium |
+| The DFlash2 draft model [fine-tuned on Korean](training.md#results) | one request in Korean 7.8% faster with `--draft dflash2`, other text about the same | measured | small: to do are several requests, `--output-vocab ko-en`, and perhaps more training |
 | Take the desktop off this GPU | 120 to 300 MiB: up to 2.5% more expert slots, and perhaps more while it draws | estimated | none in the code |
 
 Also: [checked, and not worth doing](#checked-and-not-worth-doing).
@@ -43,7 +44,6 @@ tokens, and the low ones only for the candidates.
 
 | Idea | Result |
 |---|---|
-| A DFlash2 draft model fine-tuned on Korean | 3.3% more tokens per step in Korean (6.4% with a lower threshold), 2.9% less in English and 1.9% less in code, after 1 million tokens (simulated, see [training.md](training.md#results)) |
 | Independent kernels as parallel branches of the CUDA graph | the two projections of an attention layer: 59.5 -> 57.2 us, less than 1% of a step (synthetic) |
 | Fusing more decode kernels | a launch inside a graph costs 0.57 us, so all 802 of a one-token step are about 4% of it (synthetic) |
 | Long prompts layer by layer instead of chunk by chunk, so that experts cross PCIe less often | a chunk waits for PCIe for 80 of its 828 ms, so 10% at most. More only with a small expert cache: 384 of 1,130 ms with 48% of the experts missing (synthetic) |

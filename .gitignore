@@ -14,3 +14,6 @@ models/
 
 # Benchmark runs (bench/baseline.json is tracked)
 bench/results/
+
+# Training data of the draft model (training/collect.py)
+data/

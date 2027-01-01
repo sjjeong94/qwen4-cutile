@@ -67,7 +67,7 @@ How it gets there, the settings that trade quality or latency for speed, and wha
 ## Tests
 
 ```bash
-uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_host_blocks tests.test_memory_limit tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_output_vocab tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_mrope tests.test_image_requests tests.test_image_api tests.test_bench tests.test_eval tests.test_coding tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch tests.kernels.test_vision tests.kernels.test_dflash2
+uv run python -m unittest tests.test_parsing tests.test_http tests.test_row_reader tests.test_ngram_ahead tests.test_shared_prefix tests.test_long_prompts tests.test_expert_admission tests.test_expert_prefetch tests.test_lending_pool tests.test_host_blocks tests.test_memory_limit tests.test_tiered_pool tests.test_expert_scales tests.test_draft_head tests.test_output_vocab tests.test_drafts tests.test_prompt_lookup tests.test_decode_graphs tests.test_mrope tests.test_image_requests tests.test_image_api tests.test_bench tests.test_eval tests.test_coding tests.test_workspace tests.kernels.test_gdn_replay tests.kernels.test_qwen4_kernels tests.kernels.test_indexer tests.kernels.test_sampling tests.kernels.test_host_tier tests.kernels.test_batch tests.kernels.test_vision tests.kernels.test_dflash2 tests.training.test_data tests.training.test_model
 uv run python -m unittest tests.test_qwen4_vision    # vision encoder vs HF transformers (~10 s, needs bench/qwen4_vision_golden.py)
 uv run python -m unittest tests.test_qwen4_model     # GPU model vs numpy reference (~5 min)
 uv run python -m unittest tests.test_qwen4_images    # questions about images, on the whole engine (~1 min)
@@ -104,6 +104,9 @@ needs a Hugging Face login), MMMU-Pro (questions about pictures; run it with `uv
 uv run qwen4-cutile --max-model-len 65536
 uv run python bench/eval.py gpqa --limit 20              # 10 minutes; without --limit all 198 questions
 ```
+
+`bench/drafts.py` shows where the DFlash2 draft model fails and how many tokens per step it gives (~2 min).
+[docs/training.md](docs/training.md) is about fine-tuning it.
 
 ## License
 

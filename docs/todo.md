@@ -8,7 +8,7 @@ Only ideas of a few percent each are left, and one that could give more, but onl
 | Item | Effect | Evidence | Change |
 |---|---|---|---|
 | [LM head in two planes of 4 bits](#lm-head-in-two-planes) | 0.35 ms per step at most with the server's `--output-vocab ko-en`: 2% with one request (0.5 ms with `all`) | measured in part | medium |
-| [A draft model fine-tuned on Korean](#a-draft-model-fine-tuned-on-korean) | about 12% for one request in Korean with `--draft dflash2`, if it gets 2.2 instead of 1.89 tokens per step | a guess | large: training code |
+| [A draft model fine-tuned on Korean](#a-draft-model-fine-tuned-on-korean) | about 12% for one request in Korean with `--draft dflash2`, if it gets 2.2 instead of 1.89 tokens per step | a guess | training code is there; to do: 1 to 2 million tokens, and the training |
 | Take the desktop off this GPU | 120 to 300 MiB: up to 2.5% more expert slots, and perhaps more while it draws | estimated | none in the code |
 
 Also: [checked, and not worth doing](#checked-and-not-worth-doing).
@@ -50,10 +50,12 @@ right in 38% of the positions of an answer and a perfect drafter would be in 86%
   Korean (1.84 tokens per step), so it may just be hard to predict.
 - **Data**: the main model's own output. `bench/results` has 11 million tokens, but they are mostly English, also the reasoning
   about Korean questions. New Korean text takes about an hour per 1 to 1.5 million tokens (8 requests at once).
-- **Scale**: KyokoTanaami's model card gives 4 million tokens and 43 minutes on one H100. How long this GPU takes is not known.
+- **Scale**: KyokoTanaami's model card gives 4 million tokens and 43 minutes on one H100.
 - **On this machine** the main model and the training hardly fit into 16 GB together, so the hidden states have to be stored first.
   With the projection (`fc`) frozen they take 4 KB per token, 16 GB for 4 million.
-- **To build**: storing the hidden states, and the training in PyTorch, which this project does not use.
+- **Built**: collecting the data and the training, see [training.md](training.md). An epoch of 1 million tokens takes 20 minutes here.
+- **Where it fails** (`bench/drafts.py`, all positions of 32 answers): the main model's most likely token is the first draft in 55%,
+  a candidate that was not chosen in 22%, and no candidate in 23%. So the layers have to learn, not only the selector.
 - **Fitting it to this engine's quantization** will probably not help by itself: in an
   [experiment with Qwen3-8B](https://docs.vllm.ai/projects/speculators/en/latest/research/hyperparameter-tuning/verifier-precisions/dflash2-qwen3-8b-quantized-verifier-distillation-shangrilar/)
   training against the quantized model made almost no difference.

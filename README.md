@@ -105,7 +105,8 @@ uv run qwen4-cutile --max-model-len 65536
 uv run python bench/eval.py gpqa --limit 20              # 10 minutes; without --limit all 198 questions
 ```
 
-`bench/drafts.py` shows where the DFlash2 draft model fails and how many tokens per step it gives (~2 min).
+`bench/drafts.py` shows where the DFlash2 draft model fails and how many tokens per step it gives (~2 min),
+`bench/draft_speed.py` how fast decoding is with different draft models (~10 min).
 [docs/training.md](docs/training.md) is about fine-tuning it.
 
 ## License

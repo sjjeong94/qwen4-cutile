@@ -528,7 +528,7 @@ ceiling that no small model reaches), in answers without reasoning:
 | Code | 75% | 95% |
 | Math | 79% | 96% |
 
-Korean has the most room: fine-tuning on it made one request [7.8% faster](training.md#results).
+Korean has the most room: fine-tuning on it made 1 to 4 requests [6 to 8% faster](training.md#results).
 
 ### Prompt lookup
 

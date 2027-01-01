@@ -65,12 +65,26 @@ ran the draft model. 95% intervals, paired by prompt:
 - **The threshold**: 0.2 is slower than 0.3 with the trained model (130.2 tok/s in Korean). Estimated from the step times, the
   original would reach 127 tok/s in Korean at 0.5, but lose 3% in English.
 - **The learning rate**: 3e-5 gave 1.7% fewer tokens per step in Korean than 1e-4 (simulated by `bench/drafts.py`).
-- **Open**: several requests at once, and `--output-vocab ko-en`. More training may give more: in validation the expected tokens
-  per step went from 2.393 to 2.539, and were still rising slowly late in the epoch.
+- **Open**: whether it beats the MTP, the server's default. More training may give more: in validation the expected tokens per step
+  went from 2.393 to 2.539, and were still rising slowly late in the epoch.
+
+With the server's settings, `--output-vocab ko-en` included, but no prefix cache (`bench/draft_speed.py models`): tok/s in Korean with
+the prompts' time, and the speed against the original. 160 tokens per answer, each prompt with two seeds, the same output:
+
+| Requests at a time | Korean, tok/s | Korean | Korean, reasoning | English | Code |
+|---|---|---|---|---|---|
+| 1 | 119.1 -> 127.9 | +7.4% (+6.3 to +8.6) | +1.7% (-0.2 to +3.8) | +3.0% (+0.6 to +5.4) | +0.1% (-1.3 to +1.4) |
+| 2 | 181.3 -> 195.2 | +7.6% (+6.4 to +8.9) | +2.0% (+0.9 to +3.2) | +1.7% (+1.6 to +1.8) | +1.2% (-1.2 to +3.7) |
+| 4 | 267.8 -> 284.1 | +6.1% (+4.6 to +7.9) | +2.3% (+0.1 to +4.7) | +0.7% (+0.2 to +1.2) | +0.3% (-2.2 to +2.9) |
+| 8 | 386.9 -> 401.7 | +3.8% (+0.2 to +8.1) | +1.8% (-1.4 to +5.1) | -0.3% (-3.7 to +3.1) | +0.2% (-6.3 to +7.1) |
+
+Outside Korean there are only 8 prompts of a kind, so 1 or 2% there are not certain. With 8 requests each has one draft verified
+per step, so the draft model matters less. To use it: `--draft dflash2 --draft-model models/dflash2-ko-lr1e-4`. The weights are not in
+git.
 
 ### Acceptance and speed
 
-Measured with made-up drafts, each right with a given probability if those before it were, and a fixed number of them verified
+`bench/draft_speed.py acceptance`: made-up drafts, each right with a given probability if those before it were, and a fixed number of them verified
 (12 prompts of all kinds, 120 tokens each; tok/s):
 
 | Verified per step | 0% right | 50% | 80% | 100% |

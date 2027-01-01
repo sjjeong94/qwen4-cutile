@@ -8,7 +8,7 @@ Only ideas of a few percent each are left.
 | Item | Effect | Evidence | Change |
 |---|---|---|---|
 | [LM head in two planes of 4 bits](#lm-head-in-two-planes) | 0.35 ms per step at most with the server's `--output-vocab ko-en`: 2% with one request (0.5 ms with `all`) | measured in part | medium |
-| The DFlash2 draft model [fine-tuned on Korean](training.md#results) | one request in Korean 7.8% faster with `--draft dflash2`, other text about the same | measured | small: to do are several requests, `--output-vocab ko-en`, and perhaps more training |
+| The DFlash2 draft model [fine-tuned on Korean](training.md#results) | Korean 6 to 8% faster than with the original for 1 to 4 requests, 4% for 8; other text about the same | measured | small: to do are a comparison with the MTP, and perhaps more training |
 | Take the desktop off this GPU | 120 to 300 MiB: up to 2.5% more expert slots, and perhaps more while it draws | estimated | none in the code |
 
 Also: [checked, and not worth doing](#checked-and-not-worth-doing).

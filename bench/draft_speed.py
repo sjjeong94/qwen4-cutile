@@ -2,11 +2,14 @@
 
     R="systemd-run --user --scope -p MemoryMax=26G uv run python bench/draft_speed.py"
     $R models models/dflash2-ko-lr1e-4 [MORE] [--requests 1 2 4 8]       # against RadixArk's, ~10 min
+    $R mtp models/dflash2-ko-lr1e-4 [--requests 1 2 4 8]                # against the MTP, ~15 min
     $R acceptance                                                       # ~5 min, needs bench/drafts.py's results
 
 models      tok/s (prompts included) for 8 prompts of a kind with so many requests at a time, settings as the server's with --draft
             dflash2 but no prefix cache, as every prompt comes more than once. The models take turns in the same engine: their
             weights are copied to the same place, so the expert cache is as large for each.
+mtp         the same for one DFlash2 model against the MTP. Each needs an engine of its own: they are started in the order MTP,
+            DFlash2, DFlash2, MTP, and the expert cache of each is as large as its memory leaves room for.
 acceptance  decoding speed of one request with made-up drafts: each right with probability q if those before it are, and a
             fixed number of them verified. The draft model runs too. The output is the one that bench/drafts.py recorded.
 
@@ -52,11 +55,11 @@ def load(model_dir, hidden_size) -> dict:
 
 
 class Runner:
-    def __init__(self, model_dir, **config):
+    def __init__(self, model_dir, draft="dflash2", **config):
         from qwen4_cutile.chat_template import ChatTemplate
         from qwen4_cutile.engine.engine import Engine, EngineConfig
         from qwen4_cutile.model.registry import tokenizer_dir
-        self.engine = Engine(EngineConfig(model_dir, draft="dflash2", prefix_cache_slots=0, **config))
+        self.engine = Engine(EngineConfig(model_dir, draft=draft, prefix_cache_slots=0, **config))
         self.template = ChatTemplate.from_file(tokenizer_dir(model_dir))
         self.engine.start()
         self.pending, forward = None, self.engine._forward
@@ -111,6 +114,41 @@ def link() -> str:
     return subprocess.check_output(["nvidia-smi", "--query-gpu=pcie.link.gen.current", "--format=csv,noheader"], text=True).strip()
 
 
+GROUPS = [("korean", "off", PROMPTS["korean"][i : i + 8]) for i in range(0, 32, 8)]
+GROUPS += [("korean, reasoning", "high", PROMPTS["korean"][:8]), ("english", "off", PROMPTS["english"]),
+           ("code", "off", PROMPTS["code"])]
+
+
+def measure(run, a, names, reps, weights=None) -> list[dict]:
+    """A row for each group of prompts, number of requests, rep and name. weights: of the draft model of each name, if they
+    take turns in this engine."""
+    rows = []
+    for rep in reps:                        # each answer once before: the first time reads n-gram rows from the disk
+        for _, effort, prompts in GROUPS:
+            run.group(prompts, effort, a.tokens, rep + 1, 8)
+    for n in a.requests:
+        for _ in range(2):                  # captures the graphs
+            run.group(PROMPTS["math"] + PROMPTS["math"][:2], "off", 60, 0, n)
+        print(f"{' / '.join(names)}: {n} at a time, PCIe Gen {link()}", flush=True)
+        for rep in reps:
+            for g, (kind, effort, prompts) in enumerate(GROUPS):
+                turns = list(range(len(names)))
+                for m in turns if (g + rep) % 2 == 0 else turns[::-1]:
+                    if weights:
+                        run.pending = weights[m]
+                        run.group(PROMPTS["math"][:1], "off", 8, 0, 1)         # (so that copying the weights is not timed)
+                    outs, seconds, counted = run.group(prompts, effort, a.tokens, rep + 1, n)
+                    rows.append({"requests": n, "set": kind, "group": g, "rep": rep, "model": names[m], "seconds": seconds,
+                                 "tokens": sum(map(len, outs)), "ids": outs, **counted})
+    return rows
+
+
+def save(rows, tag):
+    path = ROOT / "bench" / "results" / f"draft-speed-{tag}.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
 def models(a):
     hidden = json.loads((Path(a.model) / "config.json").read_text())
     hidden = hidden.get("text_config", hidden)["hidden_size"]
@@ -119,38 +157,38 @@ def models(a):
     with ProcessPoolExecutor(1, multiprocessing.get_context("spawn")) as pool:
         weights = list(pool.map(load, dirs, [hidden] * len(dirs)))
     run = Runner(a.model, output_vocab=a.output_vocab)
-    groups = [("korean", "off", PROMPTS["korean"][i : i + 8]) for i in range(0, 32, 8)]
-    groups += [("korean, reasoning", "high", PROMPTS["korean"][:8]), ("english", "off", PROMPTS["english"]),
-               ("code", "off", PROMPTS["code"])]
-    rows, path = [], ROOT / "bench" / "results" / f"draft-speed-{a.tag}.jsonl"
     try:
-        for rep in range(a.repeat):             # each answer once before: the first time reads n-gram rows from the disk
-            for name, effort, prompts in groups:
-                run.group(prompts, effort, a.tokens, rep + 1, 8)
-        for n in a.requests:
-            for _ in range(2):                  # captures the graphs
-                run.group(PROMPTS["math"] + PROMPTS["math"][:2], "off", 60, 0, n)
-            print(f"{n} at a time, PCIe Gen {link()}", flush=True)
-            for rep in range(a.repeat):
-                for g, (name, effort, prompts) in enumerate(groups):
-                    turns = list(range(len(dirs)))
-                    turns = turns if (g + rep) % 2 == 0 else turns[::-1]
-                    for m in turns:
-                        run.pending = weights[m]
-                        run.group(PROMPTS["math"][:1], "off", 8, 0, 1)         # (so that copying the weights is not timed)
-                        outs, seconds, counted = run.group(prompts, effort, a.tokens, rep + 1, n)
-                        rows.append({"requests": n, "set": name, "group": g, "rep": rep, "model": dirs[m], "seconds": seconds,
-                                     "tokens": sum(map(len, outs)), "ids": outs, **counted})
+        rows = measure(run, a, dirs, range(a.repeat), weights)
     finally:
         run.engine.shutdown()
-        path.parent.mkdir(exist_ok=True)
-        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    save(rows, a.tag)
+    report(rows)
+
+
+def one_engine(a, name, rep) -> list[dict]:
+    run = Runner(a.model, output_vocab=a.output_vocab, **({"draft": "mtp"} if name == "MTP" else {"draft_model_dir": name}))
+    try:
+        rows = measure(run, a, [name], [rep])
+        slots = run.engine.model.experts.num_slots
+        print(f"{name}: {slots} expert slots", flush=True)
+        return [{**r, "expert_slots": slots} for r in rows]
+    finally:
+        run.engine.shutdown()
+
+
+def mtp(a):
+    rows = []
+    for rep in range(a.repeat):
+        for name in ("MTP", a.dir) if rep % 2 == 0 else (a.dir, "MTP"):
+            with ProcessPoolExecutor(1, multiprocessing.get_context("spawn")) as pool:      # (its end frees the GPU)
+                rows += pool.submit(one_engine, a, name, rep).result()
+            save(rows, a.tag)
     report(rows)
 
 
 def report(rows):
     """Each model against the first one, 95% intervals over the pairs of groups of prompts."""
-    dirs = sorted(dict.fromkeys(r["model"] for r in rows), key=lambda d: not d.endswith("-Dflash2"))
+    dirs = sorted(dict.fromkeys(r["model"] for r in rows), key=lambda d: d != "MTP" and not d.endswith("-Dflash2"))
     rng = np.random.default_rng(0)
     print("\n| Requests | | tok/s | Model | tok/s | Speed | Verified per step and request | Accepted | Same output |\n"
           + "|---" * 9 + "|")
@@ -243,14 +281,18 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default=str(ROOT / "models" / "Qwen4-35B-A3B"))
     sub = p.add_subparsers(dest="command", required=True)
-    c = sub.add_parser("models")
-    c.add_argument("dirs", nargs="+", help="directories of draft models")
-    c.add_argument("--requests", type=int, nargs="+", default=[1, 2, 4, 8], help="at a time")
-    c.add_argument("--tokens", type=int, default=160, help="per answer")
-    c.add_argument("--repeat", type=int, default=2, help="with other seeds, and the models in the other order")
-    c.add_argument("--output-vocab", default="ko-en")
-    c.add_argument("--tag", default="models", help="name of the results file")
+    for name in ("models", "mtp"):
+        c = sub.add_parser(name)
+        if name == "models":
+            c.add_argument("dirs", nargs="+", help="directories of draft models")
+        else:
+            c.add_argument("dir", help="directory of the draft model")
+        c.add_argument("--requests", type=int, nargs="+", default=[1, 2, 4, 8], help="at a time")
+        c.add_argument("--tokens", type=int, default=160, help="per answer")
+        c.add_argument("--repeat", type=int, default=2, help="with other seeds, and in the other order")
+        c.add_argument("--output-vocab", default="ko-en")
+        c.add_argument("--tag", default=name, help="name of the results file")
     c = sub.add_parser("acceptance")
     c.add_argument("--tokens", type=int, default=120, help="per answer")
     a = p.parse_args()
-    {"models": models, "acceptance": acceptance}[a.command](a)
+    {"models": models, "mtp": mtp, "acceptance": acceptance}[a.command](a)

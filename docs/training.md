@@ -46,7 +46,8 @@ Measured on an RTX 5060 Ti (January 1, 2027):
 
 **Trained with `--lr 1e-4`, one request in Korean is 7.8% faster, and nothing else was measurably slower.** About 5% are from the
 model; the rest the original would probably get from a higher `DFLASH2_MIN_P` too. One epoch of 1 million tokens of answers (1,369
-prompts, mostly Korean, without reasoning; 1 in 20 for validation). The server still uses the original.
+prompts, mostly Korean, without reasoning; 1 in 20 for validation). The server drafts with the MTP by default,
+and `--draft dflash2` takes the original unless `--draft-model` names another.
 
 Decoding speed of one request on prompts that were not trained on, all with the same output (January 1, 2027; 200 tokens each,
 temperature 1, `output_vocab="all"`, no prompt lookup). The recorded drafts of each model were given to the same engine, which also
@@ -65,8 +66,8 @@ ran the draft model. 95% intervals, paired by prompt:
 - **The threshold**: 0.2 is slower than 0.3 with the trained model (130.2 tok/s in Korean). Estimated from the step times, the
   original would reach 127 tok/s in Korean at 0.5, but lose 3% in English.
 - **The learning rate**: 3e-5 gave 1.7% fewer tokens per step in Korean than 1e-4 (simulated by `bench/drafts.py`).
-- **Open**: whether it beats the MTP, the server's default. More training may give more: in validation the expected tokens per step
-  went from 2.393 to 2.539, and were still rising slowly late in the epoch.
+- **Open**: follow-up turns of a chat, see [below](#against-the-mtp). More training may give more: in validation the
+  expected tokens per step went from 2.393 to 2.539, and were still rising slowly late in the epoch.
 
 With the server's settings, `--output-vocab ko-en` included, but no prefix cache (`bench/draft_speed.py models`): tok/s in Korean with
 the prompts' time, and the speed against the original. 160 tokens per answer, each prompt with two seeds, the same output:
@@ -82,10 +83,30 @@ Outside Korean there are only 8 prompts of a kind, so 1 or 2% there are not cert
 per step, so the draft model matters less. To use it: `--draft dflash2 --draft-model models/dflash2-ko-lr1e-4`. The weights are not in
 git.
 
+### Against the MTP
+
+**Faster than the MTP with 1 or 2 requests, the same with 4, slower with 8**, so the MTP stays the server's default. Measured by
+`bench/draft_speed.py mtp` with the same prompts and settings as the table above, each engine started twice, the same output
+(January 1, 2027). Speed of the model trained with 1e-4 against the MTP:
+
+| Requests at a time | Korean, tok/s | Korean | Korean, reasoning | English | Code |
+|---|---|---|---|---|---|
+| 1 | 125.3 -> 128.7 | +2.7% (+1.2 to +4.6) | +7.0% (+3.6 to +10.6) | +8.9% (+8.4 to +9.4) | +20.4% (+17.5 to +23.4) |
+| 2 | 192.6 -> 195.6 | +1.6% (+0.5 to +2.9) | +4.9% (+1.8 to +8.3) | +5.4% (+5.2 to +5.6) | +9.3% (+8.2 to +10.4) |
+| 4 | 287.1 -> 283.4 | -1.3% (-2.4 to -0.2) | +0.5% (-2.0 to +3.1) | +0.9% (+0.7 to +1.0) | -0.3% (-0.8 to +0.3) |
+| 8 | 414.4 -> 397.6 | -4.1% (-4.9 to -3.2) | -1.9% (-4.6 to +0.9) | -2.5% (-3.4 to -1.6) | +0.4% (-0.1 to +0.8) |
+
+- **Korean** is where the training decides: the original has 119.1 tok/s with one request (from the table above, another run), less
+  than the MTP.
+- **With 8 requests** each has one draft verified per step, so a block of 7 is of no use, and there are 149 expert slots less
+  (8,131 and 8,280).
+- **Not measured: follow-up turns of a chat.** The prefix cache was off. After a hit in it the draft model knows only the tokens
+  since then, which can lower its acceptance.
+
 ### Acceptance and speed
 
-`bench/draft_speed.py acceptance`: made-up drafts, each right with a given probability if those before it were, and a fixed number of them verified
-(12 prompts of all kinds, 120 tokens each; tok/s):
+`bench/draft_speed.py acceptance`: made-up drafts, each right with a given probability if those before it were, and a fixed
+number of them verified (12 prompts of all kinds, 120 tokens each; tok/s):
 
 | Verified per step | 0% right | 50% | 80% | 100% |
 |---|---|---|---|---|

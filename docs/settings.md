@@ -39,6 +39,7 @@ The defaults favor quality and one to a few requests. `uv run qwen4-cutile --hel
 | `--gpu-memory-utilization 0.5` | other programs need GPU memory: the server uses at most this share of it | the same output, [slower](memory.md#less-gpu-memory): 1 request 77 instead of 135 tok/s |
 | `--no-vision` | there are never images | they are refused; 0.9 GB less RAM |
 | `--max-image-tokens 1024` | images should take less time and context | details smaller than about 1 megapixel shows are lost |
+| `--ngram-dtype bf16` | quality matters more than the first token of new prompts, or 11.5 GB of disk are missing | rows that are not in the page cache take [longer](memory.md#n-gram-table-in-int4): 0.24 s more for 2,048 tokens |
 | `SERVE_QWEN4_DENSE_INT4=gdn,attn,shared,head` | throughput with many requests matters most | [quality](memory.md#dense-weights-in-int4) |
 
 `--weight-dtype w8a8` is the default. `int8` keeps [bf16 activations](prefill.md#int8-activations) in prefill.

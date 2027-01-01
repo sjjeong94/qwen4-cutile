@@ -85,6 +85,9 @@ def main(argv=None):
                    help="full-attention KV cache storage (fp8: e4m3, 1.8 times the tokens; nvfp4: 4 bits, 2.6 times)")
     p.add_argument("--gdn-state-dtype", choices=["bf16", "f32"], default="bf16",
                    help="storage of the DeltaNet recurrent state (f32: exact as computed, twice the memory)")
+    p.add_argument("--ngram-dtype", choices=["int4", "bf16"], default="int4",
+                   help="n-gram table: a 4-bit copy, read faster from the disk (11.5 GB there, made at the first start), or bf16, "
+                        "the checkpoint's")
     p.add_argument("--draft-head", choices=["auto", "subset", "int4", "int8", "model"], default="auto",
                    help="LM head for MTP drafts: the rows of 64K common tokens (auto; drafts are verified, so the output "
                         "stays the same), a 4-bit copy of all rows, an int8 copy (bf16 weights only) or the "
@@ -113,7 +116,7 @@ def main(argv=None):
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
         spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head, output_vocab=args.output_vocab,
         gdn_state_dtype=args.gdn_state_dtype, kv_cache_dtype=args.kv_cache_dtype,
-        weight_dtype=args.weight_dtype))
+        weight_dtype=args.weight_dtype, ngram_dtype=args.ngram_dtype))
     engine.start()
     name = args.served_model_name or Path(args.model).resolve().name
     defaults = generation_defaults(args.model) if args.generation_config == "auto" else {}

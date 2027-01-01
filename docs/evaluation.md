@@ -116,6 +116,16 @@ An answer has 3,570 tokens on average, and half of them have less than about 500
 at once, at 279 tok/s, with 45 preemptions. The 20 questions of a trial on 2026-12-30, with at most 32,768 tokens, had 18 right
 in both runs.
 
+### N-gram table in int4
+
+**71.3 instead of 72.8% of 2,000 questions** with the int4 table, the default since, against `--ngram-dtype bf16` ([what it is](memory.md#n-gram-table-in-int4)): 112 better, 141
+worse, a difference of -1.5 points (95% interval: -3.0 to +0.1, p = 0.08). It may be chance, but a loss of up to 3 points is not ruled out.
+
+The other results on this page are with the bf16 table.
+
+2027-01-01, commit 96681f4 with the int4 table added. Reasoning off, at most 4,096 tokens per answer, so the scores cannot be compared with
+the one above. The set was extended after the first 500 questions (76.4 and 73.2%); the 1,500 new ones alone have 71.5 and 70.7% (p = 0.37).
+
 ### Broken Korean
 
 - **Endless repetition**: 4 of the 5 answers that were cut off fall into repeating one piece of text during the reasoning, such as

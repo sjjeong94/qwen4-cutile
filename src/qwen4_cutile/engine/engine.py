@@ -75,6 +75,8 @@ class EngineConfig:
     weight_dtype: str = "w8a8"             # linear layers: w8a8 (int8 weights and activations), int8 (weight-only) or bf16
     kv_cache_dtype: str = "bf16"           # full-attention KV cache: bf16, fp8 (e4m3) or nvfp4 (4 bits)
     gdn_state_dtype: str = "bf16"          # DeltaNet recurrent state storage: bf16 (half memory) or f32
+    ngram_dtype: str = "int4"              # n-gram table: int4 (a copy of 11.5 GB on the disk, made at the first start:
+                                           # model/ngram_table.py) or bf16 (the checkpoint's)
     draft_head: str = "auto"               # LM head for MTP draft logits: "subset" (the rows of 64K common tokens,
                                            # see draft_head.py; Qwen4's "auto"), "int4" (a 4-bit copy, half the bytes
                                            # of int8), "int8" (a copy, for bf16 weights), "model" (its own) or
@@ -218,7 +220,7 @@ class Engine:
             log.info("output vocabulary %s: %d of %d tokens", c.output_vocab, len(self.output_vocab.ids),
                      self.model_cfg.vocab_size)
         self.model = self.model_cls(self.model_dir, self.model_cfg, load_mtp=self._mtp,
-                                    weight_dtype=c.weight_dtype, **extra)
+                                    weight_dtype=c.weight_dtype, ngram_dtype=c.ngram_dtype, **extra)
         c.speculative = c.speculative and (self.model.has_mtp or self.model.draft is not None)
         mc = self.model_cfg
         if c.vision:

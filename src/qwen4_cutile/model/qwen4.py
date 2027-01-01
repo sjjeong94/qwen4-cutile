@@ -50,6 +50,7 @@ from qwen4_cutile.kernels.common import pad16
 from qwen4_cutile.kernels.gemm import A8_ROWS, G4, GROUP, Q4Weight, QAct, QWeight, matmul, matmul_silu_mul, quantize_act
 from qwen4_cutile.model.config import Qwen4Config
 from qwen4_cutile.model.batch import PREFILL_BQ, ForwardBatch, StepResult, select_rows
+from qwen4_cutile.model import ngram_table
 from qwen4_cutile.model.dflash2 import DFlash2
 from qwen4_cutile.runtime import device as dev
 from qwen4_cutile.runtime.safetensors_io import SafetensorsDir, bf16_to_f32, f32_to_bf16
@@ -95,10 +96,9 @@ def expert_cache_dir(model_dir) -> Path:
 
 
 def _cache_meta(cfg: Qwen4Config, model_dir) -> dict:
-    shards = sorted(Path(model_dir).glob("*.safetensors"))
     return {"version": CACHE_VERSION, "mse_steps": Q.MSE_STEPS, "group": G4,
             "shapes": {k: [cfg.num_hidden_layers, cfg.num_experts, *v] for k, v in expert_shapes(cfg).items()},
-            "source": [[f.name, f.stat().st_size, int(f.stat().st_mtime)] for f in shards]}
+            "source": ngram_table.source_files(model_dir)}
 
 
 def build_expert_cache(cfg: Qwen4Config, model_dir, st: SafetensorsDir | None = None, mtp: bool = False) -> Path:
@@ -843,11 +843,12 @@ class ExpertStore:
 
 class Weights:
     def __init__(self, cfg: Qwen4Config, model_dir, weight_dtype: str = "int8", keep_bf16=(), int4=(),
-                 load_mtp: bool = False, output_ids=None):
+                 load_mtp: bool = False, output_ids=None, ngram_dtype: str = "bf16"):
         """output_ids: tokens whose rows the LM head has (default: all). weight_dtype: dense layers in int8 (weight-only, bf16 activations), "w8a8" (int8, and int8
         activations in prefill steps, gemm.A8_ROWS, and for the experts' gate and up in decode) or bf16. Routers, norms and the PLE projections
         stay bf16."""
         assert weight_dtype in ("bf16", "int8", "w8a8"), weight_dtype
+        assert ngram_dtype in ("bf16", "int4"), ngram_dtype
         st = self.st = SafetensorsDir(model_dir)
         keep_bf16 = set(keep_bf16) | set(filter(None, os.environ.get("SERVE_QWEN4_KEEP_BF16", "").split(",")))
         a8 = weight_dtype == "w8a8"
@@ -922,7 +923,7 @@ class Weights:
             p = f"layers.{i}."
             L = block(p, kind)
             if i in cfg.ple_layers:
-                L["ple"] = self._ple(cfg, st, p + "ple.", raw, up, self.rows)
+                L["ple"] = self._ple(cfg, st, p + "ple.", raw, up, self.rows, model_dir if ngram_dtype == "int4" else None)
             self.layers.append(L)
         self.mtp = None
         if load_mtp:
@@ -937,13 +938,20 @@ class Weights:
         dev.sync()
 
     @staticmethod
-    def _ple(cfg, st, p, raw, up, rows):
+    def _ple(cfg, st, p, raw, up, rows, pack_from=None):
+        """pack_from: the model's directory, to read the n-gram rows from the int4 copy of its table."""
         # dilated causal conv (kernel K, dilation ngram_size) as a plain one with zero taps between
         K, dil = cfg.ple_conv_kernel_size, cfg.ngram_size
         w = raw(p + "conv1d.weight")[:, 0, :]  # [C, K] bf16 bits
         wt = np.zeros(((K - 1) * dil + 1, w.shape[0]), np.uint16)
         wt[::dil] = w.T
         e = p + "ple_embedding."
+        names = [f"{PREFIX}{e}ngram_embedding.shard_{k}.weight" for k in range(cfg.split_ngram_parts)]
+        if pack_from is None:
+            tables = [rows.table(st, n) for n in names]
+        else:
+            fd, n = rows.open(ngram_table.build(pack_from, st, names)), st.shape(names[0])[0]
+            tables = [(fd, k * n * ngram_table.ROW_BYTES, ngram_table.ROW_BYTES, n) for k in range(len(names))]
         return {"key": up(p + "key_proj.weight"), "value": up(p + "value_proj.weight"),
                 "norm_key": up(p + "norm_key.weight"), "norm_query": up(p + "norm_query.weight"),
                 "norm_conv": up(p + "norm_conv.weight"), "conv_wt": DT.from_numpy(wt, "bf16"),
@@ -951,8 +959,7 @@ class Weights:
                 "sizes": raw(e + "ngram_heads_vocab_sizes").astype(np.int64),
                 "offs": raw(e + "ngram_heads_offsets").astype(np.int64),
                 "shards": [raw(f"{e}ngram_embedding.shard_{k}.weight") for k in range(cfg.split_ngram_parts)],
-                "tables": [rows.table(st, PREFIX + f"{e}ngram_embedding.shard_{k}.weight")
-                           for k in range(cfg.split_ngram_parts)]}
+                "tables": tables, "packed": pack_from is not None}
 
 
 class RowReader:
@@ -971,12 +978,15 @@ class RowReader:
     def table(self, st: SafetensorsDir, name: str):
         """(fd, data offset, row bytes, rows) of a 2-D tensor."""
         path, off = st.location(name)
+        rows, width = st.shape(name)
+        return self.open(path), off, width * 2, rows   # bf16
+
+    def open(self, path) -> int:
         if path not in self.fds:
             fd = os.open(path, os.O_RDONLY)
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
             self.fds[path] = fd
-        rows, width = st.shape(name)
-        return self.fds[path], off, width * 2, rows   # bf16
+        return self.fds[path]
 
     def read(self, jobs: list, out: np.ndarray):
         """jobs: [(table, row indices, output rows)]; out: [n, row bytes] uint8."""
@@ -1271,7 +1281,8 @@ class Qwen4Model:
     def __init__(self, model_dir, cfg: Qwen4Config | None = None, load_mtp: bool = False,
                  weight_dtype: str = "int8", reserve_bytes: int | None = None, shared_slots: int = 0,
                  work_bytes: int = 0, margin_bytes: int = 0, limit_bytes: int | None = None,
-                 more_shared: tuple[int, int] = (0, 0), states: tuple[int, int] = (0, 0), output_ids=None, draft_dir=None):
+                 more_shared: tuple[int, int] = (0, 0), states: tuple[int, int] = (0, 0), output_ids=None, draft_dir=None,
+                 ngram_dtype: str = "bf16"):
         """reserve_bytes: GPU memory to leave free for the KV cache, state slots and activations after
         the dense weights; the expert cache takes the rest. Default: SERVE_QWEN4_RESERVE_GB or 3 GiB.
         shared_slots: expert slots whose memory is also KV blocks (Qwen4Cache's experts=). more_shared: up to so many if the
@@ -1280,11 +1291,12 @@ class Qwen4Model:
         work_bytes: memory in the expert cache that prefill steps use for temporaries (see workspace).
         margin_bytes, limit_bytes: what of the GPU memory the process may use, reserve included (dev.free_memory).
         output_ids: the tokens that logits have columns for, in this order (default: all; see engine/output_vocab.py).
-        draft_dir: of a DFlash2 draft model (model/dflash2.py)."""
+        draft_dir: of a DFlash2 draft model (model/dflash2.py).
+        ngram_dtype: of the n-gram table: bf16, in the checkpoint, or int4, a copy (model/ngram_table.py)."""
         dev.init()
         self.cfg = c = cfg or Qwen4Config.from_model_dir(model_dir)
         t = time.perf_counter()
-        self.w = Weights(c, model_dir, weight_dtype, load_mtp=load_mtp, output_ids=output_ids)
+        self.w = Weights(c, model_dir, weight_dtype, load_mtp=load_mtp, output_ids=output_ids, ngram_dtype=ngram_dtype)
         if draft_dir is not None:
             self.draft = DFlash2(draft_dir, self.w.embed, c.hidden_size)
         self.a8 = weight_dtype == "w8a8"
@@ -1460,13 +1472,15 @@ class Qwen4Model:
         n_rows, width = P["shards"][0].shape
         uniq, inv = np.unique(ids.reshape(-1), return_inverse=True)
         shard, row = np.divmod(uniq, n_rows)
-        got = np.empty((len(uniq), width * 2), np.uint8)
+        packed = P.get("packed", False)           # int4 (ngram_table.py)
+        got = np.empty((len(uniq), ngram_table.ROW_BYTES if packed else width * 2), np.uint8)
         jobs = []
         for s in np.unique(shard):
             m = np.nonzero(shard == s)[0]
             jobs.append((P["tables"][s], row[m], m))
         self.w.rows.read(jobs, got)
-        return got.view(np.uint16)[inv].reshape(ids.shape[0], -1)
+        got = ngram_table.unpack(got) if packed else got.view(np.uint16)
+        return got[inv].reshape(ids.shape[0], -1)
 
     # ---- blocks
     def _hc_mix(self, hcw, hn: DT, T: int, nT: int, inj: DT | None) -> DT:

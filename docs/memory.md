@@ -6,7 +6,7 @@ Where the model's 113.6 GB are, and how as many experts as possible get onto a G
 - [Weight placement and quantization](#weight-placement-and-quantization): int8, int4, and what lower precision costs
 - [Expert cache](#expert-cache): reading misses, which experts are in it, and bookkeeping
 - [Memory for more experts](#memory-for-more-experts): what gives way to experts while it is not needed
-- [N-gram rows](#n-gram-rows): reading the 41 GB table from the disk
+- [N-gram rows](#n-gram-rows): reading the 41 GB table from the disk, and its 4-bit copy
 
 ## Weight placement and quantization
 
@@ -330,7 +330,8 @@ size, so there are fewer experts on the GPU and more reads over PCIe. The host s
 
 Code: `RowReader`, `read_ahead`, `_ngram_lookup` in `model/qwen4.py`.
 
-Every token needs 16 rows of 256 bytes from the 41 GB n-gram table, at effectively random positions.
+Every token needs 16 rows of the n-gram table, at effectively random positions: 256 bytes each of 41 GB in bf16, 72 of 11.5 GB in the
+[int4 copy](#n-gram-table-in-int4). The times up to there are with bf16.
 
 - **Reading without page faults.** Through a memory map each row was a page fault that also read 128 KB
   ahead, about 0.3 ms per row. `RowReader` turns readahead off, asks the kernel for all rows at once
@@ -349,3 +350,22 @@ Every token needs 16 rows of 256 bytes from the 41 GB n-gram table, at effective
   different next step falls back to a normal read.
 
 One request with MTP, rows on disk: 112 -> 119 tok/s; in the page cache: 117 -> 121 tok/s.
+
+### N-gram table in int4
+
+Code: `model/ngram_table.py`. On by default; `--ngram-dtype bf16` reads the checkpoint's table.
+
+The first start makes a 4-bit copy of the table in `~/.cache/serve/<model>-ngram-int4` (or `SERVE_QWEN4_NGRAM_CACHE`), in about 3
+minutes: 11.5 GB, next to the checkpoint's 41. A row is 72 bytes instead of 256: 128 codes and a bf16 scale for each 32 of them, chosen
+like the experts' scales. The relative error is 9.2%. The host turns the rows back into bf16.
+
+| Rows of | bf16: disk / page cache | int4: disk / page cache |
+|---|---|---|
+| 1 token | 0.47 / 0.05 ms | 0.28 / 0.07 ms |
+| 2,048 tokens | 554 / 42 ms | 316 / 47 ms |
+
+(Random rows, nothing of either file in the page cache before.) So the rows of a new 2,048-token prompt come 0.24 s sooner; the time to the
+first token was not measured with cold rows. With the rows in the page cache the speed is the same.
+
+It may cost some quality: KMMLU 71.3 instead of 72.8% right ([evaluation.md](evaluation.md#n-gram-table-in-int4)), which
+may be chance.

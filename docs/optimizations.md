@@ -15,7 +15,7 @@ Qwen4-35B-A3B is 113.6 GB in bf16. The GPU has 16 GB.
 |---|---|---|
 | Dense weights (attention, DeltaNet, hyper-connections, shared experts, LM head) | all of it, 2.4 GB in int8 | GPU |
 | 10,240 routed experts (40 layers x 256), plus 256 of the MTP layer | 8 per layer, 0.52 GB in int4 | GPU cache + pinned host memory |
-| Hashed n-gram table, 41 GB | 16 rows of 256 bytes | disk (checkpoint file) |
+| Hashed n-gram table, 41 GB | 16 rows, 72 bytes each in int4 | disk (an int4 copy of 11.5 GB) |
 | Token embedding | 1 row | host (memory-mapped checkpoint) |
 
 Three resources limit speed, and each optimization targets one of them:
@@ -49,6 +49,7 @@ Details: [memory.md](memory.md)
 | [The same rows for every expert](memory.md#grouping-by-expert) | decode | 1 request: 134.5 -> 139.4 tok/s; 8 requests: 301 -> 306 |
 | [Popular experts while nothing runs](memory.md#popular-experts-while-nothing-runs) | short prompts | prompts of 100 tokens: 77 -> 75 ms to the first token |
 | [N-gram rows read ahead](memory.md#n-gram-rows) | prefill, 1 request | 8K prompt: 5.0 -> 4.3 s; decode +3% to +6% |
+| [N-gram table in int4](memory.md#n-gram-table-in-int4) | new prompts | rows of 2,048 tokens from the disk: 0.55 -> 0.32 s |
 
 ### Decode
 
@@ -128,4 +129,5 @@ Candidates for further work, from profiles taken along the way:
 - **PCIe itself**: the GPU can do 5.0 x8, but this board's slot is 4.0. On a board with 5.0 every miss would cost half.
 - **Prefill**: the GEMMs take about half of a chunk's GPU time, attention and key selection a tenth at 28K tokens of
   context and a sixth at 118K. Short prompts still wait mostly for PCIe: fewer or smaller misses are what would help
-  them. N-gram rows that are not in the page cache yet cost more: 2,048 tokens take 0.80 instead of 0.46 s.
+  them. N-gram rows that are not in the page cache yet cost more: 2,048 tokens took 0.80 instead of 0.46 s with the bf16 table;
+  reading them takes 0.24 s less [in int4](memory.md#n-gram-table-in-int4).

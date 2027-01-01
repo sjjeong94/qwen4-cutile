@@ -3,6 +3,16 @@
 Measured with [`bench/eval.py`](../bench/eval.py) through the server, to see whether the quantization and the other
 approximations of this server cost the model any of its ability, and what it is weak at.
 
+| Set | Right | 95% interval | Model card |
+|---|---|---|---|
+| [GPQA Diamond](#gpqa-diamond) | 87.9% of 198 | 82.6 to 91.7 | 86.9 |
+| [LiveCodeBench](#programming), newest problems | 65.1% of 175 | 57.8 to 71.8 | not the same problems |
+| [KMMLU](#korean) | 82.0% of 500 | 78.4 to 85.1 | not compared |
+| [MMMU-Pro](#pictures) | 73.2% of 500 | 69.2 to 76.9 | none |
+
+There is no sign of a large loss on GPQA, the only set with a score to compare with. Known weakness: [broken Korean](#broken-korean) in
+some long answers. Also: [what is not measured yet](#not-measured-yet) and [how to run it](#running-it).
+
 ## GPQA Diamond
 
 **87.9%: 174 of 198 questions** (95% interval: 82.6 to 91.7), with at most 62,720 tokens per answer. The model card has 86.9,

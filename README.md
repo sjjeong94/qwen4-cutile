@@ -34,19 +34,19 @@ uv run python scripts/chat_cli.py --prompt "What is in this picture?" --image ph
 ```
 
 An image takes a token of the context per 32 x 32 pixels, at most 4,096 of them: larger ones are scaled down
-([details](docs/optimizations.md#9-images)).
+([details](docs/images.md)).
 
 Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`. Run
 `uv run qwen4-cutile --help` for the server options.
 
 The server puts out only Korean, English, code and symbols: the LM head has no rows for other languages, so the model cannot
 answer in Chinese or slip into it. Prompts may be in any language. `--output-vocab all` allows every language
-([details](docs/optimizations.md#output-vocabulary)).
+([details](docs/decode.md#output-vocabulary)).
 
-Supported: text and image input, streaming, tool calls, reasoning, logprobs, speculative decoding (MTP or, with `--draft dflash2`, [a draft model](docs/optimizations.md#a-draft-model-dflash2), and copies from
+Supported: text and image input, streaming, tool calls, reasoning, logprobs, speculative decoding (MTP or, with `--draft dflash2`, [a draft model](docs/speculative-decoding.md#dflash2), and copies from
 the prompt), prefix caching, 32K context by default (tested up to 128K with
 `--max-model-len 131072`, and up to 512K with `--kv-offload` as well, see
-[Contexts beyond the GPU](docs/optimizations.md#contexts-beyond-the-gpu)). Not supported: video and audio.
+[Contexts beyond the GPU](docs/long-contexts.md#contexts-beyond-the-gpu)). Not supported: video and audio.
 
 ## Performance (RTX 5060 Ti 16 GB)
 
@@ -60,9 +60,8 @@ the prompt), prefix caching, 32K context by default (tested up to 128K with
 - With at most 8 GB of the GPU's memory (`--gpu-memory-utilization 0.5`): the same output, ~77 tok/s for one request,
   and 0.9 s to the first token for 1,000 tokens
 
-How it gets there, the settings that trade quality or latency for speed, and what did not work:
-[docs/optimizations.md](docs/optimizations.md). The GPU runtime APIs in use:
-[docs/runtime.md](docs/runtime.md).
+How it gets there: [docs/optimizations.md](docs/optimizations.md). The settings that trade quality or latency for speed:
+[docs/settings.md](docs/settings.md). All documents: [docs/](docs/README.md).
 
 ## Tests
 
@@ -90,7 +89,7 @@ systemd-run --user --scope -p MemoryMax=26G uv run python bench/profile_decode.p
 ```
 
 `bench/run.py` measures time to first token and decode speed on fixed prompts and compares them, and the
-output tokens, with `bench/baseline.json`. `bench/serving.py` does the same for what the prefix cache and the scheduler
+output tokens, with `bench/baseline.json` ([what to check first](docs/measuring.md#before-measuring)). `bench/serving.py` does the same for what the prefix cache and the scheduler
 are for: questions about documents, long chats in turns, and streams while a prompt is computed
 (`bench/baseline_serving.json`). `--check` fails if a speed is more than
 10% lower or tokens changed.

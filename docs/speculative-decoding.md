@@ -204,12 +204,15 @@ without a neural network. While one request runs, it takes the place of [prompt 
 - **N-gram rows are read once**, for the tokens it expects, while the GPU drafts. They are read again only if other tokens are drafted.
 - **With more requests** the engine drafts as without it: the thresholds were measured for one.
 
-| One request, greedy, 56 prompts in turns in one engine | Without | With | Speed (95% interval) |
+| Greedy, in turns in one engine | Without | With | Speed (95% interval) |
 |---|---|---|---|
-| MTP | 174 tok/s | 187 tok/s | 1.086 (1.070 to 1.105) |
-| DFlash2 | 193 tok/s | 199 tok/s | 1.048 (1.034 to 1.064) |
+| One request, MTP, 70 prompts | 172.8 tok/s | 187.2 tok/s | 1.092 (1.080 to 1.104) |
+| One request, DFlash2, 70 prompts | 197.1 tok/s | 203.7 tok/s | 1.042 (1.031 to 1.053) |
+| 8 requests, MTP | 341.7 tok/s | 345.5 tok/s | 1.01 |
+| 8 requests, DFlash2 | 331.0 tok/s | 338.5 tok/s | 1.02 |
 
-Most in JSON (20% and 11%), least in prose (4% and 0%). Measured with a prototype that gives the same drafts.
+Most in JSON (15% and 9%), least in prose (6% and 0%). The output tokens were the same for all 70 prompts, and for 14 others at
+temperature 1. Measured with `eval/compare_qwen4_cutile.py` in hl-drafter.
 
 It needs the Python package and a table file, neither of which is published yet. In hl-drafter's directory, `hl fit` and `hl guide` make the
 file, and this makes and installs the package:

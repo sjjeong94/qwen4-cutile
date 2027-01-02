@@ -69,6 +69,7 @@ class Request:
     drafts: list = field(default_factory=list)   # guesses at the tokens after the last one (Engine._draft)
     verify: int = 0                 # drafts verified this step: tokens [last, *drafts[:verify]]
     lookup: object = None           # PromptLookup over the tokens
+    hl: object = None               # hl-drafter's session over the tokens
     copy_slot: int = -1             # state slot with a copy of the state at copy_pos, if Engine.copies says so
     copy_pos: int = 0
     _keys: list[int] = field(default_factory=list)

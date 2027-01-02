@@ -78,6 +78,9 @@ def main(argv=None):
                    help="use more than 1 draft only while at most this many requests are running")
     p.add_argument("--no-prompt-lookup", action="store_true",
                    help="do not draft tokens by copying from the request's own text")
+    p.add_argument("--hl-tables", default=None, metavar="FILE",
+                   help="draft with hl-drafter too while one request runs, with this table file: 5 to 9%% faster (needs its Python "
+                        "package, see docs/speculative-decoding.md)")
     p.add_argument("--weight-dtype", choices=["w8a8", "int8", "bf16"], default="w8a8",
                    help="linear layers (int8: weights with a scale per output row and 128 inputs, half the memory; "
                         "w8a8: also int8 activations in prefill and for some of decode, which makes it faster)")
@@ -113,6 +116,7 @@ def main(argv=None):
         prefix_cache_slots=args.prefix_cache_slots, prefix_cache_ram=args.prefix_cache_ram,
         cache_answers=not args.no_answer_cache, vision=not args.no_vision, max_image_tokens=args.max_image_tokens,
         speculative=not args.no_speculative, draft=args.draft, draft_model_dir=args.draft_model, prompt_lookup=not args.no_prompt_lookup,
+        hl_tables=args.hl_tables,
         spec_max_batch=args.spec_max_batch, num_spec_tokens=args.num_spec_tokens,
         spec2_max_batch=args.spec2_max_batch, draft_head=args.draft_head, output_vocab=args.output_vocab,
         gdn_state_dtype=args.gdn_state_dtype, kv_cache_dtype=args.kv_cache_dtype,

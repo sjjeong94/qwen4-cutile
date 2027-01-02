@@ -16,6 +16,7 @@ from tokenizers import Tokenizer
 
 from qwen4_cutile.engine.detokenizer import IncrementalDetokenizer
 from qwen4_cutile.engine.draft_head import SUBSET_TOKENS, SubsetHead, first_rows, select_tokens, take_rows
+from qwen4_cutile.engine.hl import HLDrafter
 from qwen4_cutile.engine.output_vocab import OutputVocab
 from qwen4_cutile.engine.memory import fit_max_model_len, kv_room_hints
 from qwen4_cutile.engine.prefix_cache import (BlockPool, HostBlocks, LendingPool, PrefixCache, TieredPool,
@@ -68,6 +69,8 @@ class EngineConfig:
                                            # fewer when it is unsure (Engine.DRAFT_MIN_P) or many requests run (MAX_DRAFTS)
     spec2_max_batch: int = 8               # more than 1 draft only while at most this many requests run
     prompt_lookup: bool = True             # also draft copies of the request's own text (needs speculative)
+    hl_tables: str | Path | None = None    # with one request running, draft with hl-drafter too, in place of these copies
+                                           # (engine/hl.py): its table file
     cache_answers: bool = True             # the prefix cache also keeps the state at the end of answers, as decoding
                                            # left it: the next turn starts from there, not from the prompt's end
     vision: bool = True                    # load the vision encoder (0.9 GB of host memory), if the checkpoint has one
@@ -86,6 +89,8 @@ class EngineConfig:
 
 
 class Engine:
+    hl: HLDrafter | None = None
+
     def __init__(self, config: EngineConfig):
         self.config = config
         if not 0 < config.long_prompt_share <= 1:
@@ -231,6 +236,8 @@ class Engine:
             c.num_kv_blocks = self.model.experts.shared
         dev.trim()   # load-time temporaries, see dev.trim
         self.draft_head = self._make_draft_head(slot_bytes) if c.speculative else None
+        if c.speculative and c.hl_tables:
+            self.hl = HLDrafter(c.hl_tables, self.model_dir, c.draft)
         if c.num_kv_blocks is None:
             c.num_kv_blocks = min(max(16, int(self._kv_budget(slot_bytes) // block_bytes)),
                                   c.max_num_seqs * -(-c.max_model_len // c.block_size))
@@ -1143,6 +1150,40 @@ class Engine:
             out[r.id] = r.lookup.draft(room)
         return out
 
+    def _uses_hl(self, reqs: list[Request]) -> bool:
+        """Does hl-drafter draft along? Only for a request that runs alone: its thresholds are measured for that."""
+        return self.hl is not None and len(reqs) == 1 and self._num_active() == 1 and self._max_drafts() > 0
+
+    def _read_for(self, req: Request, drafts: list[int], read: list[int] | None = None, guess: bool = True) -> list[int]:
+        """_read_ahead for drafts of hl-drafter, and for its guess at what follows them, unless that begins with what was
+        read before (`read`): other tokens make the model read all of them again. Returns what is read."""
+        if read is not None and read[: len(drafts)] == drafts:
+            return read
+        read = self.hl.guess(req, drafts) if guess else drafts
+        self._read_ahead([req], {req.id: read})
+        return read
+
+    def _draft_hl(self, req: Request, mres, row: int, head, head_ids):
+        """The rest of _draft for one request, with hl-drafter: it may end the passes of the MTP earlier, and the drafts are
+        the likelier ones of both."""
+        tokens, probs, read = [], [], None
+        most = min(self._max_drafts(), len(self.DRAFT_MIN_P))
+        while True:
+            read = self._read_for(req, tokens, read)
+            d, p = self._greedy_p(mres.logits, 1, head_ids)[0]
+            tokens.append(d)
+            probs.append(p)
+            k = len(tokens)
+            # (the block as in _draft)
+            if k >= most or self.hl.enough(req, tokens, probs) or not self._grow(req, req.num_cached + k):
+                break
+            mb = ForwardBatch([self._seq(req, tokens[-1:], req.num_cached + k - 1, decode=True, logit_rows=1)],
+                              self.config.block_size)
+            mres = self.model.mtp_step(mb, self.cache, mres.hidden, _padded([row], np.int32, mb.padded_tokens), head)
+            row = 0
+        req.drafts = self.hl.combine(req, tokens, probs, self._room())
+        self._read_for(req, req.drafts, read, guess=False)
+
     def _head_for(self, reqs: list[Request]):
         """(LM head to draft with, token ids of its rows), None for the model's own head / all tokens."""
         h = self.draft_head
@@ -1202,6 +1243,8 @@ class Engine:
         self.model.experts.maintain()     # here because this thread would only wait for the MTP pass
         if not need:
             return
+        if self._uses_hl(need):
+            return self._draft_hl(need[0], mres, last[0], head, head_ids)
         prob = [1.0] * len(need)
         copies, least = self._copies(need), self.DRAFT_MIN_P
         if self._num_active() > getattr(self.model, "draft_requests", 99):
@@ -1281,9 +1324,18 @@ class Engine:
         most = min(most, self.model_cls.decode_tokens // len(need) - 1)     # (more than are active, after a step with prompts)
         head, ids = self._head_for(need)
         started = d.start([(*self._contexts[r.id][:2], r.num_cached, r.output_ids[-1]) for r in need], most, self._full(head), ids)
-        copies = self._copies(need)
-        self._read_ahead(need, copies)
+        hl = self._uses_hl(need)
+        if hl:
+            read = self._read_for(need[0], [])
+        else:
+            copies = self._copies(need)
+            self._read_ahead(need, copies)
         self.model.experts.maintain()       # (as in _draft: this thread would only wait)
+        if hl:
+            tokens, probs = d.finish(started)[0]
+            need[0].drafts = self.hl.combine(need[0], [int(t) for t in tokens], [float(p) for p in probs], self._room())
+            self._read_for(need[0], need[0].drafts, read, guess=False)
+            return
         for r, (tokens, probs) in zip(need, d.finish(started)):
             copy = copies.get(r.id)
             if copy and copy[0] == tokens[0]:

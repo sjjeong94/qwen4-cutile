@@ -10,6 +10,7 @@ not the output. They come from the checkpoint's MTP layer or from a draft model,
 | [DFlash2](#dflash2), a model of its own | 1 or 2 requests, most of all code and math | `--draft dflash2` |
 | - [fine-tuned on Korean](training.md#results) | the same, in Korean as well | `--draft-model` |
 | [Copies of the request's own text](#prompt-lookup) | editing and correcting text, with either of them | on; off with `--no-prompt-lookup` |
+| [hl-drafter](#hl-drafter), counts of what the model has put out before | one request, with either of them | `--hl-tables` |
 
 ## MTP
 
@@ -189,6 +190,34 @@ as [fit](#several-requests), 15 for one request and 7 for each of two, or half o
 
 Renaming in a file of 4,500 tokens: 202 -> 481 tok/s (without any drafts 91). Renaming at temperature 1: 208 -> 501.
 Renaming and correcting a text at the same time: 290 -> 455; with two plain questions next to them: 239 -> 247.
+
+## hl-drafter
+
+Code: `engine/hl.py`, `_uses_hl`, `_draft_hl` and `_draft_block` in `engine/engine.py`. Off unless `--hl-tables` names its table file.
+
+[hl-drafter](https://github.com/sjjeong94/hl-drafter) drafts from counts of the model's recorded outputs and from the request's own text,
+without a neural network. While one request runs, it takes the place of [prompt lookup](#prompt-lookup):
+
+- **The likelier token wins.** For each place, counted rates say how often the MTP (or DFlash2) and hl-drafter are right when they
+  give these probabilities. Where the two part, hl-drafter goes on alone.
+- **Fewer MTP passes.** If the MTP's first token is the expected one and the next is at least 80% certain, there is no second pass (1.2 ms).
+- **N-gram rows are read once**, for the tokens it expects, while the GPU drafts. They are read again only if other tokens are drafted.
+- **With more requests** the engine drafts as without it: the thresholds were measured for one.
+
+| One request, greedy, 56 prompts in turns in one engine | Without | With | Speed (95% interval) |
+|---|---|---|---|
+| MTP | 174 tok/s | 187 tok/s | 1.086 (1.070 to 1.105) |
+| DFlash2 | 193 tok/s | 199 tok/s | 1.048 (1.034 to 1.064) |
+
+Most in JSON (20% and 11%), least in prose (4% and 0%). Measured with a prototype that gives the same drafts.
+
+It needs the Python package and a table file, neither of which is published yet. In hl-drafter's directory, `hl fit` and `hl guide` make the
+file, and this makes and installs the package:
+
+```
+uvx maturin build --release -m bindings/python/Cargo.toml -o dist
+uv pip install --python ../qwen4-cutile/.venv/bin/python dist/*.whl
+```
 
 ## Draft head
 
